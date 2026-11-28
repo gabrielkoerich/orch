@@ -3,6 +3,7 @@ use super::{
     worktree_refresh_key,
 };
 use crate::store::tasks::apply;
+use crate::store::{Command, Reply};
 
 pub(crate) async fn move_repo(
     conn: &mut SqliteConnection,
@@ -263,4 +264,32 @@ pub(crate) async fn block_claim(
         .await?;
     }
     Ok(Some(unmet))
+}
+
+/// Apply a dependency command, or a repository move, which rewrites the dependency rows with it
+pub(crate) async fn run(
+    cmd: Command,
+    conn: &mut SqliteConnection,
+    now: &str,
+) -> anyhow::Result<Reply> {
+    Ok(match cmd {
+        Command::MoveRepo { old, new } => {
+            let moved = move_repo(conn, &old, &new).await?;
+            Reply::Int(i64::try_from(moved)?)
+        }
+        Command::DepReplace { task_id, rows } => {
+            replace_dependencies(conn, task_id, &rows).await?;
+            Reply::Done
+        }
+        Command::DepLinkKnown {
+            task_id,
+            repo,
+            number,
+        } => {
+            link_known_task(conn, task_id, &repo, number).await?;
+            Reply::Done
+        }
+        Command::DepBlockClaim { task_id } => Reply::Unmet(block_claim(conn, now, task_id).await?),
+        other => anyhow::bail!("not a dependency command: {other:?}"),
+    })
 }

@@ -1,3 +1,4 @@
+use super::apply;
 use crate::engine::git::progress as engine_progress;
 use std::env;
 use std::fs;
@@ -143,11 +144,15 @@ async fn apply_stamps_the_proposer_time() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path()).await;
     let mut conn = store.pool().acquire().await.unwrap();
-    Command::KvSet {
-        key: "cooldown:claude".into(),
-        value: "1".into(),
-    }
-    .apply(&mut conn, "2026-01-02T03:04:05Z", true)
+    apply::run(
+        Command::KvSet {
+            key: "cooldown:claude".into(),
+            value: "1".into(),
+        },
+        &mut conn,
+        "2026-01-02T03:04:05Z",
+        true,
+    )
     .await
     .unwrap();
     let (at,): (String,) = sqlx::query_as("SELECT updated_at FROM kv WHERE key = ?")
@@ -1104,15 +1109,12 @@ async fn a_replicated_write_never_touches_local_state() {
         value: "forged".into(),
     };
     assert!(
-        raft_key
-            .clone()
-            .apply(&mut conn, "2026-01-02T03:04:05Z", true)
+        apply::run(raft_key.clone(), &mut conn, "2026-01-02T03:04:05Z", true)
             .await
             .is_err()
     );
     assert!(
-        raft_key
-            .apply(&mut conn, "2026-01-02T03:04:05Z", false)
+        apply::run(raft_key, &mut conn, "2026-01-02T03:04:05Z", false)
             .await
             .is_ok()
     );
@@ -1122,8 +1124,7 @@ async fn a_replicated_write_never_touches_local_state() {
         updates: vec![("worktree".into(), serde_json::json!("/"))],
         silent: false,
     };
-    let err = worktree
-        .apply(&mut conn, "2026-01-02T03:04:05Z", true)
+    let err = apply::run(worktree, &mut conn, "2026-01-02T03:04:05Z", true)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("worktree"), "{err}");
