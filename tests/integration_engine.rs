@@ -11,6 +11,7 @@
 //! ```
 
 use async_trait::async_trait;
+use orch::backends::{Conversation, MergeState, TaskReader, TaskWriter, Tracker};
 use orch::backends::{ExternalBackend, ExternalId, ExternalTask, Status};
 use orch::cooldown;
 use orch::engine::ProjectEngine;
@@ -41,20 +42,7 @@ use std::sync::atomic::Ordering;
 struct MockBackend;
 
 #[async_trait]
-impl ExternalBackend for MockBackend {
-    fn name(&self) -> &'static str {
-        "mock"
-    }
-
-    async fn create_task(
-        &self,
-        _title: &str,
-        _body: &str,
-        _labels: &[String],
-    ) -> anyhow::Result<ExternalId> {
-        Ok(ExternalId("mock-1".to_string()))
-    }
-
+impl TaskReader for MockBackend {
     async fn get_task(&self, id: &ExternalId) -> anyhow::Result<ExternalTask> {
         Ok(ExternalTask {
             id: id.clone(),
@@ -72,9 +60,17 @@ impl ExternalBackend for MockBackend {
     async fn list_by_status(&self, _status: Status) -> anyhow::Result<Vec<ExternalTask>> {
         Ok(vec![])
     }
+}
 
-    async fn post_comment(&self, _id: &ExternalId, _body: &str) -> anyhow::Result<()> {
-        Ok(())
+#[async_trait]
+impl TaskWriter for MockBackend {
+    async fn create_task(
+        &self,
+        _title: &str,
+        _body: &str,
+        _labels: &[String],
+    ) -> anyhow::Result<ExternalId> {
+        Ok(ExternalId("mock-1".to_string()))
     }
 
     async fn set_labels(&self, _id: &ExternalId, _labels: &[String]) -> anyhow::Result<()> {
@@ -87,6 +83,22 @@ impl ExternalBackend for MockBackend {
 
     async fn get_sub_issues(&self, _id: &ExternalId) -> anyhow::Result<Vec<ExternalId>> {
         Ok(vec![])
+    }
+}
+
+#[async_trait]
+impl Conversation for MockBackend {
+    async fn post_comment(&self, _id: &ExternalId, _body: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+impl MergeState for MockBackend {}
+
+#[async_trait]
+impl Tracker for MockBackend {
+    fn name(&self) -> &'static str {
+        "mock"
     }
 
     async fn health_check(&self) -> anyhow::Result<()> {

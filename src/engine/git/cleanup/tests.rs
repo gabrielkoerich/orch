@@ -1,4 +1,5 @@
 use super::*;
+use crate::backends::{Conversation, MergeState, TaskReader, TaskWriter, Tracker};
 use crate::engine::tasks;
 use crate::store::{NewTask, TaskStore};
 use async_trait::async_trait;
@@ -500,20 +501,7 @@ impl MergeCheckMockBackend {
 }
 
 #[async_trait]
-impl ExternalBackend for MergeCheckMockBackend {
-    fn name(&self) -> &'static str {
-        "mock"
-    }
-
-    async fn create_task(
-        &self,
-        _title: &str,
-        _body: &str,
-        _labels: &[String],
-    ) -> anyhow::Result<ExternalId> {
-        anyhow::bail!("not implemented")
-    }
-
+impl TaskReader for MergeCheckMockBackend {
     async fn get_task(&self, _id: &ExternalId) -> anyhow::Result<ExternalTask> {
         anyhow::bail!("not implemented")
     }
@@ -525,13 +513,17 @@ impl ExternalBackend for MergeCheckMockBackend {
     async fn list_routable(&self) -> anyhow::Result<Vec<ExternalTask>> {
         Ok(vec![])
     }
+}
 
-    async fn post_comment(&self, id: &ExternalId, body: &str) -> anyhow::Result<()> {
-        self.posted_comments
-            .lock()
-            .unwrap()
-            .push((id.0.clone(), body.to_string()));
-        Ok(())
+#[async_trait]
+impl TaskWriter for MergeCheckMockBackend {
+    async fn create_task(
+        &self,
+        _title: &str,
+        _body: &str,
+        _labels: &[String],
+    ) -> anyhow::Result<ExternalId> {
+        anyhow::bail!("not implemented")
     }
 
     async fn set_labels(&self, _id: &ExternalId, _labels: &[String]) -> anyhow::Result<()> {
@@ -555,11 +547,21 @@ impl ExternalBackend for MergeCheckMockBackend {
     ) -> anyhow::Result<ExternalId> {
         anyhow::bail!("not implemented")
     }
+}
 
-    async fn health_check(&self) -> anyhow::Result<()> {
+#[async_trait]
+impl Conversation for MergeCheckMockBackend {
+    async fn post_comment(&self, id: &ExternalId, body: &str) -> anyhow::Result<()> {
+        self.posted_comments
+            .lock()
+            .unwrap()
+            .push((id.0.clone(), body.to_string()));
         Ok(())
     }
+}
 
+#[async_trait]
+impl MergeState for MergeCheckMockBackend {
     async fn is_pr_merged(&self, branch: &str) -> anyhow::Result<bool> {
         self.single_checked_branches
             .lock()
@@ -580,6 +582,17 @@ impl ExternalBackend for MergeCheckMockBackend {
             Ok(map) => Ok(map.clone()),
             Err(err) => Err(anyhow::anyhow!(err.to_string())),
         }
+    }
+}
+
+#[async_trait]
+impl Tracker for MergeCheckMockBackend {
+    fn name(&self) -> &'static str {
+        "mock"
+    }
+
+    async fn health_check(&self) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 
@@ -755,20 +768,7 @@ struct ReconciliationMockBackend {
 }
 
 #[async_trait]
-impl ExternalBackend for ReconciliationMockBackend {
-    fn name(&self) -> &'static str {
-        "mock"
-    }
-
-    async fn create_task(
-        &self,
-        _title: &str,
-        _body: &str,
-        _labels: &[String],
-    ) -> anyhow::Result<ExternalId> {
-        anyhow::bail!("not implemented")
-    }
-
+impl TaskReader for ReconciliationMockBackend {
     async fn get_task(&self, _id: &ExternalId) -> anyhow::Result<ExternalTask> {
         anyhow::bail!("not implemented")
     }
@@ -785,9 +785,17 @@ impl ExternalBackend for ReconciliationMockBackend {
     async fn list_routable(&self) -> anyhow::Result<Vec<ExternalTask>> {
         Ok(vec![])
     }
+}
 
-    async fn post_comment(&self, _id: &ExternalId, _body: &str) -> anyhow::Result<()> {
-        Ok(())
+#[async_trait]
+impl TaskWriter for ReconciliationMockBackend {
+    async fn create_task(
+        &self,
+        _title: &str,
+        _body: &str,
+        _labels: &[String],
+    ) -> anyhow::Result<ExternalId> {
+        anyhow::bail!("not implemented")
     }
 
     async fn set_labels(&self, _id: &ExternalId, _labels: &[String]) -> anyhow::Result<()> {
@@ -810,6 +818,22 @@ impl ExternalBackend for ReconciliationMockBackend {
         _labels: &[String],
     ) -> anyhow::Result<ExternalId> {
         anyhow::bail!("not implemented")
+    }
+}
+
+#[async_trait]
+impl Conversation for ReconciliationMockBackend {
+    async fn post_comment(&self, _id: &ExternalId, _body: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+impl MergeState for ReconciliationMockBackend {}
+
+#[async_trait]
+impl Tracker for ReconciliationMockBackend {
+    fn name(&self) -> &'static str {
+        "mock"
     }
 
     async fn health_check(&self) -> anyhow::Result<()> {

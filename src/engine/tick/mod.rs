@@ -17,6 +17,8 @@ mod dispatch;
 mod recovery;
 pub mod repo_context;
 
+use crate::store::UpsertExternal;
+
 use super::{EngineConfig, ProjectEngine};
 use crate::backends::{ExternalBackend, ExternalId, ExternalTask, Status};
 use crate::channels::capture::CaptureService;
@@ -511,7 +513,10 @@ pub(crate) async fn tick_route_tasks(
                 }
 
                 // Dual-write: upsert task + store route result in SQLite
-                match store.upsert_external(&task.upsert_row(repo)).await {
+                match store
+                    .upsert_external(&UpsertExternal::from((task, repo)))
+                    .await
+                {
                     Ok(store_id) => {
                         let profile_json =
                             serde_json::to_string(&result.profile).unwrap_or_default();

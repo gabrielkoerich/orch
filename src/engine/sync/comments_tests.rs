@@ -1,6 +1,7 @@
 use super::comments::{CommentAction, MentionCursor, classify_comment, handle_slash_command};
 use super::*;
 use crate::backends::test_helpers::NoopBackend;
+use crate::backends::{Conversation, MergeState, TaskReader, TaskWriter, Tracker};
 use crate::backends::{ExternalId, ExternalTask, Mention, Status};
 use crate::engine::tasks::commands::CommandGh;
 use crate::engine::tasks::commands::OwnerCommand;
@@ -179,11 +180,64 @@ impl AckTrackingBackend {
 }
 
 #[async_trait]
-impl ExternalBackend for AckTrackingBackend {
-    fn name(&self) -> &'static str {
-        "ack-tracking"
+impl TaskReader for AckTrackingBackend {
+    async fn get_task(&self, id: &ExternalId) -> anyhow::Result<ExternalTask> {
+        self.inner.get_task(id).await
     }
 
+    async fn list_by_status(&self, s: Status) -> anyhow::Result<Vec<ExternalTask>> {
+        self.inner.list_by_status(s).await
+    }
+
+    async fn list_routable(&self) -> anyhow::Result<Vec<ExternalTask>> {
+        self.inner.list_routable().await
+    }
+
+    async fn has_open_issue_with_title(&self, t: &str, l: &str) -> anyhow::Result<bool> {
+        self.inner.has_open_issue_with_title(t, l).await
+    }
+}
+
+#[async_trait]
+impl TaskWriter for AckTrackingBackend {
+    // Delegate everything else to NoopBackend.
+    async fn create_task(&self, t: &str, b: &str, l: &[String]) -> anyhow::Result<ExternalId> {
+        self.inner.create_task(t, b, l).await
+    }
+
+    async fn set_labels(&self, id: &ExternalId, l: &[String]) -> anyhow::Result<()> {
+        self.inner.set_labels(id, l).await
+    }
+
+    async fn remove_label(&self, id: &ExternalId, l: &str) -> anyhow::Result<()> {
+        self.inner.remove_label(id, l).await
+    }
+
+    async fn get_sub_issues(&self, id: &ExternalId) -> anyhow::Result<Vec<ExternalId>> {
+        self.inner.get_sub_issues(id).await
+    }
+
+    async fn create_sub_task(
+        &self,
+        p: &ExternalId,
+        t: &str,
+        b: &str,
+        l: &[String],
+    ) -> anyhow::Result<ExternalId> {
+        self.inner.create_sub_task(p, t, b, l).await
+    }
+
+    async fn ensure_status_label(&self, l: &str) -> anyhow::Result<()> {
+        self.inner.ensure_status_label(l).await
+    }
+
+    async fn update_status(&self, id: &ExternalId, s: Status) -> anyhow::Result<()> {
+        self.inner.update_status(id, s).await
+    }
+}
+
+#[async_trait]
+impl Conversation for AckTrackingBackend {
     async fn acknowledge_mention(&self, comment_id: &str) -> anyhow::Result<()> {
         self.ack_calls.lock().await.push(comment_id.to_string());
         if self.fail_on_ack() {
@@ -203,55 +257,27 @@ impl ExternalBackend for AckTrackingBackend {
         Ok(vec![])
     }
 
-    // Delegate everything else to NoopBackend.
-    async fn create_task(&self, t: &str, b: &str, l: &[String]) -> anyhow::Result<ExternalId> {
-        self.inner.create_task(t, b, l).await
-    }
-    async fn get_task(&self, id: &ExternalId) -> anyhow::Result<ExternalTask> {
-        self.inner.get_task(id).await
-    }
-    async fn list_by_status(&self, s: Status) -> anyhow::Result<Vec<ExternalTask>> {
-        self.inner.list_by_status(s).await
-    }
-    async fn list_routable(&self) -> anyhow::Result<Vec<ExternalTask>> {
-        self.inner.list_routable().await
-    }
     async fn post_comment(&self, id: &ExternalId, b: &str) -> anyhow::Result<()> {
         self.posted.lock().await.push(b.to_string());
         self.inner.post_comment(id, b).await
     }
-    async fn set_labels(&self, id: &ExternalId, l: &[String]) -> anyhow::Result<()> {
-        self.inner.set_labels(id, l).await
-    }
-    async fn remove_label(&self, id: &ExternalId, l: &str) -> anyhow::Result<()> {
-        self.inner.remove_label(id, l).await
-    }
-    async fn get_sub_issues(&self, id: &ExternalId) -> anyhow::Result<Vec<ExternalId>> {
-        self.inner.get_sub_issues(id).await
-    }
-    async fn create_sub_task(
-        &self,
-        p: &ExternalId,
-        t: &str,
-        b: &str,
-        l: &[String],
-    ) -> anyhow::Result<ExternalId> {
-        self.inner.create_sub_task(p, t, b, l).await
-    }
-    async fn ensure_status_label(&self, l: &str) -> anyhow::Result<()> {
-        self.inner.ensure_status_label(l).await
-    }
-    async fn has_open_issue_with_title(&self, t: &str, l: &str) -> anyhow::Result<bool> {
-        self.inner.has_open_issue_with_title(t, l).await
-    }
-    async fn health_check(&self) -> anyhow::Result<()> {
-        self.inner.health_check().await
-    }
+}
+
+#[async_trait]
+impl MergeState for AckTrackingBackend {
     async fn is_pr_merged(&self, b: &str) -> anyhow::Result<bool> {
         self.inner.is_pr_merged(b).await
     }
-    async fn update_status(&self, id: &ExternalId, s: Status) -> anyhow::Result<()> {
-        self.inner.update_status(id, s).await
+}
+
+#[async_trait]
+impl Tracker for AckTrackingBackend {
+    fn name(&self) -> &'static str {
+        "ack-tracking"
+    }
+
+    async fn health_check(&self) -> anyhow::Result<()> {
+        self.inner.health_check().await
     }
 }
 

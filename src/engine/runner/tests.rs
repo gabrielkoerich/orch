@@ -1,4 +1,5 @@
 use super::*;
+use crate::backends::{Conversation, MergeState, TaskReader, TaskWriter, Tracker};
 use crate::backends::{ExternalId, ExternalTask, Mention, Status};
 use crate::engine::agents::parser::AgentResponse;
 use crate::engine::agents::patterns::safe_tail as safe_utf8_tail;
@@ -766,13 +767,7 @@ impl TrackingBackend {
 }
 
 #[async_trait]
-impl ExternalBackend for TrackingBackend {
-    fn name(&self) -> &'static str {
-        "tracking"
-    }
-    async fn create_task(&self, _t: &str, _b: &str, _l: &[String]) -> anyhow::Result<ExternalId> {
-        Ok(ExternalId("new".to_string()))
-    }
+impl TaskReader for TrackingBackend {
     async fn get_task(&self, id: &ExternalId) -> anyhow::Result<ExternalTask> {
         Ok(ExternalTask {
             id: id.clone(),
@@ -786,28 +781,38 @@ impl ExternalBackend for TrackingBackend {
             url: String::new(),
         })
     }
+
     async fn list_by_status(&self, _s: Status) -> anyhow::Result<Vec<ExternalTask>> {
         Ok(vec![])
     }
+
     async fn list_routable(&self) -> anyhow::Result<Vec<ExternalTask>> {
         Ok(vec![])
     }
-    async fn post_comment(&self, id: &ExternalId, body: &str) -> anyhow::Result<()> {
-        self.comments
-            .lock()
-            .unwrap()
-            .push((id.0.clone(), body.to_string()));
-        Ok(())
+
+    async fn has_open_issue_with_title(&self, _t: &str, _l: &str) -> anyhow::Result<bool> {
+        Ok(false)
     }
+}
+
+#[async_trait]
+impl TaskWriter for TrackingBackend {
+    async fn create_task(&self, _t: &str, _b: &str, _l: &[String]) -> anyhow::Result<ExternalId> {
+        Ok(ExternalId("new".to_string()))
+    }
+
     async fn set_labels(&self, _id: &ExternalId, _l: &[String]) -> anyhow::Result<()> {
         Ok(())
     }
+
     async fn remove_label(&self, _id: &ExternalId, _l: &str) -> anyhow::Result<()> {
         Ok(())
     }
+
     async fn get_sub_issues(&self, _id: &ExternalId) -> anyhow::Result<Vec<ExternalId>> {
         Ok(vec![])
     }
+
     async fn create_sub_task(
         &self,
         parent: &ExternalId,
@@ -821,29 +826,53 @@ impl ExternalBackend for TrackingBackend {
             .push((title.to_string(), parent.0.clone()));
         Ok(ExternalId(format!("child-{title}")))
     }
+
     async fn ensure_status_label(&self, _l: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn has_open_issue_with_title(&self, _t: &str, _l: &str) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-    async fn health_check(&self) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn is_pr_merged(&self, _b: &str) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-    async fn get_authenticated_user(&self) -> anyhow::Result<Option<String>> {
-        Ok(None)
-    }
-    async fn get_mentions(&self, _s: &str) -> anyhow::Result<Vec<Mention>> {
-        Ok(vec![])
-    }
+
     async fn update_status(&self, id: &ExternalId, status: Status) -> anyhow::Result<()> {
         self.status_updates
             .lock()
             .unwrap()
             .push((id.0.clone(), status));
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Conversation for TrackingBackend {
+    async fn post_comment(&self, id: &ExternalId, body: &str) -> anyhow::Result<()> {
+        self.comments
+            .lock()
+            .unwrap()
+            .push((id.0.clone(), body.to_string()));
+        Ok(())
+    }
+
+    async fn get_authenticated_user(&self) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn get_mentions(&self, _s: &str) -> anyhow::Result<Vec<Mention>> {
+        Ok(vec![])
+    }
+}
+
+#[async_trait]
+impl MergeState for TrackingBackend {
+    async fn is_pr_merged(&self, _b: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+}
+
+#[async_trait]
+impl Tracker for TrackingBackend {
+    fn name(&self) -> &'static str {
+        "tracking"
+    }
+
+    async fn health_check(&self) -> anyhow::Result<()> {
         Ok(())
     }
 }
@@ -1336,37 +1365,41 @@ impl Default for LabelFailingBackend {
 }
 
 #[async_trait]
-impl ExternalBackend for LabelFailingBackend {
-    fn name(&self) -> &'static str {
-        "label_failing"
-    }
-    async fn create_task(&self, _t: &str, _b: &str, _l: &[String]) -> anyhow::Result<ExternalId> {
-        Ok(ExternalId("new".to_string()))
-    }
+impl TaskReader for LabelFailingBackend {
     async fn get_task(&self, id: &ExternalId) -> anyhow::Result<ExternalTask> {
         self.inner.get_task(id).await
     }
+
     async fn list_by_status(&self, _s: Status) -> anyhow::Result<Vec<ExternalTask>> {
         Ok(vec![])
     }
+
     async fn list_routable(&self) -> anyhow::Result<Vec<ExternalTask>> {
         Ok(vec![])
     }
-    async fn post_comment(&self, id: &ExternalId, body: &str) -> anyhow::Result<()> {
-        self.inner.post_comment(id, body).await
+}
+
+#[async_trait]
+impl TaskWriter for LabelFailingBackend {
+    async fn create_task(&self, _t: &str, _b: &str, _l: &[String]) -> anyhow::Result<ExternalId> {
+        Ok(ExternalId("new".to_string()))
     }
+
     async fn set_labels(&self, id: &ExternalId, labels: &[String]) -> anyhow::Result<()> {
         if let Some(ref err) = self.set_labels_err {
             return Err(anyhow::anyhow!("{err}"));
         }
         self.inner.set_labels(id, labels).await
     }
+
     async fn remove_label(&self, id: &ExternalId, label: &str) -> anyhow::Result<()> {
         self.inner.remove_label(id, label).await
     }
+
     async fn get_sub_issues(&self, _id: &ExternalId) -> anyhow::Result<Vec<ExternalId>> {
         Ok(vec![])
     }
+
     async fn create_sub_task(
         &self,
         parent: &ExternalId,
@@ -1378,18 +1411,39 @@ impl ExternalBackend for LabelFailingBackend {
             .create_sub_task(parent, title, body, labels)
             .await
     }
+
     async fn ensure_status_label(&self, label: &str) -> anyhow::Result<()> {
         self.inner.ensure_status_label(label).await
     }
+
     async fn update_status(&self, id: &ExternalId, status: Status) -> anyhow::Result<()> {
         self.inner.update_status(id, status).await
     }
+}
+
+#[async_trait]
+impl Conversation for LabelFailingBackend {
+    async fn post_comment(&self, id: &ExternalId, body: &str) -> anyhow::Result<()> {
+        self.inner.post_comment(id, body).await
+    }
+
     async fn get_authenticated_user(&self) -> anyhow::Result<Option<String>> {
         self.inner.get_authenticated_user().await
     }
+
     async fn get_mentions(&self, _s: &str) -> anyhow::Result<Vec<Mention>> {
         Ok(vec![])
     }
+}
+
+impl MergeState for LabelFailingBackend {}
+
+#[async_trait]
+impl Tracker for LabelFailingBackend {
+    fn name(&self) -> &'static str {
+        "label_failing"
+    }
+
     async fn health_check(&self) -> anyhow::Result<()> {
         self.inner.health_check().await
     }

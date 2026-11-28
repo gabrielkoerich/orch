@@ -49,17 +49,17 @@ pub struct ExternalTask {
     pub url: String,
 }
 
-impl ExternalTask {
-    /// The store row for this task in `repo`
-    pub fn upsert_row<'a>(&'a self, repo: &'a str) -> UpsertExternal<'a> {
+/// The store row for a task in a repo
+impl<'a> From<(&'a ExternalTask, &'a str)> for UpsertExternal<'a> {
+    fn from((task, repo): (&'a ExternalTask, &'a str)) -> Self {
         UpsertExternal {
             repo,
-            ext_id: &self.id.0,
-            title: &self.title,
-            body: &self.body,
-            author: &self.author,
-            url: &self.url,
-            labels: &self.labels,
+            ext_id: &task.id.0,
+            title: &task.title,
+            body: &task.body,
+            author: &task.author,
+            url: &task.url,
+            labels: &task.labels,
             origin: "github",
         }
     }
@@ -139,94 +139,15 @@ pub struct PullRequestCompletion {
 ///
 /// Each implementation talks to a different issue tracker.
 /// The engine calls these methods without knowing which backend is active.
+pub trait ExternalBackend: TaskReader + TaskWriter + Conversation + MergeState + Tracker {}
+
+impl<T: TaskReader + TaskWriter + Conversation + MergeState + Tracker> ExternalBackend for T {}
+
+/// Reading tasks from the tracker
 #[async_trait]
-pub trait ExternalBackend: Send + Sync {
-    /// Human-readable name (e.g. "github", "linear", "jira")
-    fn name(&self) -> &str;
-
-    /// Create a task in the external system.
-    async fn create_task(
-        &self,
-        title: &str,
-        body: &str,
-        labels: &[String],
-    ) -> anyhow::Result<ExternalId>;
-
+pub trait TaskReader: Send + Sync {
     /// Fetch a task by its external ID.
     async fn get_task(&self, id: &ExternalId) -> anyhow::Result<ExternalTask>;
-
-    /// Update task status using idempotent remove + add operations.
-    ///
-    /// Default implementation retries up to 3 times with a fresh snapshot on
-    /// each attempt to narrow the TOCTOU window. Backends that provide a native
-    /// atomic status-update endpoint can override this.
-    ///
-    /// The retry loop:
-    ///   1. Fetches a fresh label snapshot via `get_task`.
-    ///   2. Removes all `status:*` labels except the target via `remove_label`.
-    ///   3. Adds the target label via `set_labels`.
-    ///
-    /// Note: labels removed in a previous attempt are already gone — the retry
-    /// re-evaluates the current state rather than undoing prior work.
-    async fn update_status(&self, id: &ExternalId, status: Status) -> anyhow::Result<()> {
-        const MAX_RETRIES: u32 = 3;
-        let label = status.as_label();
-
-        // Hook for backends that need to auto-create labels (e.g. GitHub).
-        if let Err(e) = self.ensure_status_label(label).await {
-            tracing::warn!(label, err = %e, "ensure_status_label failed, continuing");
-        }
-
-        let mut last_err =
-            anyhow::anyhow!("update_status({label}) failed: all {MAX_RETRIES} attempts exhausted");
-
-        for attempt in 0..MAX_RETRIES {
-            if attempt > 0 {
-                time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
-                tracing::debug!(attempt, label, "retrying update_status");
-            }
-
-            // Fresh snapshot on every attempt.
-            let task = match self.get_task(id).await {
-                Ok(t) => t,
-                Err(e) => {
-                    last_err = e;
-                    continue;
-                }
-            };
-
-            // Remove all existing status labels except the target.
-            let mut remove_failed = false;
-            for old in task
-                .labels
-                .iter()
-                .filter(|l| l.starts_with("status:") && l.as_str() != label)
-            {
-                if let Err(e) = self.remove_label(id, old).await {
-                    tracing::warn!(old_label = %old, err = %e, attempt, "remove_label failed");
-                    last_err = e;
-                    remove_failed = true;
-                    break;
-                }
-            }
-            if remove_failed {
-                continue;
-            }
-
-            // Add the target status label.
-            match self.set_labels(id, &[label.to_string()]).await {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    tracing::warn!(label, err = %e, attempt, "set_labels failed");
-                    last_err = e;
-                }
-            }
-        }
-
-        Err(last_err.context(format!(
-            "update_status({label}) failed after {MAX_RETRIES} attempts"
-        )))
-    }
 
     /// List tasks by status.
     async fn list_by_status(&self, status: Status) -> anyhow::Result<Vec<ExternalTask>>;
@@ -315,8 +236,99 @@ pub trait ExternalBackend: Send + Sync {
         Ok(result)
     }
 
-    /// Post a comment / activity note.
-    async fn post_comment(&self, id: &ExternalId, body: &str) -> anyhow::Result<()>;
+    /// Check if an open issue with the given title already exists.
+    ///
+    /// Used for deduplication before creating issues. The `label` parameter
+    /// narrows the search to issues with a specific label.
+    /// Default returns `false` (no dedup for backends that don't support it).
+    async fn has_open_issue_with_title(&self, _title: &str, _label: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+}
+
+/// Creating tasks and moving their status and labels
+#[async_trait]
+pub trait TaskWriter: TaskReader + Send + Sync {
+    /// Create a task in the external system.
+    async fn create_task(
+        &self,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> anyhow::Result<ExternalId>;
+
+    /// Update task status using idempotent remove + add operations.
+    ///
+    /// Default implementation retries up to 3 times with a fresh snapshot on
+    /// each attempt to narrow the TOCTOU window. Backends that provide a native
+    /// atomic status-update endpoint can override this.
+    ///
+    /// The retry loop:
+    ///   1. Fetches a fresh label snapshot via `get_task`.
+    ///   2. Removes all `status:*` labels except the target via `remove_label`.
+    ///   3. Adds the target label via `set_labels`.
+    ///
+    /// Note: labels removed in a previous attempt are already gone — the retry
+    /// re-evaluates the current state rather than undoing prior work.
+    async fn update_status(&self, id: &ExternalId, status: Status) -> anyhow::Result<()> {
+        const MAX_RETRIES: u32 = 3;
+        let label = status.as_label();
+
+        // Hook for backends that need to auto-create labels (e.g. GitHub).
+        if let Err(e) = self.ensure_status_label(label).await {
+            tracing::warn!(label, err = %e, "ensure_status_label failed, continuing");
+        }
+
+        let mut last_err =
+            anyhow::anyhow!("update_status({label}) failed: all {MAX_RETRIES} attempts exhausted");
+
+        for attempt in 0..MAX_RETRIES {
+            if attempt > 0 {
+                time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                tracing::debug!(attempt, label, "retrying update_status");
+            }
+
+            // Fresh snapshot on every attempt.
+            let task = match self.get_task(id).await {
+                Ok(t) => t,
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
+            };
+
+            // Remove all existing status labels except the target.
+            let mut remove_failed = false;
+            for old in task
+                .labels
+                .iter()
+                .filter(|l| l.starts_with("status:") && l.as_str() != label)
+            {
+                if let Err(e) = self.remove_label(id, old).await {
+                    tracing::warn!(old_label = %old, err = %e, attempt, "remove_label failed");
+                    last_err = e;
+                    remove_failed = true;
+                    break;
+                }
+            }
+            if remove_failed {
+                continue;
+            }
+
+            // Add the target status label.
+            match self.set_labels(id, &[label.to_string()]).await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    tracing::warn!(label, err = %e, attempt, "set_labels failed");
+                    last_err = e;
+                }
+            }
+        }
+
+        Err(last_err.context(format!(
+            "update_status({label}) failed after {MAX_RETRIES} attempts"
+        )))
+    }
 
     /// Add metadata labels / tags (additive — does not remove existing labels).
     /// The GitHub backend uses POST /repos/{repo}/issues/{number}/labels,
@@ -358,6 +370,147 @@ pub trait ExternalBackend: Send + Sync {
     async fn ensure_status_label(&self, _label: &str) -> anyhow::Result<()> {
         Ok(())
     }
+}
+
+/// Comments and mentions
+#[async_trait]
+pub trait Conversation: Send + Sync {
+    /// Post a comment / activity note.
+    async fn post_comment(&self, id: &ExternalId, body: &str) -> anyhow::Result<()>;
+
+    /// Get the authenticated user's username.
+    ///
+    /// Returns None by default (backends that don't support user identity).
+    async fn get_authenticated_user(&self) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Get recent mentions/comments since a given timestamp.
+    ///
+    /// Returns empty by default (backends that don't support mention scanning).
+    async fn get_mentions(&self, _since: &str) -> anyhow::Result<Vec<Mention>> {
+        Ok(vec![])
+    }
+
+    /// Get all comments for a specific task/issue.
+    ///
+    /// Returns empty by default (backends that don't support per-issue comment listing).
+    async fn list_issue_comments(&self, _id: &ExternalId) -> anyhow::Result<Vec<Mention>> {
+        Ok(vec![])
+    }
+
+    /// Acknowledge a newly detected issue (e.g., add a reaction emoji).
+    ///
+    /// Called when an issue is first ingested into the store.
+    /// Default is a no-op; GitHub backend adds an eyes emoji reaction.
+    async fn acknowledge_issue(&self, _id: &ExternalId) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Acknowledge a mention (comment) by reacting with the eyes emoji.
+    ///
+    /// Called when a new @mention is detected in an issue or PR comment.
+    /// Default is a no-op; GitHub backend adds an eyes emoji reaction to the comment.
+    async fn acknowledge_mention(&self, _comment_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Post a comment on an issue in `repo`, which may differ from this backend's repo.
+    ///
+    /// The default posts through `post_comment`, which uses the backend repo
+    async fn post_comment_in_repo(
+        &self,
+        _repo: &str,
+        id: &ExternalId,
+        body: &str,
+    ) -> anyhow::Result<()> {
+        self.post_comment(id, body).await
+    }
+}
+
+/// Pull request and dependency state
+#[async_trait]
+pub trait MergeState: Send + Sync {
+    /// Check if a PR/merge request for the given branch has been merged.
+    ///
+    /// Returns false by default (backends that don't track PRs).
+    async fn is_pr_merged(&self, _branch: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    /// Check if PRs for the given branches have been merged, in a single batch.
+    ///
+    /// Returns a map of branch → merged. Backends that support batch queries
+    /// (e.g. via GraphQL) should override this; the default falls back to
+    /// serial `is_pr_merged` calls.
+    async fn batch_is_pr_merged(
+        &self,
+        branches: &[String],
+    ) -> anyhow::Result<HashMap<String, bool>> {
+        let mut result = HashMap::new();
+        for branch in branches {
+            match self.is_pr_merged(branch).await {
+                Ok(merged) => {
+                    result.insert(branch.clone(), merged);
+                }
+                Err(e) => {
+                    tracing::warn!(branch, err = %e, "failed to check PR merge status");
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Native blocked-by issues for `issue_number` in `repo`.
+    ///
+    /// Default is `Unavailable`, an empty native list. A 200 with an empty list
+    /// is `Native`, not this default
+    async fn blocked_by(&self, _repo: &str, _issue_number: i64) -> anyhow::Result<BlockedByFetch> {
+        Ok(BlockedByFetch::Unavailable)
+    }
+
+    /// Close state of an issue orch may not track.
+    ///
+    /// `Ok(None)` means unknown. Callers treat unknown as still open
+    async fn issue_close_state(
+        &self,
+        _repo: &str,
+        _issue_number: i64,
+    ) -> anyhow::Result<Option<(String, Option<String>)>> {
+        Ok(None)
+    }
+
+    /// Review and merge state of pull request `pr_number` in `repo`.
+    ///
+    /// `Ok(None)` means the pull request does not exist. Callers that already
+    /// know a PR number treat that as not merged
+    async fn pull_request_completion(
+        &self,
+        _repo: &str,
+        _pr_number: i64,
+    ) -> anyhow::Result<Option<PullRequestCompletion>> {
+        Ok(None)
+    }
+
+    /// Record that `issue_number` in this backend's repo is blocked by another issue.
+    ///
+    /// The blocking issue is named by repository and number. The write uses that
+    /// issue's database id, which is valid across repositories
+    async fn add_dependency(
+        &self,
+        _issue_number: i64,
+        _blocking_repo: &str,
+        _blocking_number: i64,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("this backend cannot write issue dependencies")
+    }
+}
+
+/// The tracker itself: its name, health and project board
+#[async_trait]
+pub trait Tracker: Send + Sync {
+    /// Human-readable name (e.g. "github", "linear", "jira")
+    fn name(&self) -> &str;
 
     /// Sync a task to the project board (if configured).
     ///
@@ -407,140 +560,8 @@ pub trait ExternalBackend: Send + Sync {
         Ok(HashMap::new())
     }
 
-    /// Check if an open issue with the given title already exists.
-    ///
-    /// Used for deduplication before creating issues. The `label` parameter
-    /// narrows the search to issues with a specific label.
-    /// Default returns `false` (no dedup for backends that don't support it).
-    async fn has_open_issue_with_title(&self, _title: &str, _label: &str) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-
     /// Check if connected and authenticated.
     async fn health_check(&self) -> anyhow::Result<()>;
-
-    /// Check if a PR/merge request for the given branch has been merged.
-    ///
-    /// Returns false by default (backends that don't track PRs).
-    async fn is_pr_merged(&self, _branch: &str) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-
-    /// Check if PRs for the given branches have been merged, in a single batch.
-    ///
-    /// Returns a map of branch → merged. Backends that support batch queries
-    /// (e.g. via GraphQL) should override this; the default falls back to
-    /// serial `is_pr_merged` calls.
-    async fn batch_is_pr_merged(
-        &self,
-        branches: &[String],
-    ) -> anyhow::Result<HashMap<String, bool>> {
-        let mut result = HashMap::new();
-        for branch in branches {
-            match self.is_pr_merged(branch).await {
-                Ok(merged) => {
-                    result.insert(branch.clone(), merged);
-                }
-                Err(e) => {
-                    tracing::warn!(branch, err = %e, "failed to check PR merge status");
-                }
-            }
-        }
-        Ok(result)
-    }
-
-    /// Get the authenticated user's username.
-    ///
-    /// Returns None by default (backends that don't support user identity).
-    async fn get_authenticated_user(&self) -> anyhow::Result<Option<String>> {
-        Ok(None)
-    }
-
-    /// Get recent mentions/comments since a given timestamp.
-    ///
-    /// Returns empty by default (backends that don't support mention scanning).
-    async fn get_mentions(&self, _since: &str) -> anyhow::Result<Vec<Mention>> {
-        Ok(vec![])
-    }
-
-    /// Get all comments for a specific task/issue.
-    ///
-    /// Returns empty by default (backends that don't support per-issue comment listing).
-    async fn list_issue_comments(&self, _id: &ExternalId) -> anyhow::Result<Vec<Mention>> {
-        Ok(vec![])
-    }
-
-    /// Acknowledge a newly detected issue (e.g., add a reaction emoji).
-    ///
-    /// Called when an issue is first ingested into the store.
-    /// Default is a no-op; GitHub backend adds an eyes emoji reaction.
-    async fn acknowledge_issue(&self, _id: &ExternalId) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    /// Acknowledge a mention (comment) by reacting with the eyes emoji.
-    ///
-    /// Called when a new @mention is detected in an issue or PR comment.
-    /// Default is a no-op; GitHub backend adds an eyes emoji reaction to the comment.
-    async fn acknowledge_mention(&self, _comment_id: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    /// Native blocked-by issues for `issue_number` in `repo`.
-    ///
-    /// Default is `Unavailable`, an empty native list. A 200 with an empty list
-    /// is `Native`, not this default
-    async fn blocked_by(&self, _repo: &str, _issue_number: i64) -> anyhow::Result<BlockedByFetch> {
-        Ok(BlockedByFetch::Unavailable)
-    }
-
-    /// Close state of an issue orch may not track.
-    ///
-    /// `Ok(None)` means unknown. Callers treat unknown as still open
-    async fn issue_close_state(
-        &self,
-        _repo: &str,
-        _issue_number: i64,
-    ) -> anyhow::Result<Option<(String, Option<String>)>> {
-        Ok(None)
-    }
-
-    /// Post a comment on an issue in `repo`, which may differ from this backend's repo.
-    ///
-    /// The default posts through `post_comment`, which uses the backend repo
-    async fn post_comment_in_repo(
-        &self,
-        _repo: &str,
-        id: &ExternalId,
-        body: &str,
-    ) -> anyhow::Result<()> {
-        self.post_comment(id, body).await
-    }
-
-    /// Review and merge state of pull request `pr_number` in `repo`.
-    ///
-    /// `Ok(None)` means the pull request does not exist. Callers that already
-    /// know a PR number treat that as not merged
-    async fn pull_request_completion(
-        &self,
-        _repo: &str,
-        _pr_number: i64,
-    ) -> anyhow::Result<Option<PullRequestCompletion>> {
-        Ok(None)
-    }
-
-    /// Record that `issue_number` in this backend's repo is blocked by another issue.
-    ///
-    /// The blocking issue is named by repository and number. The write uses that
-    /// issue's database id, which is valid across repositories
-    async fn add_dependency(
-        &self,
-        _issue_number: i64,
-        _blocking_repo: &str,
-        _blocking_number: i64,
-    ) -> anyhow::Result<()> {
-        anyhow::bail!("this backend cannot write issue dependencies")
-    }
 }
 
 #[cfg(test)]
@@ -592,20 +613,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl ExternalBackend for MockBackend {
-        fn name(&self) -> &'static str {
-            "mock"
-        }
-
-        async fn create_task(
-            &self,
-            _title: &str,
-            _body: &str,
-            _labels: &[String],
-        ) -> anyhow::Result<ExternalId> {
-            Ok(ExternalId("1".into()))
-        }
-
+    impl TaskReader for MockBackend {
         async fn get_task(&self, _id: &ExternalId) -> anyhow::Result<ExternalTask> {
             Ok(ExternalTask {
                 id: ExternalId("1".into()),
@@ -620,15 +628,20 @@ mod tests {
             })
         }
 
-        // update_status is NOT overridden — uses the default trait implementation
-        // which calls get_task, remove_label, set_labels with retry logic.
-
         async fn list_by_status(&self, _status: Status) -> anyhow::Result<Vec<ExternalTask>> {
             Ok(vec![])
         }
+    }
 
-        async fn post_comment(&self, _id: &ExternalId, _body: &str) -> anyhow::Result<()> {
-            Ok(())
+    #[async_trait]
+    impl TaskWriter for MockBackend {
+        async fn create_task(
+            &self,
+            _title: &str,
+            _body: &str,
+            _labels: &[String],
+        ) -> anyhow::Result<ExternalId> {
+            Ok(ExternalId("1".into()))
         }
 
         async fn set_labels(&self, _id: &ExternalId, labels: &[String]) -> anyhow::Result<()> {
@@ -659,6 +672,22 @@ mod tests {
 
         async fn get_sub_issues(&self, _id: &ExternalId) -> anyhow::Result<Vec<ExternalId>> {
             Ok(vec![])
+        }
+    }
+
+    #[async_trait]
+    impl Conversation for MockBackend {
+        async fn post_comment(&self, _id: &ExternalId, _body: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl MergeState for MockBackend {}
+
+    #[async_trait]
+    impl Tracker for MockBackend {
+        fn name(&self) -> &'static str {
+            "mock"
         }
 
         async fn health_check(&self) -> anyhow::Result<()> {

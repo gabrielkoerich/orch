@@ -1,4 +1,5 @@
 use super::*;
+use crate::backends::{Conversation, MergeState, TaskReader, TaskWriter, Tracker};
 use crate::backends::{ExternalId, ExternalTask, Mention};
 use crate::engine::EngineConfig;
 use crate::engine::git::cleanup;
@@ -64,34 +65,42 @@ impl GhReviewClient for MockGh {
 struct MockBackend;
 
 #[async_trait]
-impl ExternalBackend for MockBackend {
-    fn name(&self) -> &'static str {
-        "mock"
-    }
-    async fn create_task(&self, _t: &str, _b: &str, _l: &[String]) -> anyhow::Result<ExternalId> {
-        Ok(ExternalId("1".to_string()))
-    }
+impl TaskReader for MockBackend {
     async fn get_task(&self, id: &ExternalId) -> anyhow::Result<ExternalTask> {
         Ok(make_ext_task(&id.0))
     }
+
     async fn list_by_status(&self, _s: Status) -> anyhow::Result<Vec<ExternalTask>> {
         Ok(vec![])
     }
+
     async fn list_routable(&self) -> anyhow::Result<Vec<ExternalTask>> {
         Ok(vec![])
     }
-    async fn post_comment(&self, _id: &ExternalId, _b: &str) -> anyhow::Result<()> {
-        Ok(())
+
+    async fn has_open_issue_with_title(&self, _t: &str, _l: &str) -> anyhow::Result<bool> {
+        Ok(false)
     }
+}
+
+#[async_trait]
+impl TaskWriter for MockBackend {
+    async fn create_task(&self, _t: &str, _b: &str, _l: &[String]) -> anyhow::Result<ExternalId> {
+        Ok(ExternalId("1".to_string()))
+    }
+
     async fn set_labels(&self, _id: &ExternalId, _l: &[String]) -> anyhow::Result<()> {
         Ok(())
     }
+
     async fn remove_label(&self, _id: &ExternalId, _l: &str) -> anyhow::Result<()> {
         Ok(())
     }
+
     async fn get_sub_issues(&self, _id: &ExternalId) -> anyhow::Result<Vec<ExternalId>> {
         Ok(vec![])
     }
+
     async fn create_sub_task(
         &self,
         _p: &ExternalId,
@@ -101,25 +110,45 @@ impl ExternalBackend for MockBackend {
     ) -> anyhow::Result<ExternalId> {
         Ok(ExternalId("child".to_string()))
     }
+
     async fn ensure_status_label(&self, _l: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn has_open_issue_with_title(&self, _t: &str, _l: &str) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-    async fn health_check(&self) -> anyhow::Result<()> {
+
+    async fn update_status(&self, _id: &ExternalId, _s: Status) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn is_pr_merged(&self, _b: &str) -> anyhow::Result<bool> {
-        Ok(false)
+}
+
+#[async_trait]
+impl Conversation for MockBackend {
+    async fn post_comment(&self, _id: &ExternalId, _b: &str) -> anyhow::Result<()> {
+        Ok(())
     }
+
     async fn get_authenticated_user(&self) -> anyhow::Result<Option<String>> {
         Ok(Some("bot".to_string()))
     }
+
     async fn get_mentions(&self, _s: &str) -> anyhow::Result<Vec<Mention>> {
         Ok(vec![])
     }
-    async fn update_status(&self, _id: &ExternalId, _s: Status) -> anyhow::Result<()> {
+}
+
+#[async_trait]
+impl MergeState for MockBackend {
+    async fn is_pr_merged(&self, _b: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+}
+
+#[async_trait]
+impl Tracker for MockBackend {
+    fn name(&self) -> &'static str {
+        "mock"
+    }
+
+    async fn health_check(&self) -> anyhow::Result<()> {
         Ok(())
     }
 }

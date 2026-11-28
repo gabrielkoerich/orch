@@ -8,6 +8,7 @@ use crate::engine::review::approval::review_app_for;
 use crate::engine::review::approval::review_status;
 use crate::github::app;
 use crate::github::app::AppAuth;
+use crate::store::UpsertExternal;
 use std::env;
 use std::process;
 
@@ -581,7 +582,10 @@ async fn build_review_context_reroutes_external_task_with_no_code() {
     let store = Arc::new(TaskStore::open_memory().await.unwrap());
     let repo = "owner/repo";
     let ext = no_code_review_task("3617");
-    store.upsert_external(&ext.upsert_row(repo)).await.unwrap();
+    store
+        .upsert_external(&UpsertExternal::from((&ext, repo)))
+        .await
+        .unwrap();
 
     let backend = Arc::new(NoopBackend);
     let task_manager = Arc::new(TaskManager::with_store(
@@ -624,7 +628,10 @@ async fn build_review_context_blocks_external_task_after_max_reroutes() {
     let store = Arc::new(TaskStore::open_memory().await.unwrap());
     let repo = "owner/repo";
     let ext = no_code_review_task("3618");
-    store.upsert_external(&ext.upsert_row(repo)).await.unwrap();
+    store
+        .upsert_external(&UpsertExternal::from((&ext, repo)))
+        .await
+        .unwrap();
 
     let backend = Arc::new(NoopBackend);
     let task_manager = Arc::new(TaskManager::with_store(
@@ -781,7 +788,10 @@ async fn recover_missing_review_worktree_recreates_worktree() {
         updated_at: "2026-01-01T00:00:00Z".to_string(),
         url: "https://example.com/issues/1".to_string(),
     };
-    store.upsert_external(&ext.upsert_row(repo)).await.unwrap();
+    store
+        .upsert_external(&UpsertExternal::from((&ext, repo)))
+        .await
+        .unwrap();
 
     let recovered = recover_missing_review_worktree(&ext, repo, &store)
         .await

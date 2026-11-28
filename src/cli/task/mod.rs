@@ -10,6 +10,7 @@ pub mod tree;
 use crate::backends::ExternalTask;
 use crate::backends::github::GitHubBackend;
 use crate::backends::{ExternalBackend, ExternalId, Status};
+use crate::backends::{MergeState, TaskReader};
 use crate::cli;
 use crate::cli::init_task_manager;
 use crate::cli::task::cost::format_cost;
