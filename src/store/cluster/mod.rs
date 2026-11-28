@@ -1,6 +1,7 @@
 //! Raft between orch nodes. Only coordination state goes through the log, the design is in
 //! `docs/specs/2026-10-26-multi-machine-cluster-design.md`.
 
+pub(crate) mod apply;
 pub mod config;
 pub mod discovery;
 pub mod local;

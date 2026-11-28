@@ -49,7 +49,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tasks::{StoreRouteCmd, UpsertExternalCmd, apply};
+use tasks::{StoreRouteCmd, UpsertExternalCmd};
 
 pub use control::{ChatCostSummary, ControlMessage, MemoryEntry, parse_since_duration};
 pub use dependencies::{
@@ -269,7 +269,7 @@ impl TaskStore {
 
     async fn apply_once(&self, cmd: Command) -> anyhow::Result<Reply> {
         let mut tx = self.begin_write().await?;
-        let reply = cmd.apply(&mut tx, &now_stamp(), false).await?;
+        let reply = cluster::apply::run(cmd, &mut tx, &now_stamp(), false).await?;
         tx.commit().await?;
         Ok(reply)
     }
@@ -482,75 +482,6 @@ impl Command {
         }
 
         Ok(())
-    }
-
-    /// `replicated` is true when Raft applies the command, so new ids come from the replicated
-    /// rows. A direct write keeps SQLite's AUTOINCREMENT, as orch on one machine always has
-    pub(crate) async fn apply(
-        self,
-        conn: &mut SqliteConnection,
-        now: &str,
-        replicated: bool,
-    ) -> anyhow::Result<Reply> {
-        if replicated {
-            self.check_replicable()?;
-        }
-
-        Ok(match self {
-            Command::KvSet { key, value } => {
-                kv::set(conn, now, &key, &value).await?;
-                Reply::Done
-            }
-            Command::KvIncrement { key } => Reply::Count(kv::increment(conn, now, &key).await?),
-            Command::KvInsertIfAbsent { key, value } => {
-                Reply::Value(kv::insert_if_absent(conn, now, &key, &value).await?)
-            }
-            Command::KvDelete { key } => {
-                kv::delete(conn, &key).await?;
-                Reply::Done
-            }
-            Command::MoveRepo { old, new } => {
-                let moved = dependencies::apply::move_repo(conn, &old, &new).await?;
-                Reply::Int(i64::try_from(moved)?)
-            }
-            Command::DepReplace { task_id, rows } => {
-                dependencies::apply::replace_dependencies(conn, task_id, &rows).await?;
-                Reply::Done
-            }
-            Command::DepLinkKnown {
-                task_id,
-                repo,
-                number,
-            } => {
-                dependencies::apply::link_known_task(conn, task_id, &repo, number).await?;
-                Reply::Done
-            }
-            Command::DepBlockClaim { task_id } => {
-                Reply::Unmet(dependencies::apply::block_claim(conn, now, task_id).await?)
-            }
-            Command::JobStateUpsert(state) => {
-                jobs::apply::upsert_job_state(conn, &state).await?;
-                Reply::Done
-            }
-            Command::ChannelSubscribe {
-                channel,
-                thread_id,
-                repo,
-                topic_id,
-            } => {
-                jobs::apply::subscribe(conn, &channel, &thread_id, &repo, &topic_id).await?;
-                Reply::Done
-            }
-            Command::ChannelUnsubscribe {
-                channel,
-                thread_id,
-                repo,
-            } => {
-                jobs::apply::unsubscribe(conn, &channel, &thread_id, &repo).await?;
-                Reply::Done
-            }
-            task => apply::run(task, conn, now, replicated).await?,
-        })
     }
 }
 
