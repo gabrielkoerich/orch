@@ -123,7 +123,7 @@ pub async fn logs(id: &str) -> anyhow::Result<()> {
         .await
         .map_or(0, |t| u32::try_from(t.attempts).unwrap_or(0));
     if attempt_n > 0 {
-        match home::task_attempt_dir(&repo, &task_key, attempt_n) {
+        match home::task_attempt_dir_async(&repo, &task_key, attempt_n).await {
             Ok(attempt_dir) => {
                 let output_file = attempt_dir.join("output.json");
                 let exit_file = attempt_dir.join("exit.txt");
@@ -159,7 +159,7 @@ pub async fn logs(id: &str) -> anyhow::Result<()> {
 
     // Show review agent output if available
     let review_task_id = format!("{task_key}-review");
-    if let Ok(review_attempt_dir) = home::task_attempt_dir(&repo, &review_task_id, 1) {
+    if let Ok(review_attempt_dir) = home::task_attempt_dir_async(&repo, &review_task_id, 1).await {
         let review_output_file = review_attempt_dir.join("output.json");
         if review_output_file.exists()
             && let Ok(content) = fs::read_to_string(&review_output_file)

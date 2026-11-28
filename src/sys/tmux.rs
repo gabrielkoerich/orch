@@ -298,53 +298,29 @@ impl TmuxManager {
 
     /// Return whether a session should block a new dispatch.
     ///
-    /// Dead tmux sessions with the same name are cleaned up eagerly so they do
-    /// not block reclaim/re-dispatch loops or cause `new-session` name collisions.
-    pub async fn session_blocks_dispatch(&self, session: &str) -> bool {
-        if !self.session_exists(session).await {
-            return false;
-        }
-
-        if self.is_session_active(session).await {
-            return true;
-        }
-
-        tracing::warn!(
-            session,
-            "found stale tmux session with dead pane; cleaning up"
-        );
-        if let Err(err) = self.kill_session(session).await {
-            tracing::debug!(session, error = %err, "failed to clean up stale tmux session");
-        }
-
-        false
-    }
-
-    /// Batch variant of `session_blocks_dispatch` that uses a pre-fetched session map.
-    ///
-    /// `session_map` is the result of `batch_session_active()`. Sessions absent from the
-    /// map do not exist (→ no block). Sessions present with `alive=true` block dispatch.
-    /// Sessions present with `alive=false` have a dead pane and are cleaned up eagerly.
-    pub async fn session_blocks_dispatch_from_map(
+    /// `known` is a session map from `batch_session_active()`, or `None` to ask tmux. A missing
+    /// session does not block and a live pane does. A dead pane is cleaned up eagerly, so it does
+    /// not block reclaim/re-dispatch loops or cause `new-session` name collisions
+    pub async fn session_blocks_dispatch(
         &self,
         session: &str,
-        session_map: &HashMap<String, bool>,
+        known: Option<&HashMap<String, bool>>,
     ) -> bool {
-        match session_map.get(session).copied() {
-            None => false,      // session does not exist → no block
-            Some(true) => true, // session exists and pane is alive → block
+        let alive = match known {
+            Some(map) => map.get(session).copied(),
+            None if !self.session_exists(session).await => None,
+            None => Some(self.is_session_active(session).await),
+        };
+        match alive {
+            None => false,
+            Some(true) => true,
             Some(false) => {
-                // Session exists but pane is dead — clean up eagerly.
                 tracing::warn!(
                     session,
                     "found stale tmux session with dead pane; cleaning up"
                 );
                 if let Err(err) = self.kill_session(session).await {
-                    tracing::debug!(
-                        session,
-                        error = %err,
-                        "failed to clean up stale tmux session"
-                    );
+                    tracing::debug!(session, error = %err, "failed to clean up stale tmux session");
                 }
                 false
             }
@@ -867,7 +843,7 @@ mod tests {
         }
         let _guard = SessionGuard::new(&tmux, session.clone());
 
-        assert!(tmux.session_blocks_dispatch(&session).await);
+        assert!(tmux.session_blocks_dispatch(&session, None).await);
         assert!(tmux.session_exists(&session).await);
     }
 
@@ -923,7 +899,7 @@ mod tests {
 
         assert!(tmux.session_exists(&session).await);
         assert!(!tmux.session_is_running(&session).await);
-        assert!(!tmux.session_blocks_dispatch(&session).await);
+        assert!(!tmux.session_blocks_dispatch(&session, None).await);
         assert!(!tmux.session_exists(&session).await);
     }
 

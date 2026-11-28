@@ -264,7 +264,7 @@ async fn dispatch_tasks_for_repo(
         // Check if already running (has active session)
         let session_name = tmux.session_name(repo, &task_id);
         if tmux
-            .session_blocks_dispatch_from_map(&session_name, session_map)
+            .session_blocks_dispatch(&session_name, Some(session_map))
             .await
         {
             tracing::warn!(

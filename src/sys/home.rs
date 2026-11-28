@@ -159,6 +159,16 @@ pub fn find_orch_serve_pids(exclude_self: bool) -> Vec<u32> {
     }
 }
 
+/// Make this process the only `orch serve`: stop the others, then create the orch directories.
+/// Returns how many other processes it stopped
+pub async fn prepare_serve(kill_timeout: Duration) -> u32 {
+    let killed = kill_other_orch_serve_processes(kill_timeout);
+    if let Err(e) = init_dirs().await {
+        tracing::warn!("failed to initialize orch directories: {e}");
+    }
+    killed
+}
+
 /// Send SIGTERM to other running `orch serve` processes, then SIGKILL stragglers.
 pub fn kill_other_orch_serve_processes(timeout: Duration) -> u32 {
     let others = find_orch_serve_pids(true);
