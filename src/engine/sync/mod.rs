@@ -11,6 +11,8 @@
 mod comments;
 mod unblock;
 
+use crate::store::UpsertExternal;
+
 use super::EngineConfig;
 use crate::backends::ExternalTask;
 use crate::backends::{ExternalBackend, Status};
@@ -1235,7 +1237,10 @@ pub(crate) async fn ingest_external_tasks(
             }
         }
 
-        match store.upsert_external(&task.upsert_row(repo)).await {
+        match store
+            .upsert_external(&UpsertExternal::from((task, repo)))
+            .await
+        {
             Ok(store_id) => {
                 if let Ok(number) = task.id.0.parse::<i64>()
                     && let Err(err) = dependencies::sync_issue_dependencies(

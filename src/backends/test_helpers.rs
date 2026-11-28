@@ -13,15 +13,7 @@ use async_trait::async_trait;
 pub(crate) struct NoopBackend;
 
 #[async_trait]
-impl ExternalBackend for NoopBackend {
-    fn name(&self) -> &'static str {
-        "noop"
-    }
-
-    async fn create_task(&self, _t: &str, _b: &str, _l: &[String]) -> anyhow::Result<ExternalId> {
-        Ok(ExternalId("new".into()))
-    }
-
+impl TaskReader for NoopBackend {
     async fn get_task(&self, id: &ExternalId) -> anyhow::Result<ExternalTask> {
         Ok(ExternalTask {
             id: id.clone(),
@@ -44,8 +36,15 @@ impl ExternalBackend for NoopBackend {
         Ok(vec![])
     }
 
-    async fn post_comment(&self, _id: &ExternalId, _b: &str) -> anyhow::Result<()> {
-        Ok(())
+    async fn has_open_issue_with_title(&self, _t: &str, _l: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+}
+
+#[async_trait]
+impl TaskWriter for NoopBackend {
+    async fn create_task(&self, _t: &str, _b: &str, _l: &[String]) -> anyhow::Result<ExternalId> {
+        Ok(ExternalId("new".into()))
     }
 
     async fn set_labels(&self, _id: &ExternalId, _l: &[String]) -> anyhow::Result<()> {
@@ -74,16 +73,15 @@ impl ExternalBackend for NoopBackend {
         Ok(())
     }
 
-    async fn has_open_issue_with_title(&self, _t: &str, _l: &str) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-
-    async fn health_check(&self) -> anyhow::Result<()> {
+    async fn update_status(&self, _id: &ExternalId, _s: Status) -> anyhow::Result<()> {
         Ok(())
     }
+}
 
-    async fn is_pr_merged(&self, _b: &str) -> anyhow::Result<bool> {
-        Ok(false)
+#[async_trait]
+impl Conversation for NoopBackend {
+    async fn post_comment(&self, _id: &ExternalId, _b: &str) -> anyhow::Result<()> {
+        Ok(())
     }
 
     async fn get_authenticated_user(&self) -> anyhow::Result<Option<String>> {
@@ -93,8 +91,22 @@ impl ExternalBackend for NoopBackend {
     async fn get_mentions(&self, _s: &str) -> anyhow::Result<Vec<Mention>> {
         Ok(vec![])
     }
+}
 
-    async fn update_status(&self, _id: &ExternalId, _s: Status) -> anyhow::Result<()> {
+#[async_trait]
+impl MergeState for NoopBackend {
+    async fn is_pr_merged(&self, _b: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+}
+
+#[async_trait]
+impl Tracker for NoopBackend {
+    fn name(&self) -> &'static str {
+        "noop"
+    }
+
+    async fn health_check(&self) -> anyhow::Result<()> {
         Ok(())
     }
 }

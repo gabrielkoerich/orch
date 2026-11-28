@@ -4,6 +4,7 @@ use crate::backends::github;
 use crate::backends::github::AutomatedReviewComment;
 use crate::backends::test_helpers::NoopBackend;
 use crate::backends::{BlockedByIssue, ExternalTask, Status};
+use crate::backends::{Conversation, MergeState, TaskReader, TaskWriter, Tracker};
 use crate::cooldown;
 use crate::engine::router::Router;
 use crate::engine::router::RouterConfig;
@@ -86,20 +87,7 @@ impl ScriptedBackend {
 }
 
 #[async_trait]
-impl ExternalBackend for ScriptedBackend {
-    fn name(&self) -> &'static str {
-        "scripted"
-    }
-
-    async fn create_task(
-        &self,
-        _title: &str,
-        _body: &str,
-        _labels: &[String],
-    ) -> anyhow::Result<ExternalId> {
-        Ok(ExternalId("1".into()))
-    }
-
+impl TaskReader for ScriptedBackend {
     async fn get_task(&self, id: &ExternalId) -> anyhow::Result<ExternalTask> {
         Ok(ExternalTask {
             id: id.clone(),
@@ -117,13 +105,17 @@ impl ExternalBackend for ScriptedBackend {
     async fn list_by_status(&self, _status: Status) -> anyhow::Result<Vec<ExternalTask>> {
         Ok(vec![])
     }
+}
 
-    async fn post_comment(&self, id: &ExternalId, body: &str) -> anyhow::Result<()> {
-        self.comments
-            .lock()
-            .unwrap()
-            .push((id.0.clone(), body.to_string()));
-        Ok(())
+#[async_trait]
+impl TaskWriter for ScriptedBackend {
+    async fn create_task(
+        &self,
+        _title: &str,
+        _body: &str,
+        _labels: &[String],
+    ) -> anyhow::Result<ExternalId> {
+        Ok(ExternalId("1".into()))
     }
 
     async fn set_labels(&self, _id: &ExternalId, _labels: &[String]) -> anyhow::Result<()> {
@@ -137,11 +129,21 @@ impl ExternalBackend for ScriptedBackend {
     async fn get_sub_issues(&self, _id: &ExternalId) -> anyhow::Result<Vec<ExternalId>> {
         Ok(vec![])
     }
+}
 
-    async fn health_check(&self) -> anyhow::Result<()> {
+#[async_trait]
+impl Conversation for ScriptedBackend {
+    async fn post_comment(&self, id: &ExternalId, body: &str) -> anyhow::Result<()> {
+        self.comments
+            .lock()
+            .unwrap()
+            .push((id.0.clone(), body.to_string()));
         Ok(())
     }
+}
 
+#[async_trait]
+impl MergeState for ScriptedBackend {
     async fn blocked_by(&self, _repo: &str, issue_number: i64) -> anyhow::Result<BlockedByFetch> {
         self.blocked_reads.fetch_add(1, Ordering::Relaxed);
         Ok(self
@@ -197,6 +199,17 @@ impl ExternalBackend for ScriptedBackend {
             done.approved = github::latest_automated_review_approves(&mapped, &reviewer);
         }
         Ok(completion)
+    }
+}
+
+#[async_trait]
+impl Tracker for ScriptedBackend {
+    fn name(&self) -> &'static str {
+        "scripted"
+    }
+
+    async fn health_check(&self) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 

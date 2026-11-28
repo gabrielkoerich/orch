@@ -6,7 +6,9 @@
 use std::collections::HashMap;
 use std::time as std_time;
 
-use super::{ExternalBackend, ExternalId, ExternalTask, Mention, Status};
+use super::{ExternalId, ExternalTask, Mention, Status};
+
+use super::{Conversation, MergeState, TaskReader, TaskWriter, Tracker};
 use crate::backends;
 use crate::backends::BlockedByFetch;
 use crate::backends::PullRequestCompletion;
@@ -149,24 +151,7 @@ impl GitHubBackend {
 }
 
 #[async_trait]
-impl ExternalBackend for GitHubBackend {
-    fn name(&self) -> &'static str {
-        "github"
-    }
-
-    async fn create_task(
-        &self,
-        title: &str,
-        body: &str,
-        labels: &[String],
-    ) -> anyhow::Result<ExternalId> {
-        let issue = self
-            .gh
-            .create_issue(&self.repo, title, body, labels)
-            .await?;
-        Ok(ExternalId(issue.number.to_string()))
-    }
-
+impl TaskReader for GitHubBackend {
     async fn get_task(&self, id: &ExternalId) -> anyhow::Result<ExternalTask> {
         let issue = self.gh.get_issue(&self.repo, &id.0).await?;
         Ok(ExternalTask {
@@ -180,203 +165,6 @@ impl ExternalBackend for GitHubBackend {
             updated_at: issue.updated_at,
             url: issue.html_url,
         })
-    }
-
-    // update_status uses the default trait implementation (retry loop with
-    // get_task → remove_label → set_labels). Only ensure_status_label is
-    // overridden to auto-create labels on the GitHub repo.
-
-    async fn ensure_status_label(&self, label: &str) -> anyhow::Result<()> {
-        let status_name = &label["status:".len()..];
-        self.gh
-            .ensure_label(
-                &self.repo,
-                label,
-                status_label_color(label),
-                &format!("Task status: {status_name}"),
-            )
-            .await
-    }
-
-    /// Sync a task to the GitHub Project board (if configured).
-    ///
-    /// Called when a task is first ingested to ensure it appears on the
-    /// project board immediately, not just when status changes later.
-    /// Returns `Some(node_id)` if the item was added to the project board.
-    async fn sync_to_project(
-        &self,
-        id: &ExternalId,
-        status: Status,
-    ) -> anyhow::Result<Option<String>> {
-        // Only sync if project integration is configured
-        let Some(project) = ProjectSync::from_config() else {
-            return Ok(None);
-        };
-
-        // Fetch the issue to get its node_id
-        let issue = self.gh.get_issue(&self.repo, &id.0).await?;
-
-        // Get the node_id (required for project board operations)
-        let node_id = issue
-            .node_id
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("issue missing node_id"))?
-            .to_string();
-
-        // Add to project board and set initial status
-        self.sync_project_status(&project, &node_id, &status)
-            .await
-            .map_err(|e| anyhow::anyhow!("project board sync failed: {e}"))?;
-
-        Ok(Some(node_id))
-    }
-
-    async fn reconcile_project_statuses(&self) -> anyhow::Result<()> {
-        // Projects V2 on a personal account is out of reach for an installation token
-        LabelSyncConfig::from_config()?
-            .reconcile(&GhHttp::owner()?, &self.repo)
-            .await
-            .map(|_| ())
-    }
-
-    async fn sync_estimate_to_project(&self, id: &ExternalId, estimate: u8) -> anyhow::Result<()> {
-        let Some(project) = ProjectSync::from_config() else {
-            return Ok(());
-        };
-
-        let Some(project) = project.with_estimate_field().await else {
-            return Ok(());
-        };
-
-        // Fetch the issue to get its node_id.
-        let issue = self.gh.get_issue(&self.repo, &id.0).await?;
-        let node_id = issue
-            .node_id
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("issue missing node_id"))?;
-
-        project
-            .sync_item_estimate(node_id, estimate)
-            .await
-            .map_err(|e| anyhow::anyhow!("project estimate sync failed: {e}"))?;
-
-        Ok(())
-    }
-
-    async fn get_project_item_estimates(
-        &self,
-        issue_node_ids: &[String],
-    ) -> anyhow::Result<HashMap<String, u8>> {
-        let Some(project) = ProjectSync::from_config() else {
-            return Ok(HashMap::new());
-        };
-
-        if issue_node_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        project
-            .get_estimates_for_issues(issue_node_ids)
-            .await
-            .map_err(|e| anyhow::anyhow!("project estimate fetch failed: {e}"))
-    }
-
-    /// Override default update_status to add project board sync after label update.
-    async fn update_status(&self, id: &ExternalId, status: Status) -> anyhow::Result<()> {
-        const MAX_RETRIES: u32 = 3;
-        // Internal tasks (e.g. "internal:63857") are not GitHub issues — skip silently.
-        if !is_github_issue_id(id) {
-            return Ok(());
-        }
-
-        // Run the standard label-based status update (default trait impl logic)
-        let label = status.as_label();
-
-        if let Err(e) = self.ensure_status_label(label).await {
-            tracing::warn!(label, err = %e, "ensure_status_label failed, continuing");
-        }
-
-        let mut last_err =
-            anyhow::anyhow!("update_status({label}) failed: all {MAX_RETRIES} attempts exhausted");
-
-        let mut issue_node_id: Option<String> = None;
-
-        for attempt in 0..MAX_RETRIES {
-            if attempt > 0 {
-                time::sleep(std_time::Duration::from_millis(500 * u64::from(attempt))).await;
-                tracing::debug!(attempt, label, "retrying update_status");
-            }
-
-            let issue = match self.gh.get_issue(&self.repo, &id.0).await {
-                Ok(i) => i,
-                Err(e) => {
-                    last_err = e;
-                    continue;
-                }
-            };
-
-            // Capture node_id for project sync
-            if issue_node_id.is_none() {
-                issue_node_id = issue.node_id.clone();
-            }
-
-            let labels: Vec<String> = issue.labels.iter().map(|l| l.name.clone()).collect();
-
-            let mut remove_failed = false;
-            for old in labels
-                .iter()
-                .filter(|l| l.starts_with("status:") && l.as_str() != label)
-            {
-                if let Err(e) = self.remove_label(id, old).await {
-                    tracing::warn!(old_label = %old, err = %e, attempt, "remove_label failed");
-                    last_err = e;
-                    remove_failed = true;
-                    break;
-                }
-            }
-            if remove_failed {
-                continue;
-            }
-
-            match self.set_labels(id, &[label.to_string()]).await {
-                Ok(()) => {
-                    // Label update succeeded — now sync project board (non-fatal)
-                    if let Some(ref node_id) = issue_node_id
-                        && let Some(project) = ProjectSync::from_config()
-                        && let Err(e) = self.sync_project_status(&project, node_id, &status).await
-                    {
-                        tracing::warn!(
-                            task_id = id.0,
-                            err = %e,
-                            "project board sync failed (non-fatal)"
-                        );
-                    }
-
-                    // Auto-close issue when status → Done (if auto_close enabled)
-                    if status == Status::Done {
-                        let auto_close =
-                            config::get("workflow.auto_close").map_or(true, |v| v == "true");
-                        if auto_close && let Err(e) = self.gh.close_issue(&self.repo, &id.0).await {
-                            tracing::warn!(
-                                task_id = id.0,
-                                err = %e,
-                                "auto-close issue failed (non-fatal)"
-                            );
-                        }
-                    }
-
-                    return Ok(());
-                }
-                Err(e) => {
-                    tracing::warn!(label, err = %e, attempt, "set_labels failed");
-                    last_err = e;
-                }
-            }
-        }
-
-        Err(last_err.context(format!(
-            "update_status({label}) failed after {MAX_RETRIES} attempts"
-        )))
     }
 
     async fn list_by_status(&self, status: Status) -> anyhow::Result<Vec<ExternalTask>> {
@@ -498,12 +286,155 @@ impl ExternalBackend for GitHubBackend {
             .collect())
     }
 
-    async fn post_comment(&self, id: &ExternalId, body: &str) -> anyhow::Result<()> {
+    async fn has_open_issue_with_title(&self, title: &str, label: &str) -> anyhow::Result<bool> {
+        // Check open issues first
+        let open_issues = if label.is_empty() {
+            self.gh.list_all_open_issues(&self.repo).await?
+        } else {
+            self.gh.list_issues(&self.repo, label).await?
+        };
+        if open_issues.iter().any(|i| i.title == title) {
+            return Ok(true);
+        }
+        // Also check issues closed within the last 24h — prevents re-creating a bug
+        // that was just fixed and merged (the PR close event removes the open issue).
+        let since = (chrono::Utc::now() - chrono::Duration::hours(24))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let closed = if label.is_empty() {
+            self.gh.list_closed_issues_since(&self.repo, &since).await?
+        } else {
+            self.gh
+                .list_issues_closed_since(&self.repo, label, &since)
+                .await?
+        };
+        Ok(closed.iter().any(|i| i.title == title))
+    }
+}
+
+#[async_trait]
+impl TaskWriter for GitHubBackend {
+    async fn create_task(
+        &self,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> anyhow::Result<ExternalId> {
+        let issue = self
+            .gh
+            .create_issue(&self.repo, title, body, labels)
+            .await?;
+        Ok(ExternalId(issue.number.to_string()))
+    }
+
+    async fn ensure_status_label(&self, label: &str) -> anyhow::Result<()> {
+        let status_name = &label["status:".len()..];
+        self.gh
+            .ensure_label(
+                &self.repo,
+                label,
+                status_label_color(label),
+                &format!("Task status: {status_name}"),
+            )
+            .await
+    }
+
+    /// Override default update_status to add project board sync after label update.
+    async fn update_status(&self, id: &ExternalId, status: Status) -> anyhow::Result<()> {
+        const MAX_RETRIES: u32 = 3;
         // Internal tasks (e.g. "internal:63857") are not GitHub issues — skip silently.
         if !is_github_issue_id(id) {
             return Ok(());
         }
-        self.gh.add_comment(&self.repo, &id.0, body).await
+
+        // Run the standard label-based status update (default trait impl logic)
+        let label = status.as_label();
+
+        if let Err(e) = self.ensure_status_label(label).await {
+            tracing::warn!(label, err = %e, "ensure_status_label failed, continuing");
+        }
+
+        let mut last_err =
+            anyhow::anyhow!("update_status({label}) failed: all {MAX_RETRIES} attempts exhausted");
+
+        let mut issue_node_id: Option<String> = None;
+
+        for attempt in 0..MAX_RETRIES {
+            if attempt > 0 {
+                time::sleep(std_time::Duration::from_millis(500 * u64::from(attempt))).await;
+                tracing::debug!(attempt, label, "retrying update_status");
+            }
+
+            let issue = match self.gh.get_issue(&self.repo, &id.0).await {
+                Ok(i) => i,
+                Err(e) => {
+                    last_err = e;
+                    continue;
+                }
+            };
+
+            // Capture node_id for project sync
+            if issue_node_id.is_none() {
+                issue_node_id = issue.node_id.clone();
+            }
+
+            let labels: Vec<String> = issue.labels.iter().map(|l| l.name.clone()).collect();
+
+            let mut remove_failed = false;
+            for old in labels
+                .iter()
+                .filter(|l| l.starts_with("status:") && l.as_str() != label)
+            {
+                if let Err(e) = self.remove_label(id, old).await {
+                    tracing::warn!(old_label = %old, err = %e, attempt, "remove_label failed");
+                    last_err = e;
+                    remove_failed = true;
+                    break;
+                }
+            }
+            if remove_failed {
+                continue;
+            }
+
+            match self.set_labels(id, &[label.to_string()]).await {
+                Ok(()) => {
+                    // Label update succeeded — now sync project board (non-fatal)
+                    if let Some(ref node_id) = issue_node_id
+                        && let Some(project) = ProjectSync::from_config()
+                        && let Err(e) = self.sync_project_status(&project, node_id, &status).await
+                    {
+                        tracing::warn!(
+                            task_id = id.0,
+                            err = %e,
+                            "project board sync failed (non-fatal)"
+                        );
+                    }
+
+                    // Auto-close issue when status → Done (if auto_close enabled)
+                    if status == Status::Done {
+                        let auto_close =
+                            config::get("workflow.auto_close").map_or(true, |v| v == "true");
+                        if auto_close && let Err(e) = self.gh.close_issue(&self.repo, &id.0).await {
+                            tracing::warn!(
+                                task_id = id.0,
+                                err = %e,
+                                "auto-close issue failed (non-fatal)"
+                            );
+                        }
+                    }
+
+                    return Ok(());
+                }
+                Err(e) => {
+                    tracing::warn!(label, err = %e, attempt, "set_labels failed");
+                    last_err = e;
+                }
+            }
+        }
+
+        Err(last_err.context(format!(
+            "update_status({label}) failed after {MAX_RETRIES} attempts"
+        )))
     }
 
     /// Additive: uses POST (gh.add_labels), so existing labels like bug, priority:high are preserved.
@@ -567,47 +498,16 @@ impl ExternalBackend for GitHubBackend {
 
         Ok(child_id)
     }
+}
 
-    async fn has_open_issue_with_title(&self, title: &str, label: &str) -> anyhow::Result<bool> {
-        // Check open issues first
-        let open_issues = if label.is_empty() {
-            self.gh.list_all_open_issues(&self.repo).await?
-        } else {
-            self.gh.list_issues(&self.repo, label).await?
-        };
-        if open_issues.iter().any(|i| i.title == title) {
-            return Ok(true);
+#[async_trait]
+impl Conversation for GitHubBackend {
+    async fn post_comment(&self, id: &ExternalId, body: &str) -> anyhow::Result<()> {
+        // Internal tasks (e.g. "internal:63857") are not GitHub issues — skip silently.
+        if !is_github_issue_id(id) {
+            return Ok(());
         }
-        // Also check issues closed within the last 24h — prevents re-creating a bug
-        // that was just fixed and merged (the PR close event removes the open issue).
-        let since = (chrono::Utc::now() - chrono::Duration::hours(24))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        let closed = if label.is_empty() {
-            self.gh.list_closed_issues_since(&self.repo, &since).await?
-        } else {
-            self.gh
-                .list_issues_closed_since(&self.repo, label, &since)
-                .await?
-        };
-        Ok(closed.iter().any(|i| i.title == title))
-    }
-
-    async fn health_check(&self) -> anyhow::Result<()> {
-        self.gh.auth_status().await
-    }
-
-    async fn is_pr_merged(&self, branch: &str) -> anyhow::Result<bool> {
-        self.gh.is_pr_merged(&self.repo, branch).await
-    }
-
-    async fn batch_is_pr_merged(
-        &self,
-        branches: &[String],
-    ) -> anyhow::Result<HashMap<String, bool>> {
-        self.gh
-            .batch_is_pr_merged_by_branch(&self.repo, branches)
-            .await
+        self.gh.add_comment(&self.repo, &id.0, body).await
     }
 
     async fn get_authenticated_user(&self) -> anyhow::Result<Option<String>> {
@@ -637,6 +537,34 @@ impl ExternalBackend for GitHubBackend {
             .await
     }
 
+    async fn post_comment_in_repo(
+        &self,
+        repo: &str,
+        id: &ExternalId,
+        body: &str,
+    ) -> anyhow::Result<()> {
+        if !is_github_issue_id(id) {
+            return Ok(());
+        }
+        self.gh.add_comment(repo, &id.0, body).await
+    }
+}
+
+#[async_trait]
+impl MergeState for GitHubBackend {
+    async fn is_pr_merged(&self, branch: &str) -> anyhow::Result<bool> {
+        self.gh.is_pr_merged(&self.repo, branch).await
+    }
+
+    async fn batch_is_pr_merged(
+        &self,
+        branches: &[String],
+    ) -> anyhow::Result<HashMap<String, bool>> {
+        self.gh
+            .batch_is_pr_merged_by_branch(&self.repo, branches)
+            .await
+    }
+
     async fn blocked_by(&self, repo: &str, issue_number: i64) -> anyhow::Result<BlockedByFetch> {
         if issue_number <= 0 {
             return Ok(BlockedByFetch::Unavailable);
@@ -659,18 +587,6 @@ impl ExternalBackend for GitHubBackend {
             Err(err) if is_missing_issue(&err) => Ok(None),
             Err(err) => Err(err),
         }
-    }
-
-    async fn post_comment_in_repo(
-        &self,
-        repo: &str,
-        id: &ExternalId,
-        body: &str,
-    ) -> anyhow::Result<()> {
-        if !is_github_issue_id(id) {
-            return Ok(());
-        }
-        self.gh.add_comment(repo, &id.0, body).await
     }
 
     async fn pull_request_completion(
@@ -764,6 +680,100 @@ impl ExternalBackend for GitHubBackend {
                 blocker.id.cast_signed(),
             )
             .await
+    }
+}
+
+#[async_trait]
+impl Tracker for GitHubBackend {
+    fn name(&self) -> &'static str {
+        "github"
+    }
+
+    /// Sync a task to the GitHub Project board (if configured).
+    ///
+    /// Called when a task is first ingested to ensure it appears on the
+    /// project board immediately, not just when status changes later.
+    /// Returns `Some(node_id)` if the item was added to the project board.
+    async fn sync_to_project(
+        &self,
+        id: &ExternalId,
+        status: Status,
+    ) -> anyhow::Result<Option<String>> {
+        // Only sync if project integration is configured
+        let Some(project) = ProjectSync::from_config() else {
+            return Ok(None);
+        };
+
+        // Fetch the issue to get its node_id
+        let issue = self.gh.get_issue(&self.repo, &id.0).await?;
+
+        // Get the node_id (required for project board operations)
+        let node_id = issue
+            .node_id
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("issue missing node_id"))?
+            .to_string();
+
+        // Add to project board and set initial status
+        self.sync_project_status(&project, &node_id, &status)
+            .await
+            .map_err(|e| anyhow::anyhow!("project board sync failed: {e}"))?;
+
+        Ok(Some(node_id))
+    }
+
+    async fn reconcile_project_statuses(&self) -> anyhow::Result<()> {
+        // Projects V2 on a personal account is out of reach for an installation token
+        LabelSyncConfig::from_config()?
+            .reconcile(&GhHttp::owner()?, &self.repo)
+            .await
+            .map(|_| ())
+    }
+
+    async fn sync_estimate_to_project(&self, id: &ExternalId, estimate: u8) -> anyhow::Result<()> {
+        let Some(project) = ProjectSync::from_config() else {
+            return Ok(());
+        };
+
+        let Some(project) = project.with_estimate_field().await else {
+            return Ok(());
+        };
+
+        // Fetch the issue to get its node_id.
+        let issue = self.gh.get_issue(&self.repo, &id.0).await?;
+        let node_id = issue
+            .node_id
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("issue missing node_id"))?;
+
+        project
+            .sync_item_estimate(node_id, estimate)
+            .await
+            .map_err(|e| anyhow::anyhow!("project estimate sync failed: {e}"))?;
+
+        Ok(())
+    }
+
+    async fn get_project_item_estimates(
+        &self,
+        issue_node_ids: &[String],
+    ) -> anyhow::Result<HashMap<String, u8>> {
+        let Some(project) = ProjectSync::from_config() else {
+            return Ok(HashMap::new());
+        };
+
+        if issue_node_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        project
+            .get_estimates_for_issues(issue_node_ids)
+            .await
+            .map_err(|e| anyhow::anyhow!("project estimate fetch failed: {e}"))
+    }
+
+    async fn health_check(&self) -> anyhow::Result<()> {
+        self.gh.auth_status().await
     }
 }
 

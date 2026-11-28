@@ -1,4 +1,5 @@
 use super::*;
+use crate::backends::{Conversation, MergeState, TaskReader, TaskWriter, Tracker};
 use crate::backends::{ExternalId, ExternalTask, Mention, Status};
 use crate::cooldown::record_persistent_model_failure;
 use crate::cooldown::set_agent_cooldown;
@@ -61,16 +62,11 @@ impl IngestMockBackend {
 }
 
 #[async_trait]
-impl ExternalBackend for IngestMockBackend {
-    fn name(&self) -> &'static str {
-        "ingest-mock"
-    }
-    async fn create_task(&self, _: &str, _: &str, _: &[String]) -> anyhow::Result<ExternalId> {
-        Ok(ExternalId("new".into()))
-    }
+impl TaskReader for IngestMockBackend {
     async fn get_task(&self, _: &ExternalId) -> anyhow::Result<ExternalTask> {
         anyhow::bail!("not implemented")
     }
+
     async fn list_by_status(&self, status: Status) -> anyhow::Result<Vec<ExternalTask>> {
         let label = status.as_label().to_string();
         Ok(self
@@ -80,9 +76,11 @@ impl ExternalBackend for IngestMockBackend {
             .map(|(_, t)| t.clone())
             .unwrap_or_default())
     }
+
     async fn list_routable(&self) -> anyhow::Result<Vec<ExternalTask>> {
         Ok(vec![])
     }
+
     async fn list_active_open_issues(&self) -> anyhow::Result<Vec<(ExternalTask, Option<Status>)>> {
         self.list_calls.fetch_add(1, Ordering::Relaxed);
         let mut result = Vec::new();
@@ -102,28 +100,30 @@ impl ExternalBackend for IngestMockBackend {
         }
         Ok(result)
     }
-    async fn post_comment(&self, id: &ExternalId, body: &str) -> anyhow::Result<()> {
-        self.comments
-            .lock()
-            .await
-            .push((id.0.clone(), body.to_string()));
-        Ok(())
+
+    async fn has_open_issue_with_title(&self, _: &str, _: &str) -> anyhow::Result<bool> {
+        Ok(self.dedup_result)
     }
+}
+
+#[async_trait]
+impl TaskWriter for IngestMockBackend {
+    async fn create_task(&self, _: &str, _: &str, _: &[String]) -> anyhow::Result<ExternalId> {
+        Ok(ExternalId("new".into()))
+    }
+
     async fn set_labels(&self, _: &ExternalId, _: &[String]) -> anyhow::Result<()> {
         Ok(())
     }
+
     async fn remove_label(&self, _: &ExternalId, _: &str) -> anyhow::Result<()> {
         Ok(())
     }
+
     async fn get_sub_issues(&self, _: &ExternalId) -> anyhow::Result<Vec<ExternalId>> {
         Ok(vec![])
     }
-    async fn health_check(&self) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn get_mentions(&self, _: &str) -> anyhow::Result<Vec<Mention>> {
-        Ok(vec![])
-    }
+
     async fn update_status(&self, id: &ExternalId, status: Status) -> anyhow::Result<()> {
         self.status_updates
             .lock()
@@ -131,9 +131,33 @@ impl ExternalBackend for IngestMockBackend {
             .push((id.0.clone(), status));
         Ok(())
     }
+}
 
-    async fn has_open_issue_with_title(&self, _: &str, _: &str) -> anyhow::Result<bool> {
-        Ok(self.dedup_result)
+#[async_trait]
+impl Conversation for IngestMockBackend {
+    async fn post_comment(&self, id: &ExternalId, body: &str) -> anyhow::Result<()> {
+        self.comments
+            .lock()
+            .await
+            .push((id.0.clone(), body.to_string()));
+        Ok(())
+    }
+
+    async fn get_mentions(&self, _: &str) -> anyhow::Result<Vec<Mention>> {
+        Ok(vec![])
+    }
+}
+
+impl MergeState for IngestMockBackend {}
+
+#[async_trait]
+impl Tracker for IngestMockBackend {
+    fn name(&self) -> &'static str {
+        "ingest-mock"
+    }
+
+    async fn health_check(&self) -> anyhow::Result<()> {
+        Ok(())
     }
 
     async fn sync_to_project(
@@ -460,19 +484,15 @@ async fn ingest_handles_mixed_labeled_and_unlabeled_open_issues() {
     struct MixedBackend;
 
     #[async_trait]
-    impl ExternalBackend for MixedBackend {
-        fn name(&self) -> &'static str {
-            "mixed"
-        }
-        async fn create_task(&self, _: &str, _: &str, _: &[String]) -> anyhow::Result<ExternalId> {
-            Ok(ExternalId("x".into()))
-        }
+    impl TaskReader for MixedBackend {
         async fn get_task(&self, _: &ExternalId) -> anyhow::Result<ExternalTask> {
             anyhow::bail!("not implemented")
         }
+
         async fn list_by_status(&self, _: Status) -> anyhow::Result<Vec<ExternalTask>> {
             Ok(vec![])
         }
+
         /// Return a mix: one unlabeled (no status) + one labeled in_progress.
         async fn list_active_open_issues(
             &self,
@@ -485,30 +505,58 @@ async fn ingest_handles_mixed_labeled_and_unlabeled_open_issues() {
                 ),
             ])
         }
-        async fn post_comment(&self, _: &ExternalId, _: &str) -> anyhow::Result<()> {
-            Ok(())
-        }
-        async fn set_labels(&self, _: &ExternalId, _: &[String]) -> anyhow::Result<()> {
-            Ok(())
-        }
-        async fn remove_label(&self, _: &ExternalId, _: &str) -> anyhow::Result<()> {
-            Ok(())
-        }
-        async fn get_sub_issues(&self, _: &ExternalId) -> anyhow::Result<Vec<ExternalId>> {
-            Ok(vec![])
-        }
-        async fn health_check(&self) -> anyhow::Result<()> {
-            Ok(())
-        }
-        async fn get_mentions(&self, _: &str) -> anyhow::Result<Vec<Mention>> {
-            Ok(vec![])
-        }
-        async fn update_status(&self, _: &ExternalId, _: Status) -> anyhow::Result<()> {
-            Ok(())
-        }
+
         async fn has_open_issue_with_title(&self, _: &str, _: &str) -> anyhow::Result<bool> {
             Ok(false)
         }
+    }
+
+    #[async_trait]
+    impl TaskWriter for MixedBackend {
+        async fn create_task(&self, _: &str, _: &str, _: &[String]) -> anyhow::Result<ExternalId> {
+            Ok(ExternalId("x".into()))
+        }
+
+        async fn set_labels(&self, _: &ExternalId, _: &[String]) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn remove_label(&self, _: &ExternalId, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn get_sub_issues(&self, _: &ExternalId) -> anyhow::Result<Vec<ExternalId>> {
+            Ok(vec![])
+        }
+
+        async fn update_status(&self, _: &ExternalId, _: Status) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl Conversation for MixedBackend {
+        async fn post_comment(&self, _: &ExternalId, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn get_mentions(&self, _: &str) -> anyhow::Result<Vec<Mention>> {
+            Ok(vec![])
+        }
+    }
+
+    impl MergeState for MixedBackend {}
+
+    #[async_trait]
+    impl Tracker for MixedBackend {
+        fn name(&self) -> &'static str {
+            "mixed"
+        }
+
+        async fn health_check(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
         async fn sync_to_project(
             &self,
             _: &ExternalId,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::backends::{Conversation, MergeState, TaskReader, TaskWriter, Tracker};
 use crate::backends::{ExternalId, ExternalTask, Mention};
 use crate::store::{NewTask, TaskStore};
 use async_trait::async_trait;
@@ -35,13 +36,7 @@ impl MockBackend {
 }
 
 #[async_trait]
-impl ExternalBackend for MockBackend {
-    fn name(&self) -> &'static str {
-        "mock"
-    }
-    async fn create_task(&self, _t: &str, _b: &str, _l: &[String]) -> anyhow::Result<ExternalId> {
-        Ok(ExternalId("new".to_string()))
-    }
+impl TaskReader for MockBackend {
     async fn get_task(&self, id: &ExternalId) -> anyhow::Result<ExternalTask> {
         Ok(ExternalTask {
             id: id.clone(),
@@ -55,6 +50,7 @@ impl ExternalBackend for MockBackend {
             url: String::new(),
         })
     }
+
     async fn list_by_status(&self, status: Status) -> anyhow::Result<Vec<ExternalTask>> {
         Ok(self
             .status_tasks
@@ -65,21 +61,34 @@ impl ExternalBackend for MockBackend {
             .map(|(_, tasks)| tasks.clone())
             .unwrap_or_default())
     }
+
     async fn list_routable(&self) -> anyhow::Result<Vec<ExternalTask>> {
         Ok(self.routable_tasks.lock().unwrap().clone())
     }
-    async fn post_comment(&self, _id: &ExternalId, _b: &str) -> anyhow::Result<()> {
-        Ok(())
+
+    async fn has_open_issue_with_title(&self, _t: &str, _l: &str) -> anyhow::Result<bool> {
+        Ok(false)
     }
+}
+
+#[async_trait]
+impl TaskWriter for MockBackend {
+    async fn create_task(&self, _t: &str, _b: &str, _l: &[String]) -> anyhow::Result<ExternalId> {
+        Ok(ExternalId("new".to_string()))
+    }
+
     async fn set_labels(&self, _id: &ExternalId, _l: &[String]) -> anyhow::Result<()> {
         Ok(())
     }
+
     async fn remove_label(&self, _id: &ExternalId, _l: &str) -> anyhow::Result<()> {
         Ok(())
     }
+
     async fn get_sub_issues(&self, _id: &ExternalId) -> anyhow::Result<Vec<ExternalId>> {
         Ok(vec![])
     }
+
     async fn create_sub_task(
         &self,
         _p: &ExternalId,
@@ -89,29 +98,49 @@ impl ExternalBackend for MockBackend {
     ) -> anyhow::Result<ExternalId> {
         Ok(ExternalId("child".to_string()))
     }
+
     async fn ensure_status_label(&self, _l: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn has_open_issue_with_title(&self, _t: &str, _l: &str) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-    async fn health_check(&self) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn is_pr_merged(&self, _b: &str) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-    async fn get_authenticated_user(&self) -> anyhow::Result<Option<String>> {
-        Ok(Some("testbot".to_string()))
-    }
-    async fn get_mentions(&self, _s: &str) -> anyhow::Result<Vec<Mention>> {
-        Ok(vec![])
-    }
+
     async fn update_status(&self, id: &ExternalId, status: Status) -> anyhow::Result<()> {
         self.status_updates
             .lock()
             .unwrap()
             .push((id.0.clone(), status));
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Conversation for MockBackend {
+    async fn post_comment(&self, _id: &ExternalId, _b: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn get_authenticated_user(&self) -> anyhow::Result<Option<String>> {
+        Ok(Some("testbot".to_string()))
+    }
+
+    async fn get_mentions(&self, _s: &str) -> anyhow::Result<Vec<Mention>> {
+        Ok(vec![])
+    }
+}
+
+#[async_trait]
+impl MergeState for MockBackend {
+    async fn is_pr_merged(&self, _b: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+}
+
+#[async_trait]
+impl Tracker for MockBackend {
+    fn name(&self) -> &'static str {
+        "mock"
+    }
+
+    async fn health_check(&self) -> anyhow::Result<()> {
         Ok(())
     }
 }
