@@ -212,19 +212,12 @@ pub trait WebUi: Send + Sync {
 }
 
 pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
-    let killed = home::kill_other_orch_serve_processes(Duration::from_secs(30));
+    let killed = home::prepare_serve(Duration::from_secs(30)).await;
     if killed > 0 {
         tracing::info!(count = killed, "terminated stale orch serve processes");
     }
 
     tracing::info!("orch engine starting");
-
-    // Pre-create standard directories with async I/O so subsequent synchronous
-    // callers (state_dir, orch_home, etc.) find them already present and their
-    // create_dir_all calls become fast no-ops.
-    if let Err(e) = home::init_dirs().await {
-        tracing::warn!("failed to initialize orch directories: {e}");
-    }
 
     // Pre-warm the config cache with async I/O so get() / get_list() calls in
     // hot async paths never block a Tokio thread on std::fs::read_to_string.
@@ -1212,7 +1205,6 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
             let mut suspend_detector = SuspendDetector::new();
             loop {
                 watchdog_interval.tick().await;
-                let own_gap = suspend_detector.check();
                 let last = last_tick_epoch.load(Ordering::Relaxed);
                 let now = SystemTime::now()
                     .duration_since(std_time::UNIX_EPOCH)
@@ -1221,6 +1213,8 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                 let stale_secs = now.saturating_sub(last);
                 // Warn if the tick loop hasn't completed in > 6× the tick interval (at least 60s).
                 let threshold = (tick_interval_secs * 6).max(60);
+                // Every wake-up, so the detector keeps its own baseline
+                let gap = suspend_detector.gap_within(Duration::from_secs(stale_secs));
                 if stale_secs > threshold {
                     // A host suspend/resume gap fully explains a stale window that
                     // isn't an actual stall — the process (and its timers) were
@@ -1228,14 +1222,6 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                     // watchdog's own detector (immune to the checkpoint race above);
                     // fall back to the shared log in case the main loop's checkpoint()
                     // already ran and recorded a larger gap.
-                    let shared_gap =
-                        engine_suspend::gap_detected_within(Duration::from_secs(stale_secs));
-                    let gap = match (own_gap, shared_gap) {
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    };
                     if let Some(gap) = gap {
                         let gap_secs = u64::try_from(gap.num_seconds()).unwrap_or(0);
                         if gap_secs >= stale_secs {

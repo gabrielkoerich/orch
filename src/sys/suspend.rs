@@ -118,6 +118,17 @@ impl SuspendDetector {
         })?;
         gap_since(&prev, now_instant, now_wall)
     }
+
+    /// Call once per wake-up. The longest suspend gap that explains a stale window of `window`,
+    /// from this detector's own baseline or the shared log the main loop's `checkpoint()` fills
+    pub fn gap_within(&mut self, window: Duration) -> Option<ChronoDuration> {
+        let own = self.check();
+        let shared = gap_detected_within(window);
+        match (own, shared) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
 }
 
 impl Default for SuspendDetector {
