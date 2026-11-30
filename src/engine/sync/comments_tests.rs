@@ -399,6 +399,59 @@ async fn execute_command_for_mention_skips_on_ack_failure() {
     );
 }
 
+/// A later skipped comment must not move the cursor past a mention whose reaction failed.
+#[serial(cooldown_state)]
+#[tokio::test]
+async fn ack_failure_holds_cursor_before_later_skipped_comment() {
+    cooldown::reset_global_state().await;
+    let backend: Arc<AckTrackingBackend> = AckTrackingBackend::new(true);
+    let store: Arc<TaskStore> = Arc::new(TaskStore::open_memory().await.unwrap());
+
+    let initial_ts = "2026-01-01T00:00:00Z";
+    store
+        .kv_set("mentions_last_checked", initial_ts)
+        .await
+        .unwrap();
+
+    let issue_url = Some("https://api.github.com/repos/owner/repo/issues/42".to_string());
+    let mentions = [
+        Mention {
+            id: "mention-failed".into(),
+            body: "@bot /retry".into(),
+            author: "alice".into(),
+            created_at: "2026-01-02T00:00:00Z".into(),
+            issue_url: issue_url.clone(),
+        },
+        Mention {
+            id: "unrelated".into(),
+            body: "just a comment".into(),
+            author: "bob".into(),
+            created_at: "2026-01-02T00:01:00Z".into(),
+            issue_url,
+        },
+    ];
+
+    let backend_trait: Arc<dyn ExternalBackend> = Arc::<AckTrackingBackend>::clone(&backend);
+    let task_manager = Arc::new(TaskManager::new(Arc::clone(&backend_trait)));
+
+    scan_comments(
+        &backend_trait,
+        Some(&store),
+        "owner/repo",
+        &task_manager,
+        Some(&mentions),
+    )
+    .await
+    .unwrap();
+
+    let cursor = store.kv_get("mentions_last_checked").await.unwrap();
+    assert_eq!(
+        cursor.as_deref(),
+        Some(initial_ts),
+        "cursor must stay before the mention whose reaction failed"
+    );
+}
+
 /// GitHub stub whose `get_issue` fails once, then succeeds.
 #[derive(Default)]
 struct FlakyGh {
