@@ -115,6 +115,7 @@ pub fn add(
         external: true,
         notify: false,
         notify_target: None,
+        sandbox: None,
         prompt_file: None,
     };
 

@@ -70,6 +70,10 @@ pub struct Job {
     /// Only used when `notify: true`. Falls back to `channels.telegram.chat_id`.
     #[serde(default)]
     pub notify_target: Option<String>,
+    /// `Some(false)` runs this job's agent outside the OS sandbox, for a job that drives an app
+    /// over Apple Events, which no sandboxed process may send. Unset follows the project
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
     /// Path to the `prompts/jobs/*.md` file this job was loaded from, if any.
     ///
     /// `None` means the job was defined inline in `.orch.yml` / `config.yml`.
@@ -269,6 +273,8 @@ struct JobFrontmatter {
     command: Option<String>,
     #[serde(default)]
     dir: Option<String>,
+    #[serde(default)]
+    sandbox: Option<bool>,
 }
 
 /// Split a markdown file into (frontmatter, body). Returns `None` if the file
@@ -327,10 +333,39 @@ pub fn scan_prompt_jobs(base_dir: &Path) -> anyhow::Result<Vec<Job>> {
             external: meta.external,
             notify: meta.notify,
             notify_target: meta.notify_target,
+            sandbox: meta.sandbox,
             prompt_file: Some(path.clone()),
         });
     }
     Ok(jobs)
+}
+
+/// Whether the job that started `task_id` turns the sandbox off. The jobs are read from the main
+/// checkout, which the agent cannot write, so only a merged change can turn it off
+pub async fn sandbox_off_for(
+    store: &TaskStore,
+    repo: &str,
+    project_dir: &Path,
+    task_id: &str,
+) -> bool {
+    let Ok(states) = store.list_job_states(repo).await else {
+        return false;
+    };
+    let Some(job_id) = states
+        .into_iter()
+        .find(|s| s.active_task_id.as_deref() == Some(task_id))
+        .map(|s| s.job_id)
+    else {
+        return false;
+    };
+
+    let path = project_dir.join(".orch.yml");
+    let Ok(Ok(jobs)) = task::spawn_blocking(move || load_jobs(&path)).await else {
+        return false;
+    };
+
+    jobs.iter()
+        .any(|j| j.id == job_id && j.sandbox == Some(false))
 }
 
 /// Save jobs back to the config file, preserving all other keys.
@@ -1020,6 +1055,7 @@ mod tests {
             external: false,
             notify: false,
             notify_target: None,
+            sandbox: None,
             prompt_file: None,
         }
     }
@@ -1384,6 +1420,33 @@ jobs:
         );
         let err = load_jobs(&cfg).unwrap_err().to_string();
         assert!(err.contains("duplicate job id"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_job_with_sandbox_false_turns_it_off_for_its_task_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_dir = dir.path().join("prompts/jobs");
+        fs::create_dir_all(&jobs_dir).unwrap();
+        fs::write(
+            jobs_dir.join("mail.md"),
+            "---\nid: mail\nschedule: '0 8 * * *'\ntitle: Mail\nsandbox: false\n---\n\nbody\n",
+        )
+        .unwrap();
+        fs::write(
+            jobs_dir.join("other.md"),
+            "---\nid: other\nschedule: '0 8 * * *'\ntitle: Other\n---\n\nbody\n",
+        )
+        .unwrap();
+        let store = TaskStore::open_memory().await.unwrap();
+        for (job, task) in [("mail", "internal:1"), ("other", "internal:2")] {
+            let mut state = JobState::new("owner/repo", job);
+            state.active_task_id = Some(task.to_string());
+            store.upsert_job_state(&state).await.unwrap();
+        }
+
+        assert!(sandbox_off_for(&store, "owner/repo", dir.path(), "internal:1").await);
+        assert!(!sandbox_off_for(&store, "owner/repo", dir.path(), "internal:2").await);
+        assert!(!sandbox_off_for(&store, "owner/repo", dir.path(), "internal:3").await);
     }
 
     #[test]
