@@ -1182,13 +1182,10 @@ async fn cleanup_sessions_and_worktree(
                         task_id,
                         "killing tmux session for closed task"
                     );
-                    match tmux.kill_session(name).await {
-                        Err(e) => {
-                            tracing::warn!(session = name, err = %e, "failed to kill session on close");
-                        }
-                        _ => {
-                            println!("  killed session {name}");
-                        }
+                    if let Err(e) = tmux.kill_session(name).await {
+                        tracing::warn!(session = name, err = %e, "failed to kill session on close");
+                    } else {
+                        println!("  killed session {name}");
                     }
                 }
             }

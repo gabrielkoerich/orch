@@ -255,26 +255,26 @@ fn truncate_err_cjk() {
 fn session_is_for_task_scopes_to_repo_when_issue_numbers_overlap() {
     let tmux = TmuxManager::new();
     let expected = tmux.session_name("owner/a", "42");
-    assert!(session_is_for_task(
-        &tmux.session_name("owner/a", "42"),
-        &expected
-    ));
-    assert!(session_is_for_task(
-        &tmux.session_name("owner/a", "42-review"),
-        &expected
-    ));
-    assert!(!session_is_for_task(
-        &tmux.session_name("owner/b", "42"),
-        &expected
-    ));
-    assert!(!session_is_for_task(
-        &tmux.session_name("owner/b", "42-review"),
-        &expected
-    ));
-    assert!(!session_is_for_task(
-        &tmux.session_name("owner/a", "420"),
-        &expected
-    ));
+    assert!(
+        session_is_for_task(&tmux.session_name("owner/a", "42"), &expected),
+        "a#42 must match its own session"
+    );
+    assert!(
+        session_is_for_task(&tmux.session_name("owner/a", "42-review"), &expected),
+        "a#42 must match its reviewer"
+    );
+    assert!(
+        !session_is_for_task(&tmux.session_name("owner/b", "42"), &expected),
+        "a#42 must not match b#42"
+    );
+    assert!(
+        !session_is_for_task(&tmux.session_name("owner/b", "42-review"), &expected),
+        "a#42 must not match the b#42 reviewer"
+    );
+    assert!(
+        !session_is_for_task(&tmux.session_name("owner/a", "420"), &expected),
+        "a#42 must not match a#420"
+    );
 }
 
 /// `orch task close` on a#42 must leave b#42 and its reviewer running (#4184)
@@ -292,13 +292,11 @@ async fn close_cleanup_does_not_kill_same_numbered_sessions_in_other_projects() 
     ];
     let mut created = Vec::new();
     for (repo, id) in specs {
-        match tmux.create_session(repo, id, "/tmp", "sleep 30", &[]).await {
-            Ok(name) => created.push(name),
-            Err(_) => {
-                eprintln!("Skipping test: tmux not available or failed to create test session");
-                return;
-            }
-        }
+        let Ok(name) = tmux.create_session(repo, id, "/tmp", "sleep 30", &[]).await else {
+            eprintln!("Skipping test: tmux not available or failed to create test session");
+            return;
+        };
+        created.push(name);
     }
     let _guards: Vec<_> = created
         .iter()
