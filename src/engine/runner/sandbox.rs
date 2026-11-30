@@ -75,6 +75,7 @@ const KEYCHAIN: &str = "com.apple.SecurityServer";
 const TASK_MACH_SERVICES: &[&str] = &["com.apple.TrustEvaluationAgent", "com.apple.lsd.mapdb"];
 
 const CLANG_MODULE_CACHE: &str = "Library/Caches/orch/clang-module-cache";
+const XCRUN_DB: &str = "Library/Caches/orch/xcrun_db";
 
 /// The calendar, which scheduled jobs read. A GitHub-issue task has no use for it
 const JOB_MACH_SERVICES: &[&str] = &["com.apple.CalendarAgent"];
@@ -370,14 +371,18 @@ pub fn package_config(home: &Path, temp: &Path) -> Vec<(&'static str, PathBuf)> 
 }
 
 /**
- * Compiler caches moved out of the per-user cache dir under `/var/folders`, which the sandbox does
- * not let an agent write. clang and swiftc put their module cache there on macOS, so a Swift build
- * fails. The new one sits under `~/Library/Caches`, kept between runs and apart from the operator's
- * own builds, which never load a module an agent compiled
+ * Compiler caches moved out of the per-user dirs under `/var/folders`, which the sandbox does not
+ * let an agent write. clang and swiftc keep their module cache there on macOS, so a Swift build
+ * fails, and xcrun its SDK lookup cache, so every `cc` call warns. The new ones sit under
+ * `~/Library/Caches`, kept between runs and apart from the operator's own builds, which never load
+ * a module an agent compiled
  **/
 pub fn cache_env(home: &Path) -> Vec<(&'static str, PathBuf)> {
     if cfg!(target_os = "macos") {
-        vec![("CLANG_MODULE_CACHE_PATH", home.join(CLANG_MODULE_CACHE))]
+        vec![
+            ("CLANG_MODULE_CACHE_PATH", home.join(CLANG_MODULE_CACHE)),
+            ("xcrun_db", home.join(XCRUN_DB)),
+        ]
     } else {
         Vec::new()
     }
@@ -1348,7 +1353,7 @@ mod tests {
     }
 
     #[test]
-    fn the_clang_module_cache_is_writable_on_macos() {
+    fn the_compiler_caches_are_writable_on_macos() {
         let (_root, run) = fixture(false);
         fs::create_dir_all(run.home.join("Library/Caches")).unwrap();
         let p = policy(&run);

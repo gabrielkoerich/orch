@@ -121,6 +121,10 @@ What the policy costs:
 
 `~/.npmrc`, `~/.config/uv` and `~/.config/pip` are hidden, since they can hold a registry token. So that an install inside the sandbox still follows the operator's rules, such as a minimum package age, orch writes a copy of each file without its credentials into the run's temp dir and points the tool at it with `NPM_CONFIG_USERCONFIG`, `UV_CONFIG_FILE` and `PIP_CONFIG_FILE`. `.npmrc` loses its credential lines. `uv.toml` and `pip.conf` are copied only when they hold no credential, since a dropped line can break them.
 
+### Compiler caches
+
+On macOS, clang, swiftc and xcrun keep caches in the per-user dirs under `/var/folders`, which an agent cannot write. orch points them at `~/Library/Caches/orch` with `CLANG_MODULE_CACHE_PATH` and `xcrun_db`. The caches stay warm between runs, and the operator's own builds never load a module an agent compiled.
+
 ### More paths
 
 The config adds paths to the policy:
