@@ -981,8 +981,10 @@ async fn run_opencode_models_cli_inner(
         return (vec![], "command_not_found");
     }
 
+    // A private server, since the background service can stay behind, and inside the sandbox,
+    // where an agent runs orch, a missing service makes opencode run `ps`, which the sandbox denies
     let mut cmd = Command::new(program);
-    cmd.args(["models"])
+    cmd.args(["models", "--standalone"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

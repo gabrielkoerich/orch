@@ -481,6 +481,23 @@ fn live_opencode_discovery_is_skipped_in_test_builds() {
     assert!(models.is_empty(), "{models:?}");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn models_cli_runs_a_private_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("opencode");
+    fs::write(
+        &script,
+        "#!/bin/sh\n[ \"$*\" = \"models --standalone\" ] && echo test-model-free\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, Permissions::from_mode(0o755)).unwrap();
+
+    let (models, _) =
+        run_opencode_models_cli_inner(script.to_str().unwrap(), Duration::from_secs(30)).await;
+    assert_eq!(models, vec!["test-model-free".to_string()]);
+}
+
 /// The stub stands in for opencode 2.2.1, which starts `opencode serve --service`
 /// as a child that outlives it
 #[cfg(unix)]
