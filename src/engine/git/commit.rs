@@ -3,8 +3,9 @@
 
 use super::shipcheck::Shipcheck;
 use std::path::Path;
-use std::process::Output;
+use std::process::{Output, Stdio};
 
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::config;
@@ -44,13 +45,29 @@ pub enum When {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    Committed,
-    Nothing,
+    Committed {
+        /// Staged blobs left out because they are over GitHub's 100 MiB limit
+        skipped_oversized: Vec<String>,
+    },
+    Nothing {
+        skipped_oversized: Vec<String>,
+    },
     /// The commit did not happen, and the tree is as it was. shipcheck refuses a tree without a passing run
     Refused {
         by: Tool,
         reason: String,
     },
+}
+
+/// GitHub refuses a push that holds a blob over 100 MiB (GH001)
+pub(crate) const MAX_BLOB_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Last-error text when `commit_all` leaves blobs over GitHub's size limit unstaged
+pub(crate) fn oversized_commit_note(paths: &[String]) -> String {
+    format!(
+        "left files over GitHub's size limit out of the commit: {}",
+        paths.join(", ")
+    )
 }
 
 fn identity(agent: &str) -> (String, String) {
@@ -91,7 +108,9 @@ async fn shipcheck_commit(
         .output_with_context()
         .await?;
     if out.status.success() {
-        return Ok(Outcome::Committed);
+        return Ok(Outcome::Committed {
+            skipped_oversized: Vec::new(),
+        });
     }
 
     let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -122,7 +141,9 @@ async fn commit_with(
     when: When,
 ) -> anyhow::Result<Outcome> {
     if !has_changes(dir).await {
-        return Ok(Outcome::Nothing);
+        return Ok(Outcome::Nothing {
+            skipped_oversized: Vec::new(),
+        });
     }
 
     if tool == Tool::Shipcheck {
@@ -150,9 +171,20 @@ async fn commit_with(
         });
     }
 
+    let skipped_oversized = unstage_oversized(dir, MAX_BLOB_BYTES).await?;
+    if !skipped_oversized.is_empty() {
+        tracing::warn!(
+            files = ?skipped_oversized,
+            "left files over GitHub's size limit out of the commit"
+        );
+        if !has_staged(dir).await {
+            return Ok(Outcome::Nothing { skipped_oversized });
+        }
+    }
+
     let out = git_commit(dir, message, agent).await?;
     if out.status.success() {
-        return Ok(Outcome::Committed);
+        return Ok(Outcome::Committed { skipped_oversized });
     }
 
     let reason = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -161,6 +193,111 @@ async fn commit_with(
         by: Tool::Git,
         reason,
     })
+}
+
+/// Unstage every staged blob larger than `limit` and return its path. The staged size is what
+/// gets pushed, so an LFS pointer stays staged however large the file on disk is
+async fn unstage_oversized(dir: &Path, limit: u64) -> anyhow::Result<Vec<String>> {
+    let raw = Command::new("git")
+        .args([
+            "diff",
+            "--cached",
+            "--raw",
+            "--full-index",
+            "--no-renames",
+            "-z",
+            "--diff-filter=AMT",
+        ])
+        .current_dir(dir)
+        .output_with_context()
+        .await?;
+    if !raw.status.success() {
+        return Ok(Vec::new());
+    }
+
+    let entries = parse_raw_diff(&String::from_utf8_lossy(&raw.stdout));
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut child = Command::new("git")
+        .args(["cat-file", "--batch-check=%(objectsize)"])
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = entries
+        .iter()
+        .map(|(sha, _)| sha.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    input.push('\n');
+    {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("git cat-file stdin closed"))?;
+        stdin.write_all(input.as_bytes()).await?;
+    }
+
+    let sizes = child.wait_with_output().await?;
+    if !sizes.status.success() {
+        anyhow::bail!(
+            "git cat-file failed: {}",
+            String::from_utf8_lossy(&sizes.stderr).trim()
+        );
+    }
+
+    let oversized: Vec<String> = String::from_utf8_lossy(&sizes.stdout)
+        .lines()
+        .zip(&entries)
+        .filter(|(size, _)| size.trim().parse::<u64>().is_ok_and(|n| n > limit))
+        .map(|(_, (_, path))| path.clone())
+        .collect();
+    if oversized.is_empty() {
+        return Ok(oversized);
+    }
+
+    let restore = Command::new("git")
+        .args(["--literal-pathspecs", "restore", "--staged", "--"])
+        .args(&oversized)
+        .current_dir(dir)
+        .output_with_context()
+        .await?;
+    if !restore.status.success() {
+        anyhow::bail!(
+            "failed to unstage files over GitHub's size limit: {}",
+            String::from_utf8_lossy(&restore.stderr).trim()
+        );
+    }
+
+    Ok(oversized)
+}
+
+/// The new blob sha and path of each entry in `git diff --raw -z`, gitlinks left out
+fn parse_raw_diff(out: &str) -> Vec<(String, String)> {
+    let mut fields = out.split('\0');
+    let mut entries = Vec::new();
+    while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+        let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        if let [_, mode, _, sha, _] = parts[..]
+            && mode != "160000"
+        {
+            entries.push((sha.to_string(), path.to_string()));
+        }
+    }
+    entries
+}
+
+async fn has_staged(dir: &Path) -> bool {
+    Command::new("git")
+        .args(["diff", "--cached", "--quiet"])
+        .current_dir(dir)
+        .status()
+        .await
+        .is_ok_and(|s| !s.success())
 }
 
 /// Leave a failed commit's files unstaged, so the next check sees them and can retry cleanly
@@ -289,9 +426,16 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out, Outcome::Committed);
-        assert!(
-            git(dir.path(), &["log", "-1", "--format=%s%n%an"]).starts_with("step\nclaude[bot]")
+        assert_eq!(
+            out,
+            Outcome::Committed {
+                skipped_oversized: vec![]
+            }
+        );
+        let (name, _) = identity("claude");
+        assert_eq!(
+            git(dir.path(), &["log", "-1", "--format=%s%n%an"]).trim(),
+            format!("step\n{name}")
         );
         let out = commit_with(
             dir.path(),
@@ -303,7 +447,42 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out, Outcome::Nothing);
+        assert_eq!(
+            out,
+            Outcome::Nothing {
+                skipped_oversized: vec![]
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_blobs_are_unstaged_and_the_rest_stays_staged() {
+        let dir = repo();
+        fs::write(dir.path().join("big file.db"), vec![0u8; 64]).unwrap();
+        fs::write(dir.path().join("small.txt"), "s").unwrap();
+        fs::write(dir.path().join("base.txt"), vec![1u8; 64]).unwrap();
+        git(dir.path(), &["add", "-A"]);
+        let skipped = unstage_oversized(dir.path(), 32).await.unwrap();
+        assert_eq!(
+            skipped,
+            vec!["base.txt".to_string(), "big file.db".to_string()]
+        );
+        assert_eq!(
+            git(dir.path(), &["diff", "--cached", "--name-only"]),
+            "small.txt\n"
+        );
+        assert!(has_staged(dir.path()).await);
+        assert!(unstage_oversized(dir.path(), 32).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_tree_with_only_oversized_blobs_stages_nothing() {
+        let dir = repo();
+        fs::write(dir.path().join("big.db"), vec![0u8; 64]).unwrap();
+        git(dir.path(), &["add", "-A"]);
+        unstage_oversized(dir.path(), 32).await.unwrap();
+        assert!(!has_staged(dir.path()).await);
+        assert_eq!(git(dir.path(), &["status", "--porcelain"]), "?? big.db\n");
     }
 
     #[tokio::test]
@@ -353,7 +532,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out, Outcome::Committed);
+        assert_eq!(
+            out,
+            Outcome::Committed {
+                skipped_oversized: vec![]
+            }
+        );
         assert_eq!(
             git(dir.path(), &["log", "-1", "--format=%s"]).trim(),
             "tested step"
@@ -376,11 +560,38 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out, Outcome::Committed);
+        assert_eq!(
+            out,
+            Outcome::Committed {
+                skipped_oversized: vec![]
+            }
+        );
         assert_eq!(git(dir.path(), &["status", "--porcelain"]), "");
         assert_eq!(
             git(dir.path(), &["log", "-1", "--format=%s"]).trim(),
             "final"
+        );
+    }
+
+    #[test]
+    fn oversized_commit_note_lists_the_paths() {
+        assert_eq!(
+            oversized_commit_note(&["data/x.sqlite".to_string(), "a.bin".to_string()]),
+            "left files over GitHub's size limit out of the commit: data/x.sqlite, a.bin"
+        );
+    }
+
+    #[test]
+    fn parse_raw_diff_reads_blob_paths_and_skips_gitlinks() {
+        let out = ":100644 100644 oldsha newsha M\0src/a.rs\0\
+:000000 100644 0000000 blobsha A\0big file.db\0\
+:100644 160000 oldsha subsha T\0vendor/lib\0";
+        assert_eq!(
+            parse_raw_diff(out),
+            vec![
+                ("newsha".to_string(), "src/a.rs".to_string()),
+                ("blobsha".to_string(), "big file.db".to_string()),
+            ]
         );
     }
 }

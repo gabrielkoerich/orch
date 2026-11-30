@@ -27,7 +27,10 @@ pub(crate) use push::{
     clear_push_lease, force_push_leased, record_push_lease, sanitize_git_output,
     sanitize_push_error,
 };
-pub use push::{is_missing_remote_ref_error, is_transient_network_error, push_branch};
+pub use push::{
+    is_large_file_error, is_missing_remote_ref_error, is_transient_network_error, large_file_lines,
+    push_branch,
+};
 use tokio::process::Command;
 use tokio::time;
 
@@ -318,6 +321,13 @@ async fn restore_stash_by_hash(dir: &Path, stash_hash: Option<&str>) {
     }
 }
 
+/// What [`auto_commit`] did, including blobs left unstaged because they exceed GitHub's size limit
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoCommit {
+    pub committed: bool,
+    pub skipped_oversized: Vec<String>,
+}
+
 /// Commit what the agent left, with the tool the repository uses (see `commit`).
 pub async fn auto_commit(
     dir: &Path,
@@ -326,26 +336,38 @@ pub async fn auto_commit(
     agent: &str,
     attempt: u32,
     when: commit::When,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<AutoCommit> {
     if !commit::has_changes(dir).await {
-        return Ok(false);
+        return Ok(AutoCommit {
+            committed: false,
+            skipped_oversized: Vec::new(),
+        });
     }
 
     tracing::info!(task_id, "auto-committing uncommitted changes");
     let task_ref = format_task_ref(task_id);
     let message = format!("{title}\n\nTask {task_ref}\nAgent: {agent}\nAttempt: {attempt}");
     match commit::commit_all(dir, &message, agent, when).await? {
-        commit::Outcome::Committed => {
+        commit::Outcome::Committed { skipped_oversized } => {
             tracing::info!(task_id, "auto-commit succeeded");
-            Ok(true)
+            Ok(AutoCommit {
+                committed: true,
+                skipped_oversized,
+            })
         }
-        commit::Outcome::Nothing => Ok(false),
+        commit::Outcome::Nothing { skipped_oversized } => Ok(AutoCommit {
+            committed: false,
+            skipped_oversized,
+        }),
         commit::Outcome::Refused {
             by: commit::Tool::Git,
             reason,
         } => {
             tracing::warn!(task_id, err = %reason, "git commit failed");
-            Ok(false)
+            Ok(AutoCommit {
+                committed: false,
+                skipped_oversized: Vec::new(),
+            })
         }
         commit::Outcome::Refused { reason, .. } => anyhow::bail!(reason),
     }

@@ -2,6 +2,8 @@ use super::*;
 use crate::backends::test_helpers::NoopBackend;
 use crate::engine::ci;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -626,6 +628,73 @@ async fn push_allows_review_holds_until_an_engine_push_on_an_existing_pr() {
     assert_eq!(after.pr_number, Some(12));
     assert_eq!(after.push_failures, 0);
     assert!(after.last_error.is_empty());
+}
+
+/// GitHub's size-limit refusal on an engine retry blocks, another agent would push the same blob
+#[cfg(unix)]
+#[tokio::test]
+async fn push_allows_review_blocks_a_file_over_the_size_limit() {
+    let repo = "owner/repo";
+    let (store, task_manager, task, store_id) = needs_review_task(repo, "push-retry-gh001").await;
+    let fx = review_push_fixture();
+    fs::create_dir_all(fx.clone.join("data")).unwrap();
+    fs::write(fx.clone.join("data/big.db"), "huge").unwrap();
+    git(&fx.clone, &["add", "."]);
+    git(&fx.clone, &["commit", "-m", "big"]);
+    fs::write(fx.clone.join("kept.txt"), "kept").unwrap();
+    git(&fx.clone, &["add", "."]);
+    git(&fx.clone, &["commit", "-m", "kept"]);
+    let hook = fx.remote.join("hooks/pre-receive");
+    fs::write(
+        &hook,
+        "#!/bin/sh\n\
+while read old new ref; do\n\
+  if git rev-list --objects \"$new\" --not --branches | grep -q ' data/big.db$'; then\n\
+    echo \"error: File data/big.db is 4827.71 MB; this exceeds GitHub's file size limit of 100.00 MB\" >&2\n\
+    echo 'error: GH001: Large files detected.' >&2\n\
+    exit 1\n\
+  fi\n\
+done\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    store
+        .set_fields(
+            store_id,
+            &[
+                ("worktree", serde_json::json!(fx.clone.to_str().unwrap())),
+                ("branch", serde_json::json!("feature")),
+                (
+                    "last_error",
+                    serde_json::json!(
+                        "push failed: remote: fatal error in commit_refs\n ! [remote rejected] feature -> feature (pre-receive hook declined)"
+                    ),
+                ),
+                ("push_failures", serde_json::json!(1)),
+            ],
+        )
+        .await
+        .unwrap();
+    store
+        .kv_set(&format!("push_retry_at:{repo}#{}", task.id.0), "0")
+        .await
+        .unwrap();
+
+    assert!(
+        !push_allows_review(&store, &task_manager, repo, &task).await,
+        "a size rejection must not start the review"
+    );
+    let after = store.get(store_id).await.unwrap();
+    assert_eq!(after.status, TaskStatus::Blocked);
+    assert_eq!(after.push_failures, 1);
+    assert!(
+        after
+            .block_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("data/big.db") && r.contains("4827.71 MB")),
+        "block_reason must name the refused file: {:?}",
+        after.block_reason
+    );
 }
 
 #[tokio::test]

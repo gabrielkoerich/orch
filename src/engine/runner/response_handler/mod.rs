@@ -111,6 +111,9 @@ struct DecisionInput<'a> {
     /// Push was attempted and commits existed, but the push error contained a
     /// `workflow` scope complaint — non-retryable.
     is_workflow_scope_failure: bool,
+    /// GitHub refused a file over its size limit (GH001). The blob sits in the branch history,
+    /// so another agent run pushes the same object
+    is_large_file_failure: bool,
     /// Push failure recovery attempted a rebase but failed (for example due to
     /// conflicts). This is non-retryable without human intervention.
     is_rebase_conflict_failure: bool,
@@ -162,7 +165,10 @@ struct DecisionInput<'a> {
 /// current run), and all store side-effects (clearing agent/model, writing
 /// last_error) must be applied **after** based on the returned status.
 fn classify_final_status(input: &DecisionInput<'_>) -> String {
-    if input.is_workflow_scope_failure || input.is_rebase_conflict_failure {
+    if input.is_workflow_scope_failure
+        || input.is_large_file_failure
+        || input.is_rebase_conflict_failure
+    {
         "blocked".to_string()
     } else if input.push_failed {
         if input.is_transient_push_failure && input.push_failures < push_retry::MAX_PUSH_FAILURES {
@@ -352,6 +358,7 @@ struct GitOpsResult {
 struct PushFailureState {
     push_failed: bool,
     is_workflow_scope_failure: bool,
+    is_large_file_failure: bool,
     is_rebase_conflict_failure: bool,
     /// GitHub or network error that the engine retries with a backoff, without an agent run.
     is_transient_failure: bool,
@@ -371,7 +378,7 @@ async fn auto_commit_changes(
     agent_name: &str,
     new_attempts: u32,
 ) {
-    if let Err(e) = git_ops::auto_commit(
+    match git_ops::auto_commit(
         work_dir,
         ctx.task_id,
         task_title,
@@ -381,12 +388,34 @@ async fn auto_commit_changes(
     )
     .await
     {
-        tracing::error!(task_id = ctx.task_id, error = ?e, "auto commit failed");
-        ctx.set(&[(
-            "last_error",
-            serde_json::json!(format!("auto commit failed: {e}")),
-        )])
-        .await;
+        Ok(result) if !result.skipped_oversized.is_empty() => {
+            let note = commit::oversized_commit_note(&result.skipped_oversized);
+            tracing::warn!(
+                task_id = ctx.task_id,
+                files = ?result.skipped_oversized,
+                "left files over GitHub's size limit out of the commit"
+            );
+            ctx.append_activity(
+                "commit",
+                Some(agent_name),
+                None,
+                Some(&serde_json::json!({
+                    "status": "skipped_oversized",
+                    "files": result.skipped_oversized,
+                })),
+            )
+            .await;
+            ctx.set(&[("last_error", serde_json::json!(note))]).await;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::error!(task_id = ctx.task_id, error = ?e, "auto commit failed");
+            ctx.set(&[(
+                "last_error",
+                serde_json::json!(format!("auto commit failed: {e}")),
+            )])
+            .await;
+        }
     }
 }
 
@@ -1203,6 +1232,19 @@ fn superseded_conflict_pr(
         .and_then(|n| u64::try_from(n).ok())
 }
 
+/// The block reason for a push GitHub refused for a file over its size limit, from the remote's file lines
+pub(crate) fn large_file_block_reason(err: &str) -> String {
+    let files = git_ops::large_file_lines(err);
+    let detail = if files.is_empty() {
+        "a file exceeds GitHub's file size limit".to_string()
+    } else {
+        files.join("; ")
+    };
+    format!(
+        "push refused: {detail}. Remove the file from the branch history or track it with Git LFS, then unblock the task"
+    )
+}
+
 /// Read push-failure state from the store and increment `push_failures` if needed.
 async fn detect_push_failure_state(
     ctx: &StoreCtx<'_>,
@@ -1226,11 +1268,14 @@ async fn detect_push_failure_state(
             || (stored_last_error.contains("refusing to allow")
                 && stored_last_error.contains("workflow")));
 
+    let is_large_file_failure = push_failed && git_ops::is_large_file_error(&stored_last_error);
+
     let is_rebase_conflict_failure =
         push_failed && stored_last_error.contains("push failed and rebase failed:");
 
     let is_transient_failure = push_failed
         && !is_workflow_scope_failure
+        && !is_large_file_failure
         && !is_rebase_conflict_failure
         && git_ops::is_transient_network_error(&stored_last_error);
 
@@ -1238,7 +1283,10 @@ async fn detect_push_failure_state(
     // Workflow-scope failures are non-retryable and blocked immediately; do not
     // increment this retry counter for them so that later normal push failures
     // are not prematurely blocked.
-    let push_failures = if push_failed && !is_workflow_scope_failure && !is_rebase_conflict_failure
+    let push_failures = if push_failed
+        && !is_workflow_scope_failure
+        && !is_large_file_failure
+        && !is_rebase_conflict_failure
     {
         match ctx.increment("push_failures").await {
             Ok(v) => v,
@@ -1262,6 +1310,7 @@ async fn detect_push_failure_state(
     PushFailureState {
         push_failed,
         is_workflow_scope_failure,
+        is_large_file_failure,
         is_rebase_conflict_failure,
         is_transient_failure,
         push_failures,
@@ -1437,6 +1486,18 @@ async fn apply_post_decision_effects(
                 push_state.stored_last_error
             )),
         )])
+        .await;
+    } else if push_state.is_large_file_failure {
+        let reason = large_file_block_reason(&push_state.stored_last_error);
+        tracing::error!(
+            task_id = ctx.task_id,
+            reason = %reason,
+            "push refused a file over GitHub's size limit, blocking (another agent would push the same blob)"
+        );
+        ctx.set(&[
+            ("last_error", serde_json::json!(reason)),
+            ("block_reason", serde_json::json!(reason)),
+        ])
         .await;
     } else if push_state.is_rebase_conflict_failure {
         tracing::error!(
@@ -1732,6 +1793,7 @@ pub async fn handle_success(
     // Determine whether we are entering the no-code-reroute branch (all
     // earlier chain conditions are false + done + requires_pr).
     let is_no_code_reroute = !push_state.is_workflow_scope_failure
+        && !push_state.is_large_file_failure
         && !push_state.push_failed
         && (resp.status == "done" || resp.status == "completed")
         && !has_delegations
@@ -1780,6 +1842,7 @@ pub async fn handle_success(
     let final_status_owned = classify_final_status(&DecisionInput {
         agent_status: &resp.status,
         is_workflow_scope_failure: push_state.is_workflow_scope_failure,
+        is_large_file_failure: push_state.is_large_file_failure,
         is_rebase_conflict_failure: push_state.is_rebase_conflict_failure,
         push_failed: push_state.push_failed,
         push_failures: push_state.push_failures,

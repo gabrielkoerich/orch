@@ -349,6 +349,27 @@ fn classify_workflow_scope_failure_blocks() {
     assert_eq!(status, "blocked");
 }
 
+/// One push GitHub refused for a file over its size limit blocks, another agent would push the same blob
+#[test]
+fn classify_large_file_failure_blocks_on_the_first_rejection() {
+    let status = classify_final_status(&DecisionInput {
+        is_large_file_failure: true,
+        push_failed: true,
+        ..Default::default()
+    });
+    assert_eq!(status, "blocked");
+}
+
+#[test]
+fn large_file_block_reason_names_the_refused_file() {
+    let err = "push failed: remote: error: File data/x.sqlite is 4827.71 MB; this exceeds GitHub's file size limit of 100.00 MB\nremote: error: GH001: Large files detected.";
+    let reason = large_file_block_reason(err);
+    assert!(
+        reason.starts_with("push refused: File data/x.sqlite is 4827.71 MB; this exceeds"),
+        "{reason}"
+    );
+}
+
 /// Branch 1b: automatic rebase recovery failed (conflicts) → block immediately.
 #[test]
 fn classify_rebase_conflict_failure_blocks() {

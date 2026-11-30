@@ -5,6 +5,7 @@ use super::push::LEASE_FALLBACKS;
 use super::push::expected_force_sha;
 use super::push::is_github_branch_update;
 use super::push::is_stale_lease_error;
+use super::push::oversized_paths;
 use super::push::push_needs_rebase;
 use super::push::read_push_lease;
 use super::push::resolve_push_branch;
@@ -153,6 +154,99 @@ fn is_transient_network_error_rejects_ref_rejections() {
     assert!(!is_transient_network_error(
         "remote: error: GH006: Protected branch update failed"
     ));
+    assert!(!is_transient_network_error(GH001));
+}
+
+const GH001: &str = "remote: error: Trace: 1f2e\n\
+remote: error: File data/big.db is 4827.71 MB; this exceeds GitHub's file size limit of 100.00 MB\n\
+remote: error: GH001: Large files detected. You may want to try Git Large File Storage - https://git-lfs.github.com.\n\
+To github.com:o/r.git\n\
+ ! [remote rejected] b -> b (pre-receive hook declined)\n\
+error: failed to push some refs to 'github.com:o/r.git'";
+
+#[test]
+fn is_transient_network_error_rejects_a_file_over_the_size_limit() {
+    assert!(!is_transient_network_error(GH001));
+    assert!(is_large_file_error(GH001));
+    assert!(!is_large_file_error(
+        "remote: warning: GH001: Large files detected. You may want to try Git Large File Storage"
+    ));
+    assert_eq!(
+        large_file_lines(GH001),
+        vec![
+            "File data/big.db is 4827.71 MB; this exceeds GitHub's file size limit of 100.00 MB"
+                .to_string()
+        ]
+    );
+    assert_eq!(oversized_paths(GH001), vec!["data/big.db".to_string()]);
+}
+
+/// An origin whose pre-receive hook refuses `data/big.db` the way GitHub refuses a file over 100 MB
+#[cfg(unix)]
+fn refuse_big_db(bare: &Path) {
+    let hook = bare.join("hooks/pre-receive");
+    fs::write(
+        &hook,
+        "#!/bin/sh\n\
+while read old new ref; do\n\
+  if git rev-list --objects \"$new\" --not --branches | grep -q ' data/big.db$'; then\n\
+    echo \"error: File data/big.db is 4827.71 MB; this exceeds GitHub's file size limit of 100.00 MB\" >&2\n\
+    echo 'error: GH001: Large files detected.' >&2\n\
+    exit 1\n\
+  fi\n\
+done\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn push_drops_an_oversized_file_from_the_unpushed_tip() {
+    let root = tempfile::tempdir().unwrap();
+    let (bare, a) = publish_feature(root.path());
+    refuse_big_db(&bare);
+    fs::create_dir_all(a.join("data")).unwrap();
+    fs::write(a.join("data/big.db"), "huge").unwrap();
+    fs::write(a.join("kept.txt"), "kept").unwrap();
+    git_ok(&a, &["add", "-A"]);
+    git_ok(&a, &["commit", "-m", "auto commit"]);
+
+    assert!(push_branch(&a, "feature", "main").await.unwrap());
+    let files = process::Command::new("git")
+        .args(["ls-tree", "-r", "--name-only", "refs/heads/feature"])
+        .current_dir(&bare)
+        .output()
+        .unwrap();
+    let files = String::from_utf8_lossy(&files.stdout);
+    assert!(files.contains("kept.txt"), "{files}");
+    assert!(!files.contains("big.db"), "{files}");
+    assert!(a.join("data/big.db").exists());
+    let subject = process::Command::new("git")
+        .args(["log", "-1", "--format=%s"])
+        .current_dir(&a)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&subject.stdout).trim(),
+        "auto commit"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn push_keeps_the_branch_when_an_older_commit_holds_the_oversized_file() {
+    let root = tempfile::tempdir().unwrap();
+    let (bare, a) = publish_feature(root.path());
+    refuse_big_db(&bare);
+    fs::create_dir_all(a.join("data")).unwrap();
+    write_commit(&a, "data/big.db", "huge", "big");
+    write_commit(&a, "kept.txt", "kept", "kept");
+    let head = git_sha(&a, "HEAD");
+
+    let err = push_branch(&a, "feature", "main").await.unwrap_err();
+    assert!(is_large_file_error(&err.to_string()), "{err}");
+    assert_eq!(git_sha(&a, "HEAD"), head);
 }
 
 #[test]
@@ -427,7 +521,7 @@ async fn auto_commit_unstages_files_on_commit_failure() {
         super::super::commit::When::Always,
     )
     .await;
-    assert!(result.unwrap());
+    assert!(result.unwrap().committed);
 
     // Verify no changes remain
     assert!(!has_changes(&dir).await);
@@ -481,7 +575,7 @@ async fn auto_commit_ignores_repo_signing_config() {
         super::super::commit::When::Always,
     )
     .await;
-    assert!(result.unwrap());
+    assert!(result.unwrap().committed);
     assert!(!has_changes(&dir).await);
 
     let _ = fs::remove_dir_all(&dir);
@@ -552,7 +646,7 @@ async fn auto_commit_unstages_on_pre_commit_hook_failure() {
         super::super::commit::When::Always,
     )
     .await;
-    assert!(!result.unwrap());
+    assert!(!result.unwrap().committed);
 
     // After commit failure, files should be unstaged — has_changes should
     // still return true because the unstaged file is still there.

@@ -315,11 +315,11 @@ async fn execute(plans: &[CommitPlan]) -> anyhow::Result<()> {
         .collect::<Vec<_>>()
         .join("\n\n");
     match commit::commit_all(&dir, &message, "orch", commit::When::Tested).await? {
-        commit::Outcome::Committed => {
+        commit::Outcome::Committed { .. } => {
             println!("committed through shipcheck");
             Ok(())
         }
-        commit::Outcome::Nothing => {
+        commit::Outcome::Nothing { .. } => {
             println!("nothing to commit");
             Ok(())
         }
