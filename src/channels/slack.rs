@@ -223,6 +223,7 @@ fn slack_ts_now() -> String {
 }
 
 /// First poll (`last_ts` is None) seeds the cursor from the newest ts or `now_ts` and emits nothing
+/// Later polls move `last_ts` to the newest returned ts, then emit only allowed human messages
 fn ingest_poll(
     last_ts: &mut Option<String>,
     messages: &[SlackMessage],
@@ -230,15 +231,19 @@ fn ingest_poll(
     now_ts: &str,
     access: &Access,
 ) -> Vec<IncomingMessage> {
+    let newest = messages.iter().map(|msg| msg.ts.as_str()).max();
+
     if last_ts.is_none() {
-        let seed = messages
-            .iter()
-            .map(|msg| msg.ts.as_str())
-            .max()
-            .unwrap_or(now_ts);
+        let seed = newest.unwrap_or(now_ts);
         tracing::info!(ts = %seed, "slack poller seeded cursor, skipping channel backlog");
         *last_ts = Some(seed.to_string());
         return Vec::new();
+    }
+
+    if let Some(ts) = newest
+        && last_ts.as_deref().is_none_or(|prev| ts > prev)
+    {
+        *last_ts = Some(ts.to_string());
     }
 
     let mut incoming = Vec::new();
@@ -252,13 +257,6 @@ fn ingest_poll(
         let text = msg.text.as_deref().unwrap_or_default();
         if text.is_empty() {
             continue;
-        }
-
-        if last_ts
-            .as_ref()
-            .is_none_or(|prev: &String| msg.ts.as_str() > prev.as_str())
-        {
-            *last_ts = Some(msg.ts.clone());
         }
 
         if !access.allows(channel_id, msg.user.as_deref().unwrap_or_default()) {
@@ -531,6 +529,16 @@ mod tests {
         }
     }
 
+    fn bot_msg(ts: &str, text: &str) -> SlackMessage {
+        SlackMessage {
+            msg_type: Some("message".into()),
+            ts: ts.into(),
+            user: None,
+            bot_id: Some("B1".into()),
+            text: Some(text.into()),
+        }
+    }
+
     fn open_access() -> Access {
         Access::new(["C123".to_string()], ["U1".to_string()])
     }
@@ -603,6 +611,76 @@ mod tests {
         );
         assert_eq!(incoming.len(), 1);
         assert_eq!(incoming[0].body, "hello");
+        assert_eq!(last_ts.as_deref(), Some("1700000004.000000"));
+    }
+
+    #[test]
+    fn later_poll_advances_cursor_past_bot_messages() {
+        let mut last_ts = Some("1700000002.000000".into());
+        let messages = [
+            bot_msg("1700000004.000000", "newest bot"),
+            bot_msg("1700000003.000000", "older bot"),
+        ];
+        let incoming = ingest_poll(
+            &mut last_ts,
+            &messages,
+            "C123",
+            "1700000099.000000",
+            &open_access(),
+        );
+        assert!(
+            incoming.is_empty(),
+            "bot messages must not be emitted as incoming commands"
+        );
+        assert_eq!(last_ts.as_deref(), Some("1700000004.000000"));
+    }
+
+    #[test]
+    fn later_poll_emits_human_messages_and_advances_past_later_bots() {
+        let mut last_ts = Some("1700000002.000000".into());
+        let messages = [
+            bot_msg("1700000005.000000", "notification"),
+            slack_msg("1700000004.000000", "hello"),
+            bot_msg("1700000003.000000", "older bot"),
+        ];
+        let incoming = ingest_poll(
+            &mut last_ts,
+            &messages,
+            "C123",
+            "1700000099.000000",
+            &open_access(),
+        );
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(incoming[0].body, "hello");
+        assert_eq!(last_ts.as_deref(), Some("1700000005.000000"));
+    }
+
+    #[test]
+    fn later_poll_advances_cursor_past_empty_and_non_message_events() {
+        let mut last_ts = Some("1700000002.000000".into());
+        let empty_text = SlackMessage {
+            msg_type: Some("message".into()),
+            ts: "1700000003.000000".into(),
+            user: Some("U1".into()),
+            bot_id: None,
+            text: Some(String::new()),
+        };
+        let other_type = SlackMessage {
+            msg_type: Some("desktop_notification".into()),
+            ts: "1700000004.000000".into(),
+            user: None,
+            bot_id: None,
+            text: Some("ignored".into()),
+        };
+        let messages = [other_type, empty_text];
+        let incoming = ingest_poll(
+            &mut last_ts,
+            &messages,
+            "C123",
+            "1700000099.000000",
+            &open_access(),
+        );
+        assert!(incoming.is_empty());
         assert_eq!(last_ts.as_deref(), Some("1700000004.000000"));
     }
 }
