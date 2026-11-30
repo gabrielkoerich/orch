@@ -19,9 +19,10 @@ use tokio::process::Command;
 use tokio::task;
 
 /// Top-level dirs of the home that stay read-only: what loads or runs later as the operator, the
-/// agents' own settings, and keys. Everything at the top of the home that is not a dir is read-only too
+/// agents' own settings, keys, and orch's home, whose task worktree and temp dir are added back.
+/// Everything at the top of the home that is not a dir is read-only too
 const HOME_READ_ONLY: &[&str] = &[
-    ".config", ".claude", ".ssh", ".gnupg", "bin", "Library", ".local", ".passbox",
+    ".config", ".claude", ".ssh", ".gnupg", "bin", "Library", ".local", ".passbox", ".orch",
 ];
 
 /// Writable parts of the read-only dirs above, for caches and agent state
@@ -485,13 +486,14 @@ fn policy(run: &Run) -> Policy {
     let mut keep: Vec<PathBuf> = vec![run.work_dir.clone(), run.temp.clone()];
     keep.extend(run.git_dirs().cloned());
 
+    // orch's home is read-only as a whole, so the profile stays the same size however many tasks
+    // it holds. A rule per other task overflowed Seatbelt's compiler at a few thousand
     if run.internal {
-        keep.extend(["orch.db", "orch.db-wal", "orch.db-shm"].map(|f| run.orch_home.join(f)));
+        p.writable
+            .extend(["orch.db", "orch.db-wal", "orch.db-shm"].map(|f| run.orch_home.join(f)));
     }
     // The daemon's loopback write endpoint takes this token, so reading it is a write to the store
     let write_token = run.orch_home.join("state/cluster.port");
-
-    read_only_around(&run.orch_home, &keep, &mut p.read_only);
 
     for project in &run.projects {
         read_only_around(project, &keep, &mut p.read_only);
@@ -1205,30 +1207,53 @@ mod tests {
     }
 
     #[test]
-    fn orch_home_is_read_only_around_the_task_worktree() {
+    fn orch_home_is_read_only_but_the_task_worktree_and_temp_dir() {
         let (_root, run) = fixture(false);
         let p = policy(&run);
         let o = &run.orch_home;
-        for path in [
-            o.join("config.yml"),
-            o.join("state"),
-            o.join("orch.db"),
-            o.join("worktrees/proj/other"),
-        ] {
+        let h = &run.home;
+        assert!(
+            !p.writable
+                .iter()
+                .any(|w| w.starts_with(h) && o.starts_with(w))
+        );
+        assert!(!p.writable.contains(&o.join("orch.db")));
+        assert!(p.writable.contains(&run.work_dir));
+        assert!(p.writable.contains(&run.temp));
+        let other = o.join("worktrees/proj/other");
+        assert!(!p.read_only.contains(&other));
+        assert!(
+            !p.writable
+                .iter()
+                .any(|w| other.starts_with(w) && w.starts_with(h))
+        );
+    }
+
+    #[test]
+    fn other_tasks_add_no_rules() {
+        let (_root, mut run) = fixture(false);
+        let tasks = run.orch_home.join("state/owner/proj/tasks");
+        for n in 0..50 {
+            fs::create_dir_all(tasks.join(n.to_string()).join("attempts/1")).unwrap();
+        }
+        run.temp = tasks.join("7/attempts/1/tmp");
+        fs::create_dir_all(&run.temp).unwrap();
+        let p = policy(&run);
+        assert!(!p.read_only.iter().any(|r| r.starts_with(&tasks)));
+        assert!(p.writable.contains(&run.temp));
+    }
+
+    #[test]
+    fn an_internal_task_writes_the_store() {
+        let (_root, mut run) = fixture(false);
+        run.internal = true;
+        let p = policy(&run);
+        for f in ["orch.db", "orch.db-wal", "orch.db-shm"] {
             assert!(
-                p.read_only.contains(&path),
-                "{} not read-only",
-                path.display()
+                p.writable.contains(&run.orch_home.join(f)),
+                "{f} not writable"
             );
         }
-        for path in [
-            o.join("worktrees"),
-            o.join("worktrees/proj"),
-            run.work_dir.clone(),
-        ] {
-            assert!(!p.read_only.contains(&path), "{} read-only", path.display());
-        }
-        assert!(p.writable.contains(&run.work_dir));
     }
 
     #[test]
@@ -1289,10 +1314,10 @@ mod tests {
         let (_root, run) = fixture(false);
         let p = policy(&run);
         let h = &run.home;
-        for path in [".cargo", ".orch", "Library/Caches"] {
+        for path in [".cargo", "Library/Caches"] {
             assert!(p.writable.contains(&h.join(path)), "{path} not writable");
         }
-        for path in ["", ".config", ".claude", "Library"] {
+        for path in ["", ".config", ".claude", ".orch", "Library"] {
             assert!(!p.writable.contains(&h.join(path)), "{path:?} writable");
         }
         assert!(p.read_only.contains(&h.join(".cargo/bin")));
