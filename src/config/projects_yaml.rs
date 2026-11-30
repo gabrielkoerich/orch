@@ -235,38 +235,49 @@ fn is_complete_flow(value: &str) -> bool {
     value.starts_with('[') && value.ends_with(']')
 }
 
-fn add_to_flow_line(line: &str, path: &str) -> Option<String> {
+struct FlowLine<'a> {
+    prefix: &'a str,
+    inner: &'a str,
+    comment: &'a str,
+}
+
+fn parse_flow_line(line: &str) -> Option<FlowLine<'_>> {
     let rest = projects_value(line)?;
     let (value, comment) = split_value_and_comment(rest);
     let open = value.find('[')?;
     let close = value.rfind(']')?;
-    let inner = value[open + 1..close].trim();
+    Some(FlowLine {
+        prefix: &value[..open],
+        inner: &value[open + 1..close],
+        comment,
+    })
+}
+
+fn write_flow_line(flow: &FlowLine<'_>, inner: &str) -> String {
+    format!("projects:{}[{inner}]{}", flow.prefix, flow.comment)
+}
+
+fn add_to_flow_line(line: &str, path: &str) -> Option<String> {
+    let flow = parse_flow_line(line)?;
+    let inner = flow.inner.trim();
     let formatted = format_yaml_string(path);
     let new_inner = if inner.is_empty() {
         formatted
     } else {
         format!("{inner}, {formatted}")
     };
-    Some(format!("projects:{}[{new_inner}]{comment}", &value[..open]))
+    Some(write_flow_line(&flow, &new_inner))
 }
 
 fn remove_from_flow_line(line: &str, candidates: &[&str]) -> Option<String> {
-    let rest = projects_value(line)?;
-    let (value, comment) = split_value_and_comment(rest);
-    let open = value.find('[')?;
-    let close = value.rfind(']')?;
-    let inner = &value[open + 1..close];
-    let items = parse_flow_items(inner)?;
+    let flow = parse_flow_line(line)?;
+    let items = parse_flow_items(flow.inner)?;
     let remaining: Vec<String> = items
         .into_iter()
         .filter(|item| !candidates.contains(&item.as_str()))
         .map(|item| format_yaml_string(&item))
         .collect();
-    Some(format!(
-        "projects:{}[{}]{comment}",
-        &value[..open],
-        remaining.join(", ")
-    ))
+    Some(write_flow_line(&flow, &remaining.join(", ")))
 }
 
 fn parse_flow_items(inner: &str) -> Option<Vec<String>> {

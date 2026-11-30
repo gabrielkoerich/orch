@@ -144,10 +144,7 @@ pub async fn store_set_result_by_id(
     store_id: i64,
     store_fields: &[(&str, serde_json::Value)],
 ) -> anyhow::Result<()> {
-    if let Some(store) = store {
-        store.set_fields(store_id, store_fields).await?;
-    }
-    Ok(())
+    store_set_by_id(store.as_ref(), store_id, store_fields).await
 }
 
 /// Write fields to the task store, returning an error if the write fails.
