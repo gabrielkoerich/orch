@@ -1357,7 +1357,13 @@ mod tests {
         let (_root, run) = fixture(false);
         fs::create_dir_all(run.home.join("Library/Caches")).unwrap();
         let p = policy(&run);
-        for (_, path) in cache_env(&run.home) {
+        let env = cache_env(&run.home);
+        if cfg!(target_os = "macos") {
+            let names: Vec<&str> = env.iter().map(|(name, _)| *name).collect();
+            assert_eq!(names, ["CLANG_MODULE_CACHE_PATH", "xcrun_db"]);
+        }
+
+        for (_, path) in env {
             assert!(
                 p.writable.iter().any(|w| path.starts_with(w)),
                 "{} not writable",
