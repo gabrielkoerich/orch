@@ -1330,6 +1330,45 @@ async fn parse_review_output_missing_envelope_uses_assistant_decision() {
     assert!(!cooldown::is_model_in_cooldown(agent, model));
 }
 
+/// A decision recovered from assistant text records `review_decision`, like the main path
+#[serial_test::serial(cooldown_state)]
+#[tokio::test]
+async fn parse_review_output_assistant_decision_is_recorded_for_the_round() {
+    cooldown::reset_global_state().await;
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let id = store
+        .create_internal("owner/repo", "Review", "", "test", "asst-record", None)
+        .await
+        .unwrap();
+    store.update_status(id, TaskStatus::InReview).await.unwrap();
+    assert_eq!(
+        store.in_review_entry(id).await.unwrap().map(|e| e.1),
+        Some(false)
+    );
+
+    let work_dir = TempDir::new().unwrap();
+    let ctx = test_review_context("kimi", "opus-4185-assistant", work_dir.path());
+    let ndjson = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"{\"decision\":\"approve\",\"notes\":\"LGTM\",\"issues\":[]}"}]}}"#;
+    write_review_output(work_dir.path(), ndjson, 0);
+
+    let task = test_review_task(&format!("internal:{id}"));
+    let phase = parse_review_output(
+        &task,
+        "owner/repo",
+        &ctx,
+        ReviewRun { run_id: None },
+        &store,
+    )
+    .await;
+
+    assert!(matches!(phase, ReviewPhase::Ready(_)));
+    assert_eq!(
+        store.in_review_entry(id).await.unwrap().map(|e| e.1),
+        Some(true),
+        "the recovered decision must show as this round's decision"
+    );
+}
+
 /// MiniMax/Kimi parse_response synthesizes status=done from any assistant
 /// text. That task-path fallback must not be treated as a review approval.
 #[serial_test::serial(cooldown_state)]

@@ -225,16 +225,18 @@ pub(super) async fn parse_review_output(
             raw_output.clone()
         });
 
-    let review_response = match runner::response::parse_review_response(&text_for_review) {
-        Ok(response) => response,
-        Err(e) => {
+    let (review_response, text_for_review) = match runner::response::parse_review_response(
+        &text_for_review,
+    ) {
+        Ok(response) => (response, text_for_review),
+        Err(e) => 'undecided: {
             if let Some(response) = runner::response::infer_review_response(&text_for_review) {
                 tracing::warn!(
                     task_id = task.id.0,
                     agent = %ctx.review_agent,
                     "review response parsed via keyword fallback"
                 );
-                response
+                (response, text_for_review)
             } else {
                 // Guard: if the raw NDJSON signals a completed session
                 // (terminal_reason:completed without is_error:true), do NOT run
@@ -257,18 +259,7 @@ pub(super) async fn parse_review_output(
                                 agent = %ctx.review_agent,
                                 "found review response JSON in assistant message (terminal_reason:completed)"
                             );
-                            let review_notes_for_comment = response.notes.clone();
-                            let decision = review_decision_from_response(response);
-                            return ReviewPhase::Ready(ParsedReview {
-                                run_id: run.run_id,
-                                exit_code,
-                                stderr,
-                                raw_output,
-                                text_for_review: assistant_text,
-                                token_usage,
-                                review_notes_for_comment,
-                                decision,
-                            });
+                            break 'undecided (response, assistant_text);
                         }
                         if let Some(response) =
                             runner::response::infer_review_response(&assistant_text)
@@ -278,18 +269,7 @@ pub(super) async fn parse_review_output(
                                 agent = %ctx.review_agent,
                                 "inferred review response from assistant message (terminal_reason:completed)"
                             );
-                            let review_notes_for_comment = response.notes.clone();
-                            let decision = review_decision_from_response(response);
-                            return ReviewPhase::Ready(ParsedReview {
-                                run_id: run.run_id,
-                                exit_code,
-                                stderr,
-                                raw_output,
-                                text_for_review: assistant_text,
-                                token_usage,
-                                review_notes_for_comment,
-                                decision,
-                            });
+                            break 'undecided (response, assistant_text);
                         }
                     }
                 }
