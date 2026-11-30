@@ -29,6 +29,8 @@ pub(crate) enum PushRetry {
     Exhausted(String),
     /// The push failed for a reason that needs the task agent
     NeedsAgent(String),
+    /// GitHub refused a file over its size limit, another agent run would push the same blob
+    Refused(String),
 }
 
 fn retry_key(repo: &str, task_id: &str) -> String {
@@ -137,6 +139,11 @@ pub(crate) async fn retry_pending_push(
                 &[("last_error", serde_json::json!(err))],
             )
             .await;
+            if git_ops::is_large_file_error(&err) {
+                store.kv_delete(&key).await.ok();
+                return PushRetry::Refused(err);
+            }
+
             if !git_ops::is_transient_network_error(&err) {
                 store.kv_delete(&key).await.ok();
                 return PushRetry::NeedsAgent(err);
@@ -430,6 +437,42 @@ mod tests {
             retry_pending_push(&store, "", &task_id).await,
             PushRetry::Exhausted(_)
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_size_rejection_on_retry_blocks() {
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let fx = fixture();
+        fs::create_dir_all(fx.clone.join("data")).unwrap();
+        fs::write(fx.clone.join("data/big.db"), "huge").unwrap();
+        git(&fx.clone, &["add", "."]);
+        git(&fx.clone, &["commit", "-m", "big"]);
+        fs::write(fx.clone.join("kept.txt"), "kept").unwrap();
+        git(&fx.clone, &["add", "."]);
+        git(&fx.clone, &["commit", "-m", "kept"]);
+        let hook = fx.remote.join("hooks/pre-receive");
+        fs::write(
+            &hook,
+            "#!/bin/sh\n\
+while read old new ref; do\n\
+  if git rev-list --objects \"$new\" --not --branches | grep -q ' data/big.db$'; then\n\
+    echo \"error: File data/big.db is 4827.71 MB; this exceeds GitHub's file size limit of 100.00 MB\" >&2\n\
+    echo 'error: GH001: Large files detected.' >&2\n\
+    exit 1\n\
+  fi\n\
+done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let task_id = pending_task(&store, &fx, 1).await;
+        store.kv_set(&retry_key("", &task_id), "0").await.unwrap();
+
+        assert!(matches!(
+            retry_pending_push(&store, "", &task_id).await,
+            PushRetry::Refused(err) if git_ops::is_large_file_error(&err)
+        ));
+        assert_eq!(stored(&store, &task_id).await.push_failures, 1);
     }
 
     #[tokio::test]

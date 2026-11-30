@@ -294,6 +294,10 @@ pub async fn push_branch(dir: &Path, branch: &str, default_branch: &str) -> anyh
 
     let stderr = sanitize_push_error(String::from_utf8_lossy(&output.stderr).trim());
 
+    if is_large_file_error(&stderr) {
+        return push_without_oversized_tip(dir, branch_to_push, &stderr).await;
+    }
+
     // Transient network blip (timeout, reset) rather than a ref rejection —
     // retry the identical push once before classifying the run as failed.
     if is_transient_network_error(&stderr) {
@@ -502,6 +506,182 @@ pub async fn push_branch(dir: &Path, branch: &str, default_branch: &str) -> anyh
     anyhow::bail!("push failed: {stderr}")
 }
 
+/// Drop the files GitHub refused for size from the tip commit and push again. Only a tip that is
+/// the one unpushed commit touching those files is rewritten, an older blob would still be sent
+async fn push_without_oversized_tip(
+    dir: &Path,
+    branch: &str,
+    stderr: &str,
+) -> anyhow::Result<bool> {
+    let paths = oversized_paths(stderr);
+    match drop_from_tip(dir, &paths).await {
+        Ok(true) => {}
+        Ok(false) => anyhow::bail!("push failed: {stderr}"),
+        Err(e) => {
+            tracing::warn!(branch, err = %e, "failed to drop oversized files from the tip commit");
+            anyhow::bail!("push failed: {stderr}");
+        }
+    }
+
+    tracing::warn!(branch, files = ?paths, "dropped files over GitHub's size limit from the tip commit, pushing again");
+    let output = time::timeout(
+        Duration::from_secs(120),
+        git()
+            .await
+            .args([
+                "-c",
+                "lfs.locksverify=false",
+                "push",
+                "-u",
+                "origin",
+                branch,
+            ])
+            .kill_on_drop(true)
+            .current_dir(dir)
+            .output(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("git push timed out after 120s"))??;
+    if output.status.success() {
+        note_pushed_head(dir, branch).await;
+        return Ok(true);
+    }
+
+    let retry_stderr = sanitize_push_error(String::from_utf8_lossy(&output.stderr).trim());
+    anyhow::bail!("push failed: {retry_stderr}")
+}
+
+/// Soft-reset the tip commit, unstage `paths` and commit the rest with the same message and
+/// author. False when the tip is a merge or root, or an older unpushed commit touches a path
+pub(super) async fn drop_from_tip(dir: &Path, paths: &[String]) -> anyhow::Result<bool> {
+    if paths.is_empty() {
+        return Ok(false);
+    }
+
+    let Some(head) = git_stdout(dir, &["rev-parse", "HEAD"]).await else {
+        return Ok(false);
+    };
+    let parents = git_stdout(dir, &["rev-list", "--parents", "-n", "1", "HEAD"])
+        .await
+        .unwrap_or_default();
+    if parents.split_whitespace().count() != 2 {
+        return Ok(false);
+    }
+
+    for path in paths {
+        let touching = git_stdout(
+            dir,
+            &[
+                "--literal-pathspecs",
+                "rev-list",
+                "--full-history",
+                "HEAD",
+                "--not",
+                "--remotes=origin",
+                "--",
+                path,
+            ],
+        )
+        .await
+        .unwrap_or_default();
+        if touching != head {
+            return Ok(false);
+        }
+    }
+
+    let committer = git_stdout(dir, &["log", "-1", "--format=%cn%x00%ce", "HEAD"])
+        .await
+        .unwrap_or_default();
+    let (name, email) = committer.split_once('\0').unwrap_or(("", ""));
+
+    git_stdout(dir, &["reset", "-q", "--soft", "HEAD^"])
+        .await
+        .ok_or_else(|| anyhow::anyhow!("git reset --soft HEAD^ failed"))?;
+    let rewritten = recommit_without(dir, paths, &head, name, email).await;
+    if rewritten.is_err() {
+        let _ = git_stdout(dir, &["reset", "-q", "--soft", &head]).await;
+    }
+
+    rewritten.map(|()| true)
+}
+
+async fn recommit_without(
+    dir: &Path,
+    paths: &[String],
+    head: &str,
+    name: &str,
+    email: &str,
+) -> anyhow::Result<()> {
+    let restore = Command::new("git")
+        .args(["--literal-pathspecs", "restore", "--staged", "--"])
+        .args(paths)
+        .current_dir(dir)
+        .output_with_context()
+        .await?;
+    if !restore.status.success() {
+        anyhow::bail!(
+            "git restore --staged failed: {}",
+            String::from_utf8_lossy(&restore.stderr).trim()
+        );
+    }
+
+    // Nothing left of the tip, the branch is the parent
+    if git_stdout(dir, &["diff", "--cached", "--quiet"])
+        .await
+        .is_some()
+    {
+        return Ok(());
+    }
+
+    let mut commit = Command::new("git");
+    commit.args(["-c", "commit.gpgsign=false", "commit", "-q", "-C", head]);
+    if !name.is_empty() {
+        commit
+            .env("GIT_COMMITTER_NAME", name)
+            .env("GIT_COMMITTER_EMAIL", email);
+    }
+
+    let out = commit.current_dir(dir).output_with_context().await?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git commit failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+
+    Ok(())
+}
+
+/// True when GitHub refused the push because a file is over its size limit (GH001). The 50 MB
+/// warning carries GH001 too, so only the refusal's own wording counts
+pub fn is_large_file_error(stderr: &str) -> bool {
+    stderr
+        .to_ascii_lowercase()
+        .contains("exceeds github's file size limit")
+}
+
+/// The `File <path> is <n> MB; this exceeds GitHub's file size limit` lines of a refused push
+pub fn large_file_lines(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter(|l| is_large_file_error(l))
+        .map(|l| l.find("File ").map_or(l, |i| &l[i..]).trim().to_string())
+        .collect()
+}
+
+/// The paths GitHub named as over its size limit
+pub(super) fn oversized_paths(stderr: &str) -> Vec<String> {
+    static FILE_LINE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"File (.+?) is [0-9.]+ MB; this exceeds GitHub's file size limit")
+            .expect("valid large file regex")
+    });
+    stderr
+        .lines()
+        .filter_map(|l| FILE_LINE.captures(l))
+        .map(|c| c[1].to_string())
+        .collect()
+}
+
 pub fn is_missing_remote_ref_error(err: &anyhow::Error) -> bool {
     err.to_string().contains("couldn't find remote ref")
 }
@@ -526,6 +706,10 @@ pub(super) fn is_stale_lease_error(stderr: &str) -> bool {
 /// immediate retry before the run is classified as `push_failed`.
 pub fn is_transient_network_error(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
+    if is_large_file_error(&lower) {
+        return false;
+    }
+
     lower.contains("i/o timeout")
         || lower.contains("dial tcp")
         || lower.contains("connection reset")

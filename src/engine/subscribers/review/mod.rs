@@ -18,6 +18,7 @@ use crate::engine::review::shipcheck::Prerun;
 use crate::engine::review::{MAX_REVIEW_AGENT_FAILURES, ReviewDecision, review_and_merge};
 use crate::engine::router::Router;
 use crate::engine::runner::agent::Shipcheck;
+use crate::engine::runner::response_handler;
 use crate::engine::tasks;
 use crate::engine::tasks::TaskManager;
 use crate::engine::tasks::dispatch_guard::DispatchGuard;
@@ -775,6 +776,21 @@ async fn push_allows_review(
             (
                 Status::Blocked,
                 vec![("block_reason", serde_json::json!(err))],
+            )
+        }
+        PushRetry::Refused(err) => {
+            let reason = response_handler::large_file_block_reason(&err);
+            tracing::error!(
+                task_id,
+                reason = %reason,
+                "push refused a file over GitHub's size limit, blocking"
+            );
+            (
+                Status::Blocked,
+                vec![
+                    ("last_error", serde_json::json!(reason)),
+                    ("block_reason", serde_json::json!(reason)),
+                ],
             )
         }
         PushRetry::NeedsAgent(err) => {

@@ -56,8 +56,8 @@ pub async fn handle(store: &TaskStore, node: &str, report: Report) -> anyhow::Re
     )
     .await
     {
-        Ok(true) => committed_by = "orch",
-        Ok(false) => {}
+        Ok(result) if result.committed => committed_by = "orch",
+        Ok(_) => {}
         Err(e) => errors.push(format!("commit: {e:#}")),
     }
 
