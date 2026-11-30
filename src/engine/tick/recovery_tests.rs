@@ -1382,26 +1382,17 @@ async fn recover_stuck_tasks_reclaims_routed_task_blocked_by_stale_session() {
     );
 }
 
-/// An internal complex task that entered in_progress `minutes` ago and was last written
-/// `updated_minutes_ago`, with a live tmux session. None when tmux is not available
-async fn live_complex_run(
+/// Age the in_progress entry and `updated_at`, then spawn a live tmux session.
+/// None when tmux is not available
+async fn age_live_in_progress(
     store: &TaskStore,
     tmux: &TmuxManager,
+    id: i64,
+    repo: &str,
+    session_task_id: &str,
     minutes: i64,
     updated_minutes_ago: i64,
-) -> Option<(i64, String)> {
-    let id = store
-        .create_internal("owner/repo", "Long complex run", "", "cron", "1", None)
-        .await
-        .unwrap();
-    store
-        .set_fields(id, &[("complexity", serde_json::json!("complex"))])
-        .await
-        .unwrap();
-    store
-        .update_status(id, TaskStatus::InProgress)
-        .await
-        .unwrap();
+) -> Option<String> {
     let ago = |m: i64| {
         (chrono::Utc::now() - chrono::Duration::minutes(m))
             .format("%Y-%m-%dT%H:%M:%SZ")
@@ -1423,7 +1414,7 @@ async fn live_complex_run(
         .await
         .unwrap();
 
-    let session_name = tmux.session_name("owner/repo", &format!("internal:{id}"));
+    let session_name = tmux.session_name(repo, session_task_id);
     let created = tmux
         .command()
         .args([
@@ -1438,9 +1429,84 @@ async fn live_complex_run(
         .output()
         .await;
     match created {
-        Ok(o) if o.status.success() => Some((id, session_name)),
+        Ok(o) if o.status.success() => Some(session_name),
         _ => None,
     }
+}
+
+/// An internal complex task that entered in_progress `minutes` ago and was last written
+/// `updated_minutes_ago`, with a live tmux session. None when tmux is not available
+async fn live_complex_run(
+    store: &TaskStore,
+    tmux: &TmuxManager,
+    minutes: i64,
+    updated_minutes_ago: i64,
+) -> Option<(i64, String)> {
+    let id = store
+        .create_internal("owner/repo", "Long complex run", "", "cron", "1", None)
+        .await
+        .unwrap();
+    store
+        .set_fields(id, &[("complexity", serde_json::json!("complex"))])
+        .await
+        .unwrap();
+    store
+        .update_status(id, TaskStatus::InProgress)
+        .await
+        .unwrap();
+    let session_name = age_live_in_progress(
+        store,
+        tmux,
+        id,
+        "owner/repo",
+        &format!("internal:{id}"),
+        minutes,
+        updated_minutes_ago,
+    )
+    .await?;
+    Some((id, session_name))
+}
+
+/// An external complex task in a repo no project ticks, with a live tmux session
+async fn live_complex_untracked_run(
+    store: &TaskStore,
+    tmux: &TmuxManager,
+    ext_id: &str,
+    minutes: i64,
+    updated_minutes_ago: i64,
+) -> Option<(i64, String)> {
+    let id = store
+        .upsert_external(&crate::store::UpsertExternal {
+            repo: "owner/other",
+            ext_id,
+            title: "Long complex run",
+            body: "",
+            author: "",
+            url: "",
+            labels: &[],
+            origin: "github",
+        })
+        .await
+        .unwrap();
+    store
+        .set_fields(id, &[("complexity", serde_json::json!("complex"))])
+        .await
+        .unwrap();
+    store
+        .update_status(id, TaskStatus::InProgress)
+        .await
+        .unwrap();
+    let session_name = age_live_in_progress(
+        store,
+        tmux,
+        id,
+        "owner/other",
+        ext_id,
+        minutes,
+        updated_minutes_ago,
+    )
+    .await?;
+    Some((id, session_name))
 }
 
 fn long_run_config() -> EngineConfig {
@@ -1580,6 +1646,75 @@ async fn recover_stuck_tasks_kills_a_live_complex_run_past_its_timeout() {
     )
     .await
     .unwrap();
+
+    let alive = tmux.session_exists(&session_name).await;
+    let _ = tmux.kill_session(&session_name).await;
+    assert_eq!(
+        store.get(id).await.unwrap().status,
+        TaskStatus::New,
+        "a complex run past its timeout plus grace is stuck"
+    );
+    assert!(
+        !alive,
+        "recovery must kill the session it reports as killed"
+    );
+}
+
+#[tokio::test]
+async fn untracked_repo_recovery_keeps_a_live_complex_run_inside_its_timeout() {
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let tmux = Arc::new(TmuxManager::new());
+    let Some((id, session_name)) =
+        live_complex_untracked_run(&store, &tmux, "4181-keep", 31, 31).await
+    else {
+        eprintln!("Skipping test: tmux not available or failed to create test session");
+        return;
+    };
+    let session_map = tmux.batch_session_active().await;
+    let active = HashSet::from(["owner/repo".to_string()]);
+
+    recover_untracked_repo_stuck_tasks(
+        &tmux,
+        &long_run_config(),
+        &store,
+        &session_map,
+        &Arc::new(DashMap::new()),
+        &active,
+    )
+    .await;
+
+    let alive = tmux.session_exists(&session_name).await;
+    let _ = tmux.kill_session(&session_name).await;
+    assert_eq!(
+        store.get(id).await.unwrap().status,
+        TaskStatus::InProgress,
+        "a complex run at 31 minutes is inside its 3600s timeout"
+    );
+    assert!(alive, "recovery must not touch a run inside its timeout");
+}
+
+#[tokio::test]
+async fn untracked_repo_recovery_kills_a_live_complex_run_past_its_timeout() {
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let tmux = Arc::new(TmuxManager::new());
+    let Some((id, session_name)) =
+        live_complex_untracked_run(&store, &tmux, "4181-kill", 66, 0).await
+    else {
+        eprintln!("Skipping test: tmux not available or failed to create test session");
+        return;
+    };
+    let session_map = tmux.batch_session_active().await;
+    let active = HashSet::from(["owner/repo".to_string()]);
+
+    recover_untracked_repo_stuck_tasks(
+        &tmux,
+        &long_run_config(),
+        &store,
+        &session_map,
+        &Arc::new(DashMap::new()),
+        &active,
+    )
+    .await;
 
     let alive = tmux.session_exists(&session_name).await;
     let _ = tmux.kill_session(&session_name).await;
