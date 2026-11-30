@@ -278,7 +278,7 @@ pub async fn run(job_id: &str, project: Option<&str>) -> anyhow::Result<()> {
     }
 
     // Execute the job (may mutate state.active_task_id / last_task_status).
-    jobs::execute_job(
+    jobs::execute_and_save(
         &job,
         &mut state,
         &backend,

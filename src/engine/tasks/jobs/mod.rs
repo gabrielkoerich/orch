@@ -722,19 +722,7 @@ pub async fn tick(
             continue;
         }
 
-        // Execute the job (may mutate state.active_task_id / last_task_status).
-        execute_job(job, &mut state, backend, store, repo, transport, base_dir).await;
-
-        // Persist updated state (active_task_id, last_task_status) after execution.
-        if let Some(s) = store
-            && let Err(e) = s.upsert_job_state(&state).await
-        {
-            tracing::error!(
-                job_id = job.id,
-                ?e,
-                "failed to persist job state after execution"
-            );
-        }
+        execute_and_save(job, &mut state, backend, store, repo, transport, base_dir).await;
     }
 
     Ok(())
@@ -877,6 +865,30 @@ async fn run_bash(
 ///
 /// Updates `state` with the result but does NOT persist to SQLite — caller is
 /// responsible for that.
+/// Run the job and save its state, whose `active_task_id` is how the runner finds the job
+/// behind a task, for `sandbox: false`
+pub async fn execute_and_save(
+    job: &Job,
+    state: &mut JobState,
+    backend: &Arc<dyn ExternalBackend>,
+    store: Option<&Arc<TaskStore>>,
+    repo: &str,
+    transport: Option<&Arc<Transport>>,
+    base_dir: &Path,
+) {
+    execute_job(job, state, backend, store, repo, transport, base_dir).await;
+
+    if let Some(s) = store
+        && let Err(e) = s.upsert_job_state(state).await
+    {
+        tracing::error!(
+            job_id = job.id,
+            ?e,
+            "failed to persist job state after execution"
+        );
+    }
+}
+
 pub async fn execute_job(
     job: &Job,
     state: &mut JobState,
@@ -1420,6 +1432,45 @@ jobs:
         );
         let err = load_jobs(&cfg).unwrap_err().to_string();
         assert!(err.contains("duplicate job id"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_job_run_by_hand_links_its_task_so_sandbox_false_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_dir = dir.path().join("prompts/jobs");
+        fs::create_dir_all(&jobs_dir).unwrap();
+        fs::write(
+            jobs_dir.join("mail.md"),
+            "---\nid: mail\nschedule: '0 8 * * *'\ntitle: Mail\nsandbox: false\n---\n\nbody\n",
+        )
+        .unwrap();
+        let job = load_jobs(&dir.path().join(".orch.yml")).unwrap().remove(0);
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let backend: Arc<dyn ExternalBackend> = Arc::new(NoopBackend);
+        let mut state = JobState::new("owner/repo", "mail");
+
+        execute_and_save(
+            &job,
+            &mut state,
+            &backend,
+            Some(&store),
+            "owner/repo",
+            None,
+            dir.path(),
+        )
+        .await;
+
+        let task = state
+            .active_task_id
+            .clone()
+            .expect("the run creates a task");
+        let saved = store
+            .get_job_state("owner/repo", "mail")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.active_task_id.as_deref(), Some(task.as_str()));
+        assert!(sandbox_off_for(&store, "owner/repo", dir.path(), &task).await);
     }
 
     #[tokio::test]
