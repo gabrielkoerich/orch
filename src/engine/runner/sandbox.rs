@@ -19,10 +19,9 @@ use tokio::process::Command;
 use tokio::task;
 
 /// Top-level dirs of the home that stay read-only: what loads or runs later as the operator, the
-/// agents' own settings, keys, and orch's home, whose task worktree and temp dir are added back.
-/// Everything at the top of the home that is not a dir is read-only too
+/// agents' own settings and keys. Everything at the top of the home that is not a dir is read-only too
 const HOME_READ_ONLY: &[&str] = &[
-    ".config", ".claude", ".ssh", ".gnupg", "bin", "Library", ".local", ".passbox", ".orch",
+    ".config", ".claude", ".ssh", ".gnupg", "bin", "Library", ".local", ".passbox",
 ];
 
 /// Writable parts of the read-only dirs above, for caches and agent state
@@ -486,8 +485,8 @@ fn policy(run: &Run) -> Policy {
     let mut keep: Vec<PathBuf> = vec![run.work_dir.clone(), run.temp.clone()];
     keep.extend(run.git_dirs().cloned());
 
-    // orch's home is read-only as a whole, so the profile stays the same size however many tasks
-    // it holds. A rule per other task overflowed Seatbelt's compiler at a few thousand
+    guard_orch_home(run, &keep, &mut p);
+
     if run.internal {
         p.writable
             .extend(["orch.db", "orch.db-wal", "orch.db-shm"].map(|f| run.orch_home.join(f)));
@@ -869,6 +868,57 @@ fn git_rules(
  * walked instead, so `~/.orch` stays read-only around the task's own worktree, and a main checkout
  * around its `.git`. A missing `dir` adds nothing
  **/
+/**
+ * orch's home is never writable but for its task worktree and temp dir, which are writable on their
+ * own. A writable dir in the home that holds it gives way to its other entries, so the rules do not
+ * grow with the tasks orch holds: a rule per task overflowed Seatbelt's compiler at a few thousand.
+ * A writable dir outside the home, such as /private/tmp, keeps its new entries writable, so there
+ * orch's home gets read-only rules around the paths the run keeps
+ **/
+fn guard_orch_home(run: &Run, keep: &[PathBuf], p: &mut Policy) {
+    let home = &run.orch_home;
+    let holders: Vec<PathBuf> = p
+        .writable
+        .iter()
+        .filter(|w| home.starts_with(w))
+        .cloned()
+        .collect();
+    let mut walked = false;
+
+    for dir in holders {
+        if dir.starts_with(&run.home) {
+            p.writable.retain(|w| w != &dir);
+
+            if &dir != home {
+                writable_around(&dir, home, &mut p.writable);
+            }
+        } else if !walked {
+            read_only_around(home, keep, &mut p.read_only);
+            walked = true;
+        }
+    }
+}
+
+fn writable_around(dir: &Path, skip: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+
+        if path == skip {
+            continue;
+        }
+
+        if skip.starts_with(&path) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            writable_around(&path, skip, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
 fn read_only_around(dir: &Path, keep: &[PathBuf], out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -1241,6 +1291,44 @@ mod tests {
         let p = policy(&run);
         assert!(!p.read_only.iter().any(|r| r.starts_with(&tasks)));
         assert!(p.writable.contains(&run.temp));
+    }
+
+    #[test]
+    fn a_relocated_orch_home_stays_read_only() {
+        let (_root, mut run) = fixture(false);
+        let data = run.home.join("data");
+        let orch = data.join("orch");
+        fs::create_dir_all(orch.join("worktrees/proj/mine")).unwrap();
+        fs::create_dir_all(data.join("notes")).unwrap();
+        fs::write(orch.join("config.yml"), "").unwrap();
+        run.orch_home = orch.clone();
+        run.work_dir = orch.join("worktrees/proj/mine");
+        let p = policy(&run);
+        let h = &run.home;
+        let config = orch.join("config.yml");
+        assert!(
+            !p.writable
+                .iter()
+                .any(|w| config.starts_with(w) && w.starts_with(h))
+        );
+        assert!(p.writable.contains(&run.work_dir));
+        assert!(p.writable.contains(&data.join("notes")));
+        assert!(!p.writable.contains(&data));
+    }
+
+    #[test]
+    fn an_orch_home_in_a_writable_dir_outside_the_home_gets_read_only_rules() {
+        let (root, mut run) = fixture(false);
+        let outside = root.path().join("shared");
+        let orch = outside.join("orch");
+        fs::create_dir_all(orch.join("worktrees/proj/mine")).unwrap();
+        fs::write(orch.join("config.yml"), "").unwrap();
+        run.orch_home = orch.clone();
+        run.work_dir = orch.join("worktrees/proj/mine");
+        run.extra.write = vec![outside];
+        let p = policy(&run);
+        assert!(p.read_only.contains(&orch.join("config.yml")));
+        assert!(!p.read_only.contains(&run.work_dir));
     }
 
     #[test]
