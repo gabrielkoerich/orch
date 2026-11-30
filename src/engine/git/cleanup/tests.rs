@@ -3,7 +3,9 @@ use crate::backends::{Conversation, MergeState, TaskReader, TaskWriter, Tracker}
 use crate::engine::tasks;
 use crate::store::{NewTask, TaskStore};
 use async_trait::async_trait;
+use serial_test::serial;
 use std::collections::HashMap;
+use std::env;
 use std::process;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -279,7 +281,11 @@ async fn cleanup_returns_false_when_nothing_to_clean() {
 /// A done task with an empty worktree and branch must not remove the project
 /// worktree directory or the sibling worktrees under it (#4111).
 #[tokio::test]
+#[serial(orch_home)]
 async fn cleanup_keeps_project_dir_for_a_task_with_empty_branch() {
+    let orch = tempfile::tempdir().unwrap();
+    // SAFETY: nextest runs each test in its own process, and serial(orch_home) orders the rest
+    unsafe { env::set_var("ORCH_HOME", orch.path()) };
     let project = format!("empty-branch-{}", process::id());
     let project_dir = home::worktrees_dir().unwrap().join(&project);
     let sibling = project_dir.join("sibling-task");
@@ -307,8 +313,6 @@ async fn cleanup_keeps_project_dir_for_a_task_with_empty_branch() {
         let _ = cleanup_task_worktree_with_opts("4111", &repo, &store, &opts).await;
         assert!(sibling.exists(), "sibling worktree must survive");
     }
-
-    std_fs::remove_dir_all(&project_dir).unwrap();
 }
 
 /// When the stored worktree path no longer exists on disk and there is no
