@@ -4,6 +4,7 @@ use crate::engine::service::serve::resize_dispatch_pool;
 use crate::engine::service::startup::{
     read_project_channel_config, reconcile_startup_worktrees, should_run_upgrade_check,
 };
+use serial_test::serial;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -296,8 +297,11 @@ fn configured_agents_parses_json_inline_array() {
 }
 
 #[test]
+#[serial(orch_home)]
 fn configured_agents_fallback_returns_default_agents() {
-    // When no config is present, configured_agents() returns DEFAULT_AGENTS
+    let orch = tempfile::tempdir().unwrap();
+    // SAFETY: nextest runs each test in its own process, and serial(orch_home) orders the rest
+    unsafe { env::set_var("ORCH_HOME", orch.path()) };
     let defaults = configured_agents();
     assert!(defaults.contains(&"claude".to_string()));
     assert!(defaults.contains(&"codex".to_string()));

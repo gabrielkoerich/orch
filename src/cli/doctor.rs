@@ -1446,6 +1446,7 @@ mod done_is_terminal_tests {
 
     fn git(dir: &Path, args: &[&str]) {
         let ok = process::Command::new("git")
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .current_dir(dir)
             .env("GIT_AUTHOR_NAME", "t")
