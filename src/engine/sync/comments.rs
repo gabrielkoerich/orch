@@ -457,102 +457,100 @@ pub(super) async fn scan_comments(
 
             CommentAction::ExecuteCommandForMention { command, .. } => {
                 if let Err(e) = backend.acknowledge_mention(&comment.id).await {
-                    tracing::debug!(err = %e, mention_id = %comment.id, "failed to acknowledge mention");
-                    // Do NOT advance the cursor or call handle_slash_command — the GitHub
-                    // reaction was never posted. Retry on next tick once the network
-                    // glitch has resolved.
-                } else {
-                    // Parent lookup failure propagates via `?` — scan_comments returns early
-                    // without advancing the cursor so the mention is retried on next sync.
-                    let gh = get_gh().await?;
-                    let advanced_safely = handle_slash_command(
-                        backend,
-                        store,
-                        repo,
-                        task_manager,
-                        gh,
-                        comment,
-                        &command,
-                        &mut cursor,
-                    )
-                    .await?;
-                    if !advanced_safely {
-                        cursor.block_on_gap();
-                        break;
-                    }
+                    tracing::warn!(err = %e, mention_id = %comment.id, "failed to acknowledge mention, retrying next tick");
+                    // The reaction was never posted, so hold the cursor before this mention
+                    cursor.block_on_gap();
+                    break;
+                }
+                // Parent lookup failure propagates via `?` — scan_comments returns early
+                // without advancing the cursor so the mention is retried on next sync.
+                let gh = get_gh().await?;
+                let advanced_safely = handle_slash_command(
+                    backend,
+                    store,
+                    repo,
+                    task_manager,
+                    gh,
+                    comment,
+                    &command,
+                    &mut cursor,
+                )
+                .await?;
+                if !advanced_safely {
+                    cursor.block_on_gap();
+                    break;
                 }
             }
 
             CommentAction::CreateMentionTask { issue_num } => {
                 if let Err(e) = backend.acknowledge_mention(&comment.id).await {
-                    tracing::debug!(err = %e, mention_id = %comment.id, "failed to acknowledge mention");
-                    // Do NOT record the mention task or advance the cursor — the GitHub
-                    // reaction was never posted. Retry on next tick once the network
-                    // glitch has resolved.
-                } else {
-                    // Use the pre-fetched value — no serial API call here.
-                    // issue_num may be None (e.g. bot mentioned with no issue URL), in
-                    // which case is_pr_map has no entry; default to false (the None arm
-                    // of the downstream match ignores is_pr entirely).
-                    let is_pr = is_pr_map.get(&comment_idx).copied().unwrap_or(false);
+                    tracing::warn!(err = %e, mention_id = %comment.id, "failed to acknowledge mention, retrying next tick");
+                    // The reaction was never posted, so hold the cursor before this mention
+                    cursor.block_on_gap();
+                    break;
+                }
+                // Use the pre-fetched value — no serial API call here.
+                // issue_num may be None (e.g. bot mentioned with no issue URL), in
+                // which case is_pr_map has no entry; default to false (the None arm
+                // of the downstream match ignores is_pr entirely).
+                let is_pr = is_pr_map.get(&comment_idx).copied().unwrap_or(false);
 
-                    let (title, task_body) = match (&issue_num, is_pr) {
-                        (Some(num), false) => (
-                            format!("Respond to mention by @{} on task #{num}", comment.author),
-                            format!(
-                                "Mention by @{} on GitHub issue #{num}:\n\n{}\n\n---\nThis mention was posted on issue #{num}. Review the full issue to understand the context before responding.",
-                                comment.author, comment.body
-                            ),
+                let (title, task_body) = match (&issue_num, is_pr) {
+                    (Some(num), false) => (
+                        format!("Respond to mention by @{} on task #{num}", comment.author),
+                        format!(
+                            "Mention by @{} on GitHub issue #{num}:\n\n{}\n\n---\nThis mention was posted on issue #{num}. Review the full issue to understand the context before responding.",
+                            comment.author, comment.body
                         ),
-                        (Some(num), true) => (
-                            format!("Respond to mention by @{} on PR #{num}", comment.author),
-                            format!(
-                                "Mention by @{} on GitHub PR #{num}:\n\n{}\n\n---\nThis mention was posted on PR #{num}. Review the full PR (diff, description, and comments) to understand the context before responding.",
-                                comment.author, comment.body
-                            ),
+                    ),
+                    (Some(num), true) => (
+                        format!("Respond to mention by @{} on PR #{num}", comment.author),
+                        format!(
+                            "Mention by @{} on GitHub PR #{num}:\n\n{}\n\n---\nThis mention was posted on PR #{num}. Review the full PR (diff, description, and comments) to understand the context before responding.",
+                            comment.author, comment.body
                         ),
-                        (None, _) => (
-                            format!("Respond to mention by @{}", comment.author),
-                            format!("Mention by @{}:\n\n{}", comment.author, comment.body),
-                        ),
-                    };
+                    ),
+                    (None, _) => (
+                        format!("Respond to mention by @{}", comment.author),
+                        format!("Mention by @{}:\n\n{}", comment.author, comment.body),
+                    ),
+                };
 
-                    if let Some(s) = store {
-                        // On DB lookup failure, do NOT record the mention task or advance
-                        // the cursor — the mention will be retried on next sync.
-                        let parent_id = match issue_num {
-                            Some(ref num) => {
-                                match resolve_mention_parent_id(s, repo, num, is_pr).await {
-                                    Ok(id) => id,
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            mention_id = %comment.id,
-                                            err = %e,
-                                            "deferring mention task due to parent lookup failure"
-                                        );
-                                        return Err(anyhow::anyhow!(
-                                            "deferring mention {} due to parent lookup failure",
-                                            comment.id
-                                        ));
-                                    }
+                if let Some(s) = store {
+                    // On DB lookup failure, do NOT record the mention task or advance
+                    // the cursor — the mention will be retried on next sync.
+                    let parent_id = match issue_num {
+                        Some(ref num) => {
+                            match resolve_mention_parent_id(s, repo, num, is_pr).await {
+                                Ok(id) => id,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        mention_id = %comment.id,
+                                        err = %e,
+                                        "deferring mention task due to parent lookup failure"
+                                    );
+                                    return Err(anyhow::anyhow!(
+                                        "deferring mention {} due to parent lookup failure",
+                                        comment.id
+                                    ));
                                 }
                             }
-                            None => None,
-                        };
-                        if !record_mention_task(
-                            s,
-                            repo,
-                            comment,
-                            &title,
-                            &task_body,
-                            parent_id,
-                            &mut cursor,
-                        )
-                        .await
-                        {
-                            cursor.block_on_gap();
-                            break;
                         }
+                        None => None,
+                    };
+                    if !record_mention_task(
+                        s,
+                        repo,
+                        comment,
+                        &title,
+                        &task_body,
+                        parent_id,
+                        &mut cursor,
+                    )
+                    .await
+                    {
+                        cursor.block_on_gap();
+                        break;
                     }
                 }
             }
