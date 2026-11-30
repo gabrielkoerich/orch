@@ -1,4 +1,5 @@
 use super::*;
+use crate::sys::tmux::SessionGuard;
 
 #[test]
 fn format_age_seconds() {
@@ -247,4 +248,83 @@ fn truncate_err_cjk() {
     let s = "你好世界";
     let result = truncate_err(s, 4);
     assert_eq!(result, "你...");
+}
+
+/// Closing a#42 must match a#42 and a#42-review, and must ignore b#42 (#4184)
+#[test]
+fn session_is_for_task_scopes_to_repo_when_issue_numbers_overlap() {
+    let tmux = TmuxManager::new();
+    let expected = tmux.session_name("owner/a", "42");
+    assert!(session_is_for_task(
+        &tmux.session_name("owner/a", "42"),
+        &expected
+    ));
+    assert!(session_is_for_task(
+        &tmux.session_name("owner/a", "42-review"),
+        &expected
+    ));
+    assert!(!session_is_for_task(
+        &tmux.session_name("owner/b", "42"),
+        &expected
+    ));
+    assert!(!session_is_for_task(
+        &tmux.session_name("owner/b", "42-review"),
+        &expected
+    ));
+    assert!(!session_is_for_task(
+        &tmux.session_name("owner/a", "420"),
+        &expected
+    ));
+}
+
+/// `orch task close` on a#42 must leave b#42 and its reviewer running (#4184)
+#[tokio::test]
+async fn close_cleanup_does_not_kill_same_numbered_sessions_in_other_projects() {
+    let tmux = TmuxManager::new();
+    let task_id = "42";
+    let repo_a = "owner/a";
+    let repo_b = "owner/b";
+    let specs = [
+        (repo_a, task_id),
+        (repo_a, "42-review"),
+        (repo_b, task_id),
+        (repo_b, "42-review"),
+    ];
+    let mut created = Vec::new();
+    for (repo, id) in specs {
+        match tmux.create_session(repo, id, "/tmp", "sleep 30", &[]).await {
+            Ok(name) => created.push(name),
+            Err(_) => {
+                eprintln!("Skipping test: tmux not available or failed to create test session");
+                return;
+            }
+        }
+    }
+    let _guards: Vec<_> = created
+        .iter()
+        .map(|name| SessionGuard::new(&tmux, name.clone()))
+        .collect();
+
+    cleanup_sessions_and_worktree(task_id, repo_a, None, &tmux).await;
+
+    let a = tmux.session_name(repo_a, task_id);
+    let a_review = tmux.session_name(repo_a, "42-review");
+    let b = tmux.session_name(repo_b, task_id);
+    let b_review = tmux.session_name(repo_b, "42-review");
+    assert!(
+        !tmux.session_exists(&a).await,
+        "closing a#42 must kill the a#42 session"
+    );
+    assert!(
+        !tmux.session_exists(&a_review).await,
+        "closing a#42 must kill the a#42 reviewer"
+    );
+    assert!(
+        tmux.session_exists(&b).await,
+        "closing a#42 must leave the b#42 session running"
+    );
+    assert!(
+        tmux.session_exists(&b_review).await,
+        "closing a#42 must leave the b#42 reviewer running"
+    );
 }
