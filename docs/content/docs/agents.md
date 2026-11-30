@@ -80,7 +80,7 @@ Agents are constrained by rules in the system prompt and by runner-enforced tool
 
 ## OS Sandbox
 
-Task and review agents run inside Seatbelt on macOS or bubblewrap on Linux, through the [sandbox-jail](https://github.com/gabrielkoerich/sandbox-jail) crate. It is on by default. `workflow.sandbox: false` turns it off, in the global config for every project or in one project's `.orch.yml`. Any other value leaves it on, so a typo cannot run an agent without it. The chats have their own stricter policy, which this setting does not change.
+Task and review agents run inside Seatbelt on macOS or bubblewrap on Linux, through the [sandbox-jail](https://github.com/gabrielkoerich/sandbox-jail) crate. It is on by default. `workflow.sandbox: false` turns it off, in the global config for every project or in one project's `.orch.yml`. A job turns it off for its own tasks with `sandbox: false` (see [jobs](../jobs/)). Any other value leaves it on, so a typo cannot run an agent without it. The chats have their own stricter policy, which this setting does not change.
 
 | The agent | Paths |
 |-----------|-------|

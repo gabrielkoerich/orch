@@ -31,6 +31,10 @@ orch job cron "0 9 * * *" [--since <ts>]                      # check whether a 
 | **task** (default) | Creates a task that goes through routing → agent execution |
 | **bash** | Runs a shell command directly, no LLM involved |
 
+## Running a job outside the sandbox
+
+A `task` job whose agent must script an app, such as Mail.app over AppleScript, sets `sandbox: false` in its frontmatter or inline definition. Its tasks run outside the OS sandbox, and the project's other jobs and tasks keep it. No sandboxed process may send Apple Events: Mail refuses them with `-10004` even when the profile allows them. orch reads the setting from the main checkout, so an agent cannot turn it off for itself, and a change takes effect only once merged.
+
 ## How It Works
 
 1. Jobs are loaded from **two sources**:

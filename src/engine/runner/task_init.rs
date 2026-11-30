@@ -23,6 +23,7 @@ use crate::engine::RunTimeouts;
 use crate::engine::git::cleanup;
 use crate::engine::git::git_ops;
 use crate::engine::git::worktree;
+use crate::engine::tasks::jobs;
 use crate::sys::home;
 
 /// Result of task preparation: everything needed to run an agent session.
@@ -258,7 +259,11 @@ pub async fn prepare_task(
     )
     .await;
 
-    let sandboxed = super::sandbox::enabled(&wt.main_project_dir);
+    let sandboxed = super::sandbox::enabled(&wt.main_project_dir)
+        && !match store {
+            Some(s) => jobs::sandbox_off_for(s, repo, &wt.main_project_dir, task_id).await,
+            None => false,
+        };
     let shipcheck = agent::Shipcheck::detect(&wt.work_dir).await;
     agent::install_shipcheck_hooks(&wt.work_dir, shipcheck, Path::new("shipcheck")).await;
 
