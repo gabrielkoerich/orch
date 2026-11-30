@@ -1151,40 +1151,41 @@ pub async fn unblock(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// True when `name` is the task session or a dash-suffixed child such as `-review`
+fn session_is_for_task(name: &str, expected: &str) -> bool {
+    name.strip_prefix(expected)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+}
+
 /// Kill tmux sessions and remove the worktree for a closed task.
 ///
 /// Sessions are killed first (before worktree removal) so that the tmux-active
 /// guard in `cleanup_task_worktree_with_opts` does not skip the removal.
 /// Errors are logged but do not fail the close operation.
-async fn cleanup_sessions_and_worktree(task_id: &str, repo: &str, store: Option<&Arc<TaskStore>>) {
-    let tmux = TmuxManager::new();
-
-    // Session names follow `orch-{project}-{task_id}` and optionally
-    // `orch-{project}-{task_id}-{suffix}` (e.g. `-review`).
-    // Build a pattern that matches the task_id as a complete dash-delimited segment.
-    let safe_id = task_id.replace(':', "-");
-    let pattern = format!("-{safe_id}");
+async fn cleanup_sessions_and_worktree(
+    task_id: &str,
+    repo: &str,
+    store: Option<&Arc<TaskStore>>,
+    tmux: &TmuxManager,
+) {
+    // Use the full `orch-{project}-{task_id}` name
+    // A shared issue number must not kill another project's sessions
+    let expected = tmux.session_name(repo, task_id);
 
     match tmux.list_sessions().await {
         Ok(sessions) => {
             for sess in sessions {
                 let name = &sess.name;
-                if let Some(pos) = name.find(&pattern) {
-                    let after = &name[pos + pattern.len()..];
-                    if after.is_empty() || after.starts_with('-') {
-                        tracing::info!(
-                            session = name,
-                            task_id,
-                            "killing tmux session for closed task"
-                        );
-                        match tmux.kill_session(name).await {
-                            Err(e) => {
-                                tracing::warn!(session = name, err = %e, "failed to kill session on close");
-                            }
-                            _ => {
-                                println!("  killed session {name}");
-                            }
-                        }
+                if session_is_for_task(name, &expected) {
+                    tracing::info!(
+                        session = name,
+                        task_id,
+                        "killing tmux session for closed task"
+                    );
+                    if let Err(e) = tmux.kill_session(name).await {
+                        tracing::warn!(session = name, err = %e, "failed to kill session on close");
+                    } else {
+                        println!("  killed session {name}");
                     }
                 }
             }
@@ -1212,12 +1213,13 @@ pub async fn close(id: &str, note: Option<&str>) -> anyhow::Result<()> {
     let store = Some(Arc::new(s.clone()));
     let repo = resolved.repo.clone();
     let shown = resolved.display_spec();
+    let tmux = TmuxManager::new();
 
     if resolved.is_internal() {
         let store_id = resolved.require_store_id()?;
         s.update_status(store_id, TaskStatus::Done).await?;
         println!("Closed {shown} (marked done)");
-        cleanup_sessions_and_worktree(&resolved.external_id, &repo, store.as_ref()).await;
+        cleanup_sessions_and_worktree(&resolved.external_id, &repo, store.as_ref(), &tmux).await;
         return Ok(());
     }
 
@@ -1230,7 +1232,7 @@ pub async fn close(id: &str, note: Option<&str>) -> anyhow::Result<()> {
 
     update_status_store_first(store.as_ref(), &backend, &repo, &ext_id, Status::Done).await?;
     println!("Closed {shown} (marked done)");
-    cleanup_sessions_and_worktree(&resolved.external_id, &repo, store.as_ref()).await;
+    cleanup_sessions_and_worktree(&resolved.external_id, &repo, store.as_ref(), &tmux).await;
     Ok(())
 }
 
