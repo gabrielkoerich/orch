@@ -10,7 +10,7 @@
 //!   --permission-mode bypassPermissions \
 //!   --output-format stream-json \
 //!   --disallowedTools '...' \
-//!   --append-system-prompt "{sys_file}" \
+//!   --append-system-prompt-file "{sys_file}" \
 //!   < "{msg_file}"
 //! ```
 //!
@@ -426,7 +426,7 @@ impl AgentRunner for ClaudeRunner {
 
         // A read-only chat ignores the operator's own settings files, whose allow rules would widen
         // its allowlist, loads no MCP server, and has only the tool kinds its allowlist names
-        let (restrict_flag, prompt_flag) = if permissions.sandbox == SandboxLevel::ReadOnly {
+        let restrict_flag = if permissions.sandbox == SandboxLevel::ReadOnly {
             let mut kinds: Vec<&str> = permissions
                 .allowed_tools
                 .iter()
@@ -440,15 +440,12 @@ impl AgentRunner for ClaudeRunner {
             {
                 kinds.push("Bash");
             }
-            (
-                format!(
-                    "--restricted --strict-mcp-config --tools '{}' \\\n  ",
-                    kinds.join(",")
-                ),
-                "--append-system-prompt-file",
+            format!(
+                "--restricted --strict-mcp-config --tools '{}' \\\n  ",
+                kinds.join(",")
             )
         } else {
-            (String::new(), "--append-system-prompt")
+            String::new()
         };
 
         format!(
@@ -456,7 +453,7 @@ impl AgentRunner for ClaudeRunner {
   --permission-mode {permission_mode} \
   --output-format stream-json \
   {restrict_flag}{tool_flag} \
-  {prompt_flag} "{sys_file}" \
+  --append-system-prompt-file "{sys_file}" \
   < "{msg_file}""#,
             timeout_cmd = timeout_cmd,
             binary = self.binary,

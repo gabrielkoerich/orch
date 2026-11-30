@@ -112,7 +112,7 @@ claude -p \
   --allowedTools "Write" \
   --disallowedTools "Bash(rm *)" \
   --output-format json \
-  --append-system-prompt <system_prompt> \
+  --append-system-prompt-file <system_prompt_file> \
   <agent_message>
 ```
 

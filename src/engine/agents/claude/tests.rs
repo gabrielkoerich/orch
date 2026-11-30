@@ -327,6 +327,10 @@ fn build_command_with_model() {
     assert!(cmd.contains("--output-format stream-json"));
     assert!(cmd.contains("--permission-mode bypassPermissions"));
     assert!(cmd.contains("--disallowedTools 'Bash(rm *)'"));
+    assert!(
+        cmd.contains("--append-system-prompt-file \"/tmp/sys.txt\""),
+        "the prompt's content, not its path: {cmd}"
+    );
 }
 
 #[test]
@@ -610,6 +614,10 @@ fn kimi_build_command_uses_kimi_binary() {
     );
     assert!(cmd.contains("kimi -p"), "expected kimi binary, got: {cmd}");
     assert!(cmd.contains("--model 'sonnet'"));
+    assert!(
+        cmd.contains("--append-system-prompt-file \"/tmp/sys.txt\""),
+        "Kimi reuses ClaudeRunner, so it must pass the file: {cmd}"
+    );
 }
 
 #[test]
