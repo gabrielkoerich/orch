@@ -359,6 +359,8 @@ pub async fn has_changes(dir: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use serial_test::serial;
+    use std::env;
     use std::fs;
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
@@ -412,7 +414,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial(orch_home)]
     async fn git_commits_every_change_and_reports_nothing_on_a_clean_tree() {
+        let orch = tempfile::tempdir().unwrap();
+        // SAFETY: nextest runs each test in its own process, and serial(orch_home) orders the rest
+        unsafe { env::set_var("ORCH_HOME", orch.path()) };
         let dir = repo();
         let missing = Path::new("/nonexistent/shipcheck");
         fs::write(dir.path().join("a.txt"), "a").unwrap();

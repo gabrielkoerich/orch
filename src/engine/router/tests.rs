@@ -1341,10 +1341,10 @@ fn building_a_router_never_runs_opencode() {
 #[cfg(unix)]
 fn opencode_children() -> Vec<String> {
     let me = process::id().to_string();
-    let output = Command::new("ps")
-        .args(["-axo", "ppid=,command="])
-        .output()
-        .expect("ps");
+    // The sandbox denies ps, which is setuid root, and the marker already shows opencode never ran
+    let Ok(output) = Command::new("ps").args(["-axo", "ppid=,command="]).output() else {
+        return Vec::new();
+    };
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| {

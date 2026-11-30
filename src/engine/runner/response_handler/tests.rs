@@ -48,6 +48,7 @@ fn local_rate_limit_skip_is_detected() {
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(dir)
+        .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("git {args:?} failed to start: {e}"));
@@ -201,6 +202,7 @@ fn superseded_conflict_pr_requires_conflict_reroute_and_no_commits() {
 async fn conflict_reroute_with_no_commits_closes_pr_and_marks_done() {
     fn git(dir: &Path, args: &[&str]) {
         let ok = Command::new("git")
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .current_dir(dir)
             .env("GIT_AUTHOR_NAME", "t")

@@ -431,6 +431,7 @@ mod tests {
             &["commit", "--allow-empty", "-m", "base"],
         ] {
             let out = Command::new("git")
+                .args(["-c", "commit.gpgsign=false"])
                 .args(args)
                 .current_dir(project.path())
                 .output()
