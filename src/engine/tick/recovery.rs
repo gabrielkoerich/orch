@@ -141,6 +141,93 @@ async fn in_progress_stuck_clock(
     (entered_at, task_config)
 }
 
+/// Per-tick inputs the in_progress loops share for one reclaim
+struct InProgressStuck<'a> {
+    tmux: &'a Arc<TmuxManager>,
+    store: &'a Arc<TaskStore>,
+    config: &'a EngineConfig,
+    router: &'a OnceLock<RouterConfig>,
+    session_map: &'a HashMap<String, bool>,
+    dispatching: &'a Arc<DashMap<String, String>>,
+}
+
+impl InProgressStuck<'_> {
+    /// Age, skip, and kill one stuck `in_progress` task. A live session uses
+    /// `in_progress_stuck_clock` and is killed before the caller resets status
+    async fn reclaim(
+        &self,
+        repo: &str,
+        session_task_id: &str,
+        updated_at: &str,
+    ) -> Option<StuckTaskTiming> {
+        let (since, task_config) = in_progress_stuck_clock(
+            self.store,
+            repo,
+            session_task_id,
+            updated_at,
+            session_alive(self.tmux, repo, session_task_id, self.session_map),
+            self.config,
+            self.router,
+        )
+        .await;
+        let timing = stuck_task_timing_from_map(
+            self.tmux,
+            repo,
+            session_task_id,
+            &since,
+            &task_config,
+            "cannot parse updated_at, skipping stuck-task check",
+            self.session_map,
+        )?;
+
+        // A dead session with a stale `updated_at` also matches the tail of a successful run.
+        // Skip while the runner still holds the dispatch guard
+        if !timing.has_session {
+            let dispatch_key = format!("{repo}/{session_task_id}");
+            if self.dispatching.contains_key(&dispatch_key) {
+                tracing::info!(
+                    task_id = session_task_id,
+                    repo,
+                    dispatch_key,
+                    age_mins = timing.age.num_minutes(),
+                    "skipping stuck-task reclaim: runner still actively processing this task"
+                );
+                return None;
+            }
+        }
+
+        if timing.has_session {
+            tracing::warn!(
+                task_id = session_task_id,
+                repo,
+                age_mins = timing.age.num_minutes(),
+                threshold_mins = timing.threshold / 60,
+                "recovering stuck task: timed out with active session → new"
+            );
+            let session_name = self.tmux.session_name(repo, session_task_id);
+            if let Err(e) = self.tmux.kill_session(&session_name).await {
+                tracing::warn!(
+                    task_id = session_task_id,
+                    session = %session_name,
+                    error = %e,
+                    "failed to kill stuck tmux session, will retry next tick"
+                );
+                return None;
+            }
+        } else {
+            tracing::warn!(
+                task_id = session_task_id,
+                repo,
+                dispatch_key = format!("{repo}/{session_task_id}"),
+                age_mins = timing.age.num_minutes(),
+                threshold_mins = timing.threshold / 60,
+                "recovering stuck task: no session found — reclaiming early → new"
+            );
+        }
+        Some(timing)
+    }
+}
+
 /// When the task last entered in_review, and whether a review decision landed since. Age from the
 /// status entry: `review_open_prs` rewrites `updated_at` on every pass, so it never ages
 async fn in_review_stuck_entry(store: &TaskStore, store_id: i64, fallback: &str) -> (String, bool) {
@@ -493,6 +580,14 @@ pub(crate) async fn tick_recover_stuck_tasks(
 ) -> anyhow::Result<()> {
     let _span = tracing::info_span!("engine.tick.phase2.stuck_tasks").entered();
     let tick_router_cell = OnceLock::new();
+    let stuck = InProgressStuck {
+        tmux,
+        store,
+        config,
+        router: &tick_router_cell,
+        session_map,
+        dispatching,
+    };
 
     let in_progress = match task_manager
         .list_external_by_status(Status::InProgress)
@@ -505,82 +600,9 @@ pub(crate) async fn tick_recover_stuck_tasks(
         }
     };
     for task in &in_progress {
-        let (since, task_config) = in_progress_stuck_clock(
-            store,
-            repo,
-            &task.id.0,
-            &task.updated_at,
-            session_alive(tmux, repo, &task.id.0, session_map),
-            config,
-            &tick_router_cell,
-        )
-        .await;
-        let Some(timing) = stuck_task_timing_from_map(
-            tmux,
-            repo,
-            &task.id.0,
-            &since,
-            &task_config,
-            "cannot parse updated_at, skipping stuck-task check",
-            session_map,
-        ) else {
+        let Some(timing) = stuck.reclaim(repo, &task.id.0, &task.updated_at).await else {
             continue;
         };
-
-        // A dead tmux session with no `updated_at` refresh in a long time normally means
-        // the runner vanished (crashed, orch restarted). But it also matches the tail end
-        // of a *successful* run: the session exits the instant the agent finishes, while
-        // the runner is still polling for that exit (up to its own poll interval) and then
-        // writing results. If the runner's dispatch guard for this task is still held, the
-        // runner is alive and actively processing — let it finish rather than racing it.
-        if !timing.has_session {
-            let dispatch_key = format!("{repo}/{}", task.id.0);
-            if dispatching.contains_key(&dispatch_key) {
-                // Promoted from debug! to info!: the default log filter is "orch=info"
-                // (see main.rs), so this line — the only direct evidence that the guard
-                // check actually found and honored a held dispatch guard — was silently
-                // dropped in production. Every prior occurrence of the reclaim race
-                // (#3518/#3519/#3523/#3525/#3526) had to be diagnosed from timestamp
-                // correlation alone because this and the "dispatch guard
-                // claimed"/"released" lines never appeared in orch.log.
-                tracing::info!(
-                    task_id = task.id.0,
-                    dispatch_key,
-                    age_mins = timing.age.num_minutes(),
-                    "skipping stuck-task reclaim: runner still actively processing this task"
-                );
-                continue;
-            }
-        }
-
-        if timing.has_session {
-            tracing::warn!(
-                task_id = task.id.0,
-                age_mins = timing.age.num_minutes(),
-                threshold_mins = timing.threshold / 60,
-                "recovering stuck task: timed out with active session → new"
-            );
-            // The agent would keep working under a task that is routed again, and its session
-            // name would block the next dispatch
-            let session_name = tmux.session_name(repo, &task.id.0);
-            if let Err(e) = tmux.kill_session(&session_name).await {
-                tracing::warn!(
-                    task_id = task.id.0,
-                    session = %session_name,
-                    error = %e,
-                    "failed to kill stuck tmux session, will retry next tick"
-                );
-                continue;
-            }
-        } else {
-            tracing::warn!(
-                task_id = task.id.0,
-                dispatch_key = format!("{repo}/{}", task.id.0),
-                age_mins = timing.age.num_minutes(),
-                threshold_mins = timing.threshold / 60,
-                "recovering stuck task: no session found — reclaiming early → new"
-            );
-        }
         // For stuck tasks with an active session, record agent/model failure + cooldown so the
         // router picks a different agent/model on the next attempt. Without this, the router
         // sees the agent as healthy and selects it again, causing the hang to repeat.
@@ -838,81 +860,9 @@ pub(crate) async fn tick_recover_stuck_tasks(
     };
     for task in &internal_in_progress {
         let task_id = task.id.0.clone();
-        let (since, task_config) = in_progress_stuck_clock(
-            store,
-            repo,
-            &task_id,
-            &task.updated_at,
-            session_alive(tmux, repo, &task_id, session_map),
-            config,
-            &tick_router_cell,
-        )
-        .await;
-        let Some(timing) = stuck_task_timing_from_map(
-            tmux,
-            repo,
-            &task_id,
-            &since,
-            &task_config,
-            "cannot parse updated_at, skipping stuck internal-task check",
-            session_map,
-        ) else {
+        let Some(timing) = stuck.reclaim(repo, &task_id, &task.updated_at).await else {
             continue;
         };
-
-        // See the comment on the external in-progress loop above: a dead session with a
-        // stale `updated_at` also matches the tail end of a run that just finished
-        // successfully. Skip the reclaim while the runner's dispatch guard for this task
-        // is still held — this is the exact race that discards completed daily/scheduled
-        // internal tasks whose total runtime exceeds `no_session_stuck_timeout`.
-        if !timing.has_session {
-            let dispatch_key = format!("{repo}/{task_id}");
-            if dispatching.contains_key(&dispatch_key) {
-                // Promoted from debug! to info! (issue #3526): the default log filter is
-                // "orch=info" (main.rs), so this line — along with the DispatchGuard
-                // claim/release lines in dispatch_guard.rs and dispatch_tasks_for_repo —
-                // never reached orch.log in production. Every occurrence of the reclaim
-                // race (#3518, #3519, #3523, #3525, #3526) had to be reasoned about from
-                // timestamp correlation across unrelated log lines instead of directly
-                // observing whether the guard was held, because the one log line that
-                // would prove it was silently filtered out. Promoting these closes that
-                // observability gap so the next occurrence carries conclusive evidence.
-                tracing::info!(
-                    task_id,
-                    dispatch_key,
-                    age_mins = timing.age.num_minutes(),
-                    "skipping stuck-task reclaim: runner still actively processing this task"
-                );
-                continue;
-            }
-        }
-
-        if timing.has_session {
-            tracing::warn!(
-                task_id,
-                age_mins = timing.age.num_minutes(),
-                threshold_mins = timing.threshold / 60,
-                "recovering stuck task: timed out with active session → new"
-            );
-            let session_name = tmux.session_name(repo, &task_id);
-            if let Err(e) = tmux.kill_session(&session_name).await {
-                tracing::warn!(
-                    task_id,
-                    session = %session_name,
-                    error = %e,
-                    "failed to kill stuck tmux session, will retry next tick"
-                );
-                continue;
-            }
-        } else {
-            tracing::warn!(
-                task_id,
-                dispatch_key = format!("{repo}/{task_id}"),
-                age_mins = timing.age.num_minutes(),
-                threshold_mins = timing.threshold / 60,
-                "recovering stuck task: no session found — reclaiming early → new"
-            );
-        }
         // Apply agent/model cooldown for internal stuck tasks with active sessions,
         // mirroring the external path (lines 501-546). Without this, the router picks
         // the same agent/model that caused the hang, creating an infinite loop.
@@ -1208,6 +1158,15 @@ pub(crate) async fn recover_untracked_repo_stuck_tasks(
     dispatching: &Arc<DashMap<String, String>>,
     active_repos: &HashSet<String>,
 ) {
+    let tick_router_cell = OnceLock::new();
+    let stuck = InProgressStuck {
+        tmux,
+        store,
+        config,
+        router: &tick_router_cell,
+        session_map,
+        dispatching,
+    };
     let all_external_in_progress = match store
         .list_all_by_status_global(TaskStatus::InProgress)
         .await
@@ -1229,56 +1188,12 @@ pub(crate) async fn recover_untracked_repo_stuck_tasks(
             .external_id
             .clone()
             .unwrap_or_else(|| task.id.to_string());
-        let Some(timing) = stuck_task_timing_from_map(
-            tmux,
-            &task.repo,
-            &external_id,
-            &task.updated_at,
-            config,
-            "cannot parse updated_at, skipping cross-repo stuck-task check",
-            session_map,
-        ) else {
+        let Some(timing) = stuck
+            .reclaim(&task.repo, &external_id, &task.updated_at)
+            .await
+        else {
             continue;
         };
-
-        // See the comment on the in-progress loop in `tick_recover_stuck_tasks`: a dead session with a stale
-        // `updated_at` also matches the tail end of a run that just finished successfully.
-        // Skip the reclaim while the runner's dispatch guard for this task is still held.
-        if !timing.has_session {
-            let dispatch_key = format!("{}/{external_id}", task.repo);
-            if dispatching.contains_key(&dispatch_key) {
-                // See the same promotion note on the internal-task loop in `tick_recover_stuck_tasks`: this was
-                // debug! (silently dropped under the default "orch=info" filter), leaving
-                // every prior reclaim-race occurrence undiagnosable from logs alone.
-                tracing::info!(
-                    task_id = task.id,
-                    repo = %task.repo,
-                    dispatch_key,
-                    age_mins = timing.age.num_minutes(),
-                    "skipping cross-repo stuck-task reclaim: runner still actively processing this task"
-                );
-                continue;
-            }
-        }
-
-        if timing.has_session {
-            tracing::warn!(
-                task_id = task.id,
-                repo = %task.repo,
-                age_mins = timing.age.num_minutes(),
-                threshold_mins = timing.threshold / 60,
-                "recovering cross-repo stuck task: timed out with active session → new"
-            );
-        } else {
-            tracing::warn!(
-                task_id = task.id,
-                repo = %task.repo,
-                dispatch_key = format!("{}/{external_id}", task.repo),
-                age_mins = timing.age.num_minutes(),
-                threshold_mins = timing.threshold / 60,
-                "recovering cross-repo stuck task: no session found — reclaiming early → new"
-            );
-        }
 
         if let Err(e) = store_set_by_id(
             Some(store),
