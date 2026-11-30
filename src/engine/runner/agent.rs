@@ -295,6 +295,7 @@ pub async fn spawn_in_tmux(tmux: &TmuxManager, inv: &AgentInvocation) -> anyhow:
 
         if let Some(home) = env::var_os("HOME") {
             sandbox_env = sandbox::package_config(Path::new(&home), &temp);
+            sandbox_env.extend(sandbox::cache_env(Path::new(&home)));
         }
 
         Some(sandbox::argv(&inv.sandbox_scope(), &temp).await?)

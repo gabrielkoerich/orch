@@ -74,6 +74,8 @@ const KEYCHAIN: &str = "com.apple.SecurityServer";
 /// a project from a folder. Neither starts a process
 const TASK_MACH_SERVICES: &[&str] = &["com.apple.TrustEvaluationAgent", "com.apple.lsd.mapdb"];
 
+const CLANG_MODULE_CACHE: &str = "Library/Caches/orch/clang-module-cache";
+
 /// The calendar, which scheduled jobs read. A GitHub-issue task has no use for it
 const JOB_MACH_SERVICES: &[&str] = &["com.apple.CalendarAgent"];
 
@@ -365,6 +367,20 @@ pub fn package_config(home: &Path, temp: &Path) -> Vec<(&'static str, PathBuf)> 
     }
 
     found
+}
+
+/**
+ * Compiler caches moved out of the per-user cache dir under `/var/folders`, which the sandbox does
+ * not let an agent write. clang and swiftc put their module cache there on macOS, so a Swift build
+ * fails. The new one sits under `~/Library/Caches`, kept between runs and apart from the operator's
+ * own builds, which never load a module an agent compiled
+ **/
+pub fn cache_env(home: &Path) -> Vec<(&'static str, PathBuf)> {
+    if cfg!(target_os = "macos") {
+        vec![("CLANG_MODULE_CACHE_PATH", home.join(CLANG_MODULE_CACHE))]
+    } else {
+        Vec::new()
+    }
 }
 
 /// What the policy of one run depends on
@@ -1329,6 +1345,20 @@ mod tests {
         let p = policy(&run);
         assert!(p.read_only.contains(&orch.join("config.yml")));
         assert!(!p.read_only.contains(&run.work_dir));
+    }
+
+    #[test]
+    fn the_clang_module_cache_is_writable_on_macos() {
+        let (_root, run) = fixture(false);
+        fs::create_dir_all(run.home.join("Library/Caches")).unwrap();
+        let p = policy(&run);
+        for (_, path) in cache_env(&run.home) {
+            assert!(
+                p.writable.iter().any(|w| path.starts_with(w)),
+                "{} not writable",
+                path.display()
+            );
+        }
     }
 
     #[test]
