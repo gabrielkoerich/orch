@@ -252,6 +252,52 @@ async fn helper_store_set_by_id_writes_fields() {
 }
 
 #[tokio::test]
+async fn helper_store_set_result_by_id_writes_fields() {
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let id = store
+        .create(&NewTask {
+            external_id: Some("90c".to_string()),
+            repo: "owner/repo".to_string(),
+            origin: "github".to_string(),
+            title: "Store set result by id test".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let opt_store = Some(Arc::clone(&store));
+    store_set_result_by_id(
+        &opt_store,
+        id,
+        &[
+            ("branch", serde_json::json!("fix-bug-result-by-id")),
+            ("worktree", serde_json::json!("/tmp/wt-result-by-id")),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let task = store.get(id).await.unwrap();
+    assert_eq!(task.branch, "fix-bug-result-by-id");
+    assert_eq!(task.worktree, "/tmp/wt-result-by-id");
+}
+
+#[tokio::test]
+async fn helper_store_set_by_id_without_store_is_ok() {
+    store_set_by_id(None, 1, &[("branch", serde_json::json!("main"))])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn helper_store_set_result_by_id_without_store_is_ok() {
+    let store: Option<Arc<TaskStore>> = None;
+    store_set_result_by_id(&store, 1, &[("branch", serde_json::json!("main"))])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn helper_store_set_ignores_unknown_task() {
     let store = Arc::new(TaskStore::open_memory().await.unwrap());
     let opt_store = Some(store);

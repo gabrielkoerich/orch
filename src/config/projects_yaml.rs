@@ -619,4 +619,48 @@ agents:
         let after = updated(remove_project(config, &["/a"]).unwrap());
         assert_eq!(after, "# keep\nprojects: [/b]\n# tail\n");
     }
+
+    #[test]
+    fn project_add_to_flow_list_keeps_an_inline_comment() {
+        let config = "projects: [/a, /b] # keep\n";
+        let after = updated(add_project(config, "/c").unwrap());
+        assert_eq!(after, "projects: [/a, /b, /c] # keep\n");
+    }
+
+    #[test]
+    fn project_remove_from_flow_list_keeps_an_inline_comment() {
+        let config = "projects: [/a, /b] # keep\n";
+        let after = updated(remove_project(config, &["/a"]).unwrap());
+        assert_eq!(after, "projects: [/b] # keep\n");
+    }
+
+    #[test]
+    fn project_remove_last_flow_item_leaves_empty_brackets() {
+        let after = updated(remove_project("projects: [/a]\n", &["/a"]).unwrap());
+        assert_eq!(after, "projects: []\n");
+    }
+
+    #[test]
+    fn compact_projects_key_without_space_is_not_a_mapping() {
+        let add_err = add_project("projects:[/a]\n", "/b").unwrap_err();
+        assert!(add_err.to_string().contains("config is not a YAML mapping"));
+        let remove_err = remove_project("projects:[/a]\n", &["/a"]).unwrap_err();
+        assert!(
+            remove_err
+                .to_string()
+                .contains("config is not a YAML mapping")
+        );
+    }
+
+    #[test]
+    fn project_remove_quoted_flow_item_rewrites_remaining_unquoted() {
+        let after = updated(remove_project("projects: [\"/a\", /b]\n", &["/a"]).unwrap());
+        assert_eq!(after, "projects: [/b]\n");
+    }
+
+    #[test]
+    fn project_add_quotes_a_flow_path_that_needs_quoting() {
+        let after = updated(add_project("projects: [/a]\n", "#weird").unwrap());
+        assert_eq!(after, "projects: [/a, \"#weird\"]\n");
+    }
 }
