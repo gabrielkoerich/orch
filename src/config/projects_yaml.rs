@@ -235,38 +235,49 @@ fn is_complete_flow(value: &str) -> bool {
     value.starts_with('[') && value.ends_with(']')
 }
 
-fn add_to_flow_line(line: &str, path: &str) -> Option<String> {
+struct FlowLine<'a> {
+    prefix: &'a str,
+    inner: &'a str,
+    comment: &'a str,
+}
+
+fn parse_flow_line(line: &str) -> Option<FlowLine<'_>> {
     let rest = projects_value(line)?;
     let (value, comment) = split_value_and_comment(rest);
     let open = value.find('[')?;
     let close = value.rfind(']')?;
-    let inner = value[open + 1..close].trim();
+    Some(FlowLine {
+        prefix: &value[..open],
+        inner: &value[open + 1..close],
+        comment,
+    })
+}
+
+fn write_flow_line(flow: &FlowLine<'_>, inner: &str) -> String {
+    format!("projects:{}[{inner}]{}", flow.prefix, flow.comment)
+}
+
+fn add_to_flow_line(line: &str, path: &str) -> Option<String> {
+    let flow = parse_flow_line(line)?;
+    let inner = flow.inner.trim();
     let formatted = format_yaml_string(path);
     let new_inner = if inner.is_empty() {
         formatted
     } else {
         format!("{inner}, {formatted}")
     };
-    Some(format!("projects:{}[{new_inner}]{comment}", &value[..open]))
+    Some(write_flow_line(&flow, &new_inner))
 }
 
 fn remove_from_flow_line(line: &str, candidates: &[&str]) -> Option<String> {
-    let rest = projects_value(line)?;
-    let (value, comment) = split_value_and_comment(rest);
-    let open = value.find('[')?;
-    let close = value.rfind(']')?;
-    let inner = &value[open + 1..close];
-    let items = parse_flow_items(inner)?;
+    let flow = parse_flow_line(line)?;
+    let items = parse_flow_items(flow.inner)?;
     let remaining: Vec<String> = items
         .into_iter()
         .filter(|item| !candidates.contains(&item.as_str()))
         .map(|item| format_yaml_string(&item))
         .collect();
-    Some(format!(
-        "projects:{}[{}]{comment}",
-        &value[..open],
-        remaining.join(", ")
-    ))
+    Some(write_flow_line(&flow, &remaining.join(", ")))
 }
 
 fn parse_flow_items(inner: &str) -> Option<Vec<String>> {
@@ -618,5 +629,49 @@ agents:
         let config = "# keep\nprojects: [/a, /b]\n# tail\n";
         let after = updated(remove_project(config, &["/a"]).unwrap());
         assert_eq!(after, "# keep\nprojects: [/b]\n# tail\n");
+    }
+
+    #[test]
+    fn project_add_to_flow_list_keeps_an_inline_comment() {
+        let config = "projects: [/a, /b] # keep\n";
+        let after = updated(add_project(config, "/c").unwrap());
+        assert_eq!(after, "projects: [/a, /b, /c] # keep\n");
+    }
+
+    #[test]
+    fn project_remove_from_flow_list_keeps_an_inline_comment() {
+        let config = "projects: [/a, /b] # keep\n";
+        let after = updated(remove_project(config, &["/a"]).unwrap());
+        assert_eq!(after, "projects: [/b] # keep\n");
+    }
+
+    #[test]
+    fn project_remove_last_flow_item_leaves_empty_brackets() {
+        let after = updated(remove_project("projects: [/a]\n", &["/a"]).unwrap());
+        assert_eq!(after, "projects: []\n");
+    }
+
+    #[test]
+    fn compact_projects_key_without_space_is_not_a_mapping() {
+        let add_err = add_project("projects:[/a]\n", "/b").unwrap_err();
+        assert!(add_err.to_string().contains("config is not a YAML mapping"));
+        let remove_err = remove_project("projects:[/a]\n", &["/a"]).unwrap_err();
+        assert!(
+            remove_err
+                .to_string()
+                .contains("config is not a YAML mapping")
+        );
+    }
+
+    #[test]
+    fn project_remove_quoted_flow_item_rewrites_remaining_unquoted() {
+        let after = updated(remove_project("projects: [\"/a\", /b]\n", &["/a"]).unwrap());
+        assert_eq!(after, "projects: [/b]\n");
+    }
+
+    #[test]
+    fn project_add_quotes_a_flow_path_that_needs_quoting() {
+        let after = updated(add_project("projects: [/a]\n", "#weird").unwrap());
+        assert_eq!(after, "projects: [/a, \"#weird\"]\n");
     }
 }
