@@ -842,6 +842,53 @@ async fn metrics_summary_by_repo_no_duplication_on_id_collision() {
     }
 }
 
+/// Two repos that share an issue number must each count their own run once.
+#[tokio::test]
+async fn metrics_by_repo_do_not_fan_out_across_repos_sharing_an_issue_number() {
+    let store = TaskStore::open_memory().await.unwrap();
+    let now = chrono::Utc::now();
+
+    for repo in ["owner/a", "owner/b"] {
+        let id = store
+            .create_internal(repo, "Task", "", "test", "", None)
+            .await
+            .unwrap();
+        store.update_external_id(id, "5").await.unwrap();
+    }
+
+    for repo in ["owner/a", "owner/b"] {
+        store
+            .insert_task_metric(&InsertTaskMetric {
+                repo,
+                task_id: "5",
+                agent: "claude",
+                model: None,
+                complexity: Some("simple"),
+                outcome: "success",
+                duration_seconds: 30.0,
+                started_at: &now,
+                completed_at: &now,
+                attempts: 1,
+                files_changed: 1,
+                error_type: None,
+                input_tokens: Some(100),
+                output_tokens: Some(10),
+                total_cost_usd: Some(1.0),
+            })
+            .await
+            .unwrap();
+    }
+
+    for repo in ["owner/a", "owner/b"] {
+        let summary = store.get_metrics_summary_by_repo(repo, 24).await.unwrap();
+        assert_eq!(summary.tasks_completed_24h, 1, "{repo}");
+        assert_eq!(summary.agent_stats[0].total_runs, 1, "{repo}");
+        let cost = store.get_cost_summary_by_repo(repo, 24).await.unwrap();
+        assert_eq!(cost.periods[0].task_count, 1, "{repo}");
+        assert_eq!(cost.periods[0].input_tokens, 100, "{repo}");
+    }
+}
+
 #[tokio::test]
 async fn metrics_summary_rate_limits_are_repo_scoped() {
     let store = TaskStore::open_memory().await.unwrap();
