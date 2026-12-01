@@ -80,10 +80,22 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Install dylint
-        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+      # Built from source: the prebuilt binaries fail binstall's signature check, and the pinned
+      # toolchain is too old for cargo-dylint's dependencies, so stable builds it
+      - name: Cache the dylint tools
+        id: dylint-tools
+        uses: actions/cache@v4
         with:
-          tool: cargo-dylint@6.3.2,dylint-link@6.3.2
+          path: |
+            ~/.cargo/bin/cargo-dylint
+            ~/.cargo/bin/dylint-link
+          key: dylint-tools-${{ runner.os }}-6.3.2
+
+      - name: Install dylint
+        if: steps.dylint-tools.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable install cargo-dylint dylint-link --version 6.3.2 --locked
 
       # The nightly that rust-toolchain.toml in the dylint-lints repository pins for the lint
       - name: Install the dylint nightly
