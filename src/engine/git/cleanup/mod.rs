@@ -829,14 +829,21 @@ async fn cleanup_task_worktree_with_opts_impl(
                 )
                 .await;
             }
-            let removed = remove_worktree_and_branch_unchecked(
-                task_id,
-                &wt,
-                branch.as_deref(),
-                Path::new(&repo_root),
-                keep_remote_branch,
-            )
-            .await;
+            let removed = if merged && remove_landed_worktree(&wt, Path::new(&repo_root)).await {
+                if let Some(br) = branch.as_deref().filter(|_| !keep_remote_branch) {
+                    delete_branches(task_id, br, Path::new(&repo_root)).await;
+                }
+                true
+            } else {
+                remove_worktree_and_branch_unchecked(
+                    task_id,
+                    &wt,
+                    branch.as_deref(),
+                    Path::new(&repo_root),
+                    keep_remote_branch,
+                )
+                .await
+            };
             if removed {
                 did_clean = true;
             } else {
@@ -902,6 +909,18 @@ async fn cleanup_task_worktree_with_opts_impl(
     }
 
     Ok(did_clean)
+}
+
+/// Fetch the default branch so the merge is visible, then let git-cow remove the worktree
+async fn remove_landed_worktree(wt: &Path, repo_root: &Path) -> bool {
+    const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+    let default_branch = worktree::detect_default_branch(repo_root).await;
+    let _ = timeout(
+        GIT_TIMEOUT,
+        git_in(repo_root, &["fetch", "origin", &default_branch]),
+    )
+    .await;
+    cow::remove_landed(repo_root, wt).await
 }
 
 /// Result of saving a task branch's unpushed work before cleanup deletes it

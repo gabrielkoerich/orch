@@ -29,6 +29,10 @@ The agent then runs its usual install or build. The tool sees most output as cur
 
 Any failure removes the half-built worktree and falls back to `git worktree add`. Resume, saved branch, parent branch inheritance, corrupted index recovery and cleanup are unchanged. They only see an existing directory with a valid gitdir.
 
+## After the merge
+
+When a task is done or its PR merged, cleanup warms the template, fetches the default branch and asks git-cow to remove the task worktree (`cow::remove_landed()`, which runs git-cow's `cleanup::plan_worktree` and `cleanup::execute`). git-cow removes the worktree and deletes the local branch when the work is in the default branch, merged or squash-merged. It needs git 2.40 to see a squash merge.
+
 ## Decisions
 
 | Decision | Rejected alternative |
@@ -42,6 +46,7 @@ Any failure removes the half-built worktree and falls back to `git worktree add`
 | Skip any path with a hidden component | Hidden ignored directories hold local tool and agent config, and a settings file there could change a task agent's permissions. The rule names no tool |
 | Directories only, no loose ignored files | Keeps `.env` and similar files out of agent worktrees without naming any file |
 | Warm from the checkout, fall back to merged tasks | Output from failed tasks can be broken |
+| Remove a merged worktree with git-cow's cleanup | `git branch -D` after an ancestry check cannot see a squash merge, so the local branch of every squash-merged task stayed |
 | One clone per task, per-worktree build dirs | A shared build dir (e.g. `CARGO_TARGET_DIR`) names a tool, serialises builds on its lock and lets branches overwrite each other |
 
 ## Costs
@@ -53,6 +58,9 @@ Any failure removes the half-built worktree and falls back to `git worktree add`
 - Output that embeds absolute paths (virtualenvs, some build caches) points at the checkout or template path. Whether it recovers depends on the tool, and orch does not special-case any. The agent reinstalls if needed.
 - The template only grows with the checkout's ignored directories, and each refresh replaces them whole, so stale files do not pile up. Delete the template to reset it.
 - Merged-task warming overwrites a directory with the one from the last merged task.
+- Each deleted branch leaves a ref under `refs/git-cow/deleted/`, and `git gc` keeps its commits. Delete the refs to free them.
+- Squash detection replays the branch onto the base, which costs a few git calls per merge.
+- git-cow does not remove a worktree with uncommitted or untracked files. The forced `git worktree remove` still removes it.
 - The first task per project pays for the template checkout. Later tasks for the same project wait on the lock while a refresh runs. Other projects are not blocked.
 - The template is one more full checkout on disk, and it appears in `git worktree list`.
 - Writes to a cloned file copy its blocks.

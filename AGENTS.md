@@ -504,7 +504,9 @@ The `high_confidence` flag exists only to let `scan()` / `redact()` distinguish 
 
 ### Never delete the only copy of a commit
 
-`delete_branches()` in `src/engine/git/cleanup/mod.rs` is the one place that deletes task branches, and it refuses to destroy work. The remote branch goes only when the default branch already contains every commit on it. The local branch goes only when origin or the default branch holds every commit on it. A squash-merged branch stays, and GitHub's "automatically delete head branches" removes it.
+`delete_branches()` in `src/engine/git/cleanup/mod.rs` is the one place that deletes task branches, and it refuses to destroy work. The remote branch goes only when the default branch already contains every commit on it. The local branch goes only when origin or the default branch holds every commit on it. A squash-merged remote branch stays, and GitHub's "automatically delete head branches" removes it.
+
+The step after a merge goes through git-cow first. `cow::remove_landed()` runs `cleanup::plan_worktree` and `cleanup::execute` on the task worktree once the task is done or its PR merged. git-cow removes the worktree and the local branch only when the work is in the default branch, merged or squash-merged, and the worktree has no changes. It saves the branch tip under `refs/git-cow/deleted/` first and never touches a remote. When git-cow keeps the worktree, `remove_worktree_and_branch_unchecked()` runs. The `remove_landed_*` tests in `src/engine/git/cow.rs` guard this.
 
 Do not add a `git push origin --delete`, a `git branch -D` or a forced `git worktree remove` anywhere else, and do not weaken that check. Cleanup runs from many callers (startup reconciliation, closed-issue reconciliation, orphan sweeps, re-dispatch after store errors). Any of them can hold unmerged work, and the caller's view of the task status is not enough to know. On 2026-10-26, startup cleanup treated a blocked task as finished and deleted its remote branch, the only copy of pushed work (#3781). The tests `delete_branches_keeps_an_unmerged_remote_branch` and `delete_branches_keeps_a_local_branch_with_unpushed_commits` guard this rule.
 
