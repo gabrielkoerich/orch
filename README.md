@@ -82,7 +82,7 @@ Tokens are resolved in this order (first match wins):
 
 ### Running as a service
 
-The background service (`brew services`, or a systemd user unit) does not inherit your shell's environment, but it runs as your user, so `gh auth token` reads the login from `gh auth login` and the service needs nothing else. To give it a different token, set `gh.auth.token` in `~/.orch/config.yml`. See [Getting started](https://orch.gabrielkoerich.com/docs/getting-started/#github-authentication).
+The background service (`brew services`, or a systemd user unit) does not inherit your shell's environment, but it runs as your user, so `gh auth token` reads the login from `gh auth login` and the service needs nothing else. To give it a different token, set `gh.auth.token` in `~/.orch/config.yml`, as the token, `${NAME}` or `passbox:<name>`. See [Getting started](https://orch.gabrielkoerich.com/docs/getting-started/#github-authentication).
 
 orch writes no token into runner scripts on disk. It passes `GH_TOKEN` to an agent's tmux session with `tmux new-session -e`, so the token is briefly in that command's arguments.
 

@@ -69,7 +69,7 @@ Tokens are resolved in this order (first match wins):
 
 The background service (launchd on macOS, a systemd user unit on Linux) does not inherit your shell's environment, so `GH_TOKEN` set in a shell profile does not reach it. It still runs as your user, so the last step above, `gh auth token`, reads the login `gh auth login` stored. With `gh auth login` done, the service needs nothing else.
 
-To give the service a different token, set `gh.auth.token` in `~/.orch/config.yml`. It holds the token itself, in plain text.
+To give the service a different token, set `gh.auth.token` in `~/.orch/config.yml`. It takes the token as written, `${NAME}` for an environment variable, or `passbox:<name>` for a passbox entry. A plain token sits in the file in clear text, so prefer a reference. A passbox value is read once per process. A reference that fails to resolve is an error, orch does not fall back to `gh auth token`.
 
 Do not put the token in the service's plist. `brew services` writes `~/Library/LaunchAgents/sh.brew.orch.plist` again on every restart and upgrade, so an edit there does not last.
 
