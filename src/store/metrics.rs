@@ -289,12 +289,12 @@ impl TaskStore {
         let rows = sqlx::query(
             "WITH base AS (
                 SELECT m.outcome, m.complexity, m.duration_seconds, m.agent,
-                    COALESCE(NULLIF(m.repo, ''), t.repo) AS resolved_repo
+                    COALESCE(NULLIF(m.repo, ''), (
+                    SELECT t.repo FROM tasks t
+                    WHERE CAST(t.id AS TEXT) = m.task_id OR t.external_id = m.task_id
+                    ORDER BY (CAST(t.id AS TEXT) = m.task_id) DESC LIMIT 1
+                )) AS resolved_repo
                 FROM task_metrics m
-                LEFT JOIN tasks t ON m.task_id = CAST(t.id AS TEXT)
-                    OR (m.task_id = t.external_id AND NOT EXISTS (
-                        SELECT 1 FROM tasks t2 WHERE t2.id = CAST(m.task_id AS INTEGER) AND t2.repo = t.repo
-                    ))
                 WHERE datetime(m.completed_at) >= datetime('now', ?)
             )
             SELECT
@@ -322,12 +322,12 @@ impl TaskStore {
             "SELECT m.agent, COUNT(*) as total,
                 COALESCE(SUM(CASE WHEN m.outcome = 'success' THEN 1 ELSE 0 END), 0) as success_count
              FROM task_metrics m
-             LEFT JOIN tasks t ON m.task_id = CAST(t.id AS TEXT)
-                 OR (m.task_id = t.external_id AND NOT EXISTS (
-                     SELECT 1 FROM tasks t2 WHERE t2.id = CAST(m.task_id AS INTEGER) AND t2.repo = t.repo
-                 ))
              WHERE datetime(m.completed_at) >= datetime('now', ?)
-             AND COALESCE(NULLIF(m.repo, ''), t.repo) = ?
+             AND COALESCE(NULLIF(m.repo, ''), (
+                    SELECT t.repo FROM tasks t
+                    WHERE CAST(t.id AS TEXT) = m.task_id OR t.external_id = m.task_id
+                    ORDER BY (CAST(t.id AS TEXT) = m.task_id) DESC LIMIT 1
+                )) = ?
              GROUP BY m.agent",
         )
         .bind(&interval)
@@ -357,18 +357,12 @@ impl TaskStore {
         let rate_limits: (i64,) = sqlx::query_as(
             "SELECT COUNT(*)
              FROM rate_limits r
-             LEFT JOIN tasks t ON (
-                 -- If any task exists with this value as an external_id, prefer
-                 -- external_id matching (global preference). This avoids mapping a
-                 -- rate-limit that references an external task to an unrelated
-                 -- repo that merely happens to have an internal numeric id equal
-                 -- to the same string.
-                 (EXISTS (SELECT 1 FROM tasks te WHERE te.external_id = r.task_id) AND r.task_id = t.external_id)
-                 OR
-                 (NOT EXISTS (SELECT 1 FROM tasks te WHERE te.external_id = r.task_id) AND r.task_id = CAST(t.id AS TEXT))
-             )
              WHERE r.occurred_at >= datetime('now', ?)
-             AND t.repo = ?",
+             AND (
+                 SELECT t.repo FROM tasks t
+                 WHERE t.external_id = r.task_id OR CAST(t.id AS TEXT) = r.task_id
+                 ORDER BY (t.external_id = r.task_id) DESC, t.id LIMIT 1
+             ) = ?",
         )
         .bind(&interval)
         .bind(repo)
@@ -403,12 +397,12 @@ impl TaskStore {
                 COALESCE(SUM(m.total_cost_usd), 0.0) as total_cost_usd,
                 COUNT(*) as task_count
          FROM task_metrics m
-         LEFT JOIN tasks t ON m.task_id = CAST(t.id AS TEXT)
-             OR (m.task_id = t.external_id AND NOT EXISTS (
-                 SELECT 1 FROM tasks t2 WHERE t2.id = CAST(m.task_id AS INTEGER) AND t2.repo = t.repo
-             ))
          WHERE datetime(m.completed_at) >= datetime('now', ?)
-         AND COALESCE(NULLIF(m.repo, ''), t.repo) = ?",
+         AND COALESCE(NULLIF(m.repo, ''), (
+                    SELECT t.repo FROM tasks t
+                    WHERE CAST(t.id AS TEXT) = m.task_id OR t.external_id = m.task_id
+                    ORDER BY (CAST(t.id AS TEXT) = m.task_id) DESC LIMIT 1
+                )) = ?",
         )
         .bind(&interval)
         .bind(repo)

@@ -805,11 +805,9 @@ async fn metrics_summary_by_repo_no_duplication_on_id_collision() {
     let pool = store.pool();
     let base_row_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM task_metrics m
-         LEFT JOIN tasks t ON m.task_id = CAST(t.id AS TEXT)
-             OR (m.task_id = t.external_id AND NOT EXISTS (
-                 SELECT 1 FROM tasks t2 WHERE t2.id = CAST(m.task_id AS INTEGER) AND t2.repo = t.repo
-             ))
-         WHERE m.task_id = ?",
+         WHERE m.task_id = ?
+         AND (SELECT COUNT(*) FROM tasks t
+              WHERE CAST(t.id AS TEXT) = m.task_id OR t.external_id = m.task_id) >= 1",
     )
     .bind(&id2_str)
     .fetch_one(pool)
@@ -839,6 +837,53 @@ async fn metrics_summary_by_repo_no_duplication_on_id_collision() {
         // No collision occurred (expected in most test runs).
         // Verify the non-colliding path works: 2 tasks → 2 completed.
         assert_eq!(summary.tasks_completed_24h, 2);
+    }
+}
+
+/// Two repos that share an issue number must each count their own run once.
+#[tokio::test]
+async fn metrics_by_repo_do_not_fan_out_across_repos_sharing_an_issue_number() {
+    let store = TaskStore::open_memory().await.unwrap();
+    let now = chrono::Utc::now();
+
+    for repo in ["owner/a", "owner/b"] {
+        let id = store
+            .create_internal(repo, "Task", "", "test", "", None)
+            .await
+            .unwrap();
+        store.update_external_id(id, "5").await.unwrap();
+    }
+
+    for repo in ["owner/a", "owner/b"] {
+        store
+            .insert_task_metric(&InsertTaskMetric {
+                repo,
+                task_id: "5",
+                agent: "claude",
+                model: None,
+                complexity: Some("simple"),
+                outcome: "success",
+                duration_seconds: 30.0,
+                started_at: &now,
+                completed_at: &now,
+                attempts: 1,
+                files_changed: 1,
+                error_type: None,
+                input_tokens: Some(100),
+                output_tokens: Some(10),
+                total_cost_usd: Some(1.0),
+            })
+            .await
+            .unwrap();
+    }
+
+    for repo in ["owner/a", "owner/b"] {
+        let summary = store.get_metrics_summary_by_repo(repo, 24).await.unwrap();
+        assert_eq!(summary.tasks_completed_24h, 1, "{repo}");
+        assert_eq!(summary.agent_stats[0].total_runs, 1, "{repo}");
+        let cost = store.get_cost_summary_by_repo(repo, 24).await.unwrap();
+        assert_eq!(cost.periods[0].task_count, 1, "{repo}");
+        assert_eq!(cost.periods[0].input_tokens, 100, "{repo}");
     }
 }
 
@@ -1265,4 +1310,31 @@ async fn recent_rate_limit_counts_skips_rows_before_cleared_at() {
     let counts = store.recent_rate_limit_counts(6).await.unwrap();
     assert_eq!(counts.get("claude"), Some(&1));
     assert_eq!(counts.get("codex"), Some(&1));
+}
+
+/// A rate limit stored with an issue number shared by two repos counts for one repo only.
+#[tokio::test]
+async fn rate_limits_do_not_fan_out_across_repos_sharing_an_issue_number() {
+    let store = TaskStore::open_memory().await.unwrap();
+    for repo in ["owner/a", "owner/b"] {
+        let id = store
+            .create_internal(repo, "Task", "", "test", "", None)
+            .await
+            .unwrap();
+        store.update_external_id(id, "5").await.unwrap();
+    }
+    store
+        .record_rate_limit("claude", "rpm", Some("5"))
+        .await
+        .unwrap();
+
+    let mut total = 0;
+    for repo in ["owner/a", "owner/b"] {
+        total += store
+            .get_metrics_summary_by_repo(repo, 24)
+            .await
+            .unwrap()
+            .rate_limits_24h;
+    }
+    assert_eq!(total, 1);
 }
