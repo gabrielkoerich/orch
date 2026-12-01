@@ -3,6 +3,8 @@
 pub mod bootstrap;
 pub mod gate;
 
+use crate::backends::{ExternalId, Status};
+use crate::engine::tasks::TaskManager;
 use crate::github::http::GhHttp;
 use crate::github::types::is_own_check;
 use crate::github::types::{GitHubCheckRun, RequiredStatusCheck};
@@ -58,7 +60,7 @@ fn ci_failure_sha_prefix(repo: &str, task_id: &str) -> String {
     format!("ci_failure_sha:{repo}#{task_id}#")
 }
 
-pub(super) fn ci_failure_sha_key(repo: &str, task_id: &str, head_sha: &str) -> String {
+pub(crate) fn ci_failure_sha_key(repo: &str, task_id: &str, head_sha: &str) -> String {
     format!("{}{head_sha}", ci_failure_sha_prefix(repo, task_id))
 }
 
@@ -78,17 +80,73 @@ pub(crate) async fn count_ci_failure_for_head(
     match store_increment(&Some(Arc::clone(store)), repo, task_id, "ci_merge_failures").await {
         Ok(n) => Ok(Some(n)),
         Err(e) => {
-            if let Some(ref key) = key
-                && let Err(del) = store.kv_delete(key).await
-            {
-                tracing::warn!(
-                    task_id,
-                    err = %del,
-                    "failed to roll back ci_failure_sha after increment error"
-                );
+            if let Some(ref key) = key {
+                delete_ci_failure_sha(store, task_id, key).await;
             }
             Err(e)
         }
+    }
+}
+
+/// Write the counted red-CI status change, rolling the per-head count back if the write fails
+pub(crate) async fn apply_ci_failure_status(
+    store: &Arc<TaskStore>,
+    task_manager: &TaskManager,
+    repo: &str,
+    task_id: &ExternalId,
+    head_sha: &str,
+    status: Status,
+    fields: &[(&str, serde_json::Value)],
+) -> anyhow::Result<()> {
+    match task_manager
+        .update_task_status_and_result(task_id, status, fields)
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            rollback_ci_failure_for_head(store, repo, &task_id.0, head_sha).await;
+            Err(e)
+        }
+    }
+}
+
+async fn delete_ci_failure_sha(store: &Arc<TaskStore>, task_id: &str, key: &str) {
+    if let Err(del) = store.kv_delete(key).await {
+        tracing::warn!(
+            task_id,
+            err = %del,
+            "failed to roll back ci_failure_sha"
+        );
+    }
+}
+
+async fn rollback_ci_failure_for_head(
+    store: &Arc<TaskStore>,
+    repo: &str,
+    task_id: &str,
+    head_sha: &str,
+) {
+    if !head_sha.is_empty() {
+        delete_ci_failure_sha(store, task_id, &ci_failure_sha_key(repo, task_id, head_sha)).await;
+    }
+    let Ok(Some(id)) = store.resolve_task_id(repo, task_id).await else {
+        tracing::warn!(task_id, "failed to resolve task to undo ci_merge_failures");
+        return;
+    };
+    let Ok(task) = store.get(id).await else {
+        tracing::warn!(task_id, "failed to load task to undo ci_merge_failures");
+        return;
+    };
+    let n = task.ci_merge_failures.saturating_sub(1);
+    if let Err(e) = store
+        .set_fields(id, &[("ci_merge_failures", serde_json::json!(n))])
+        .await
+    {
+        tracing::warn!(
+            task_id,
+            err = %e,
+            "failed to undo ci_merge_failures after status write error"
+        );
     }
 }
 

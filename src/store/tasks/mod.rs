@@ -13,6 +13,8 @@ pub use cli_ref::{CliTaskRef, CliTaskSpec, parse_cli_task_spec};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 /// Explicit column list for `SELECT` queries on the `tasks` table.
 ///
@@ -794,12 +796,25 @@ impl TaskStore {
     // Status
     // ---------------------------------------------------------------
 
+    #[cfg(test)]
+    pub fn fail_next_status_writes(&self, n: u32) {
+        self.fail_status_writes.store(n, Ordering::SeqCst);
+    }
+
     pub async fn update_status_and_fields(
         &self,
         id: i64,
         status: TaskStatus,
         updates: &[(&str, serde_json::Value)],
     ) -> anyhow::Result<()> {
+        #[cfg(test)]
+        {
+            let n = self.fail_status_writes.load(Ordering::SeqCst);
+            if n > 0 {
+                self.fail_status_writes.store(n - 1, Ordering::SeqCst);
+                anyhow::bail!("injected status write failure");
+            }
+        }
         let mut updates = owned_updates(updates)?;
         // Local columns stay on this node, as set_fields keeps them
         if self.replicates() {

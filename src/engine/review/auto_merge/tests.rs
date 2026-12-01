@@ -1539,3 +1539,70 @@ async fn count_ci_failure_for_head_only_one_racer_counts() {
     assert_eq!(counted, 1);
     assert_eq!(store.get(store_id).await.unwrap().ci_merge_failures, 1);
 }
+
+#[tokio::test]
+async fn apply_ci_failure_status_retries_the_same_head_after_a_failed_write() {
+    let (store, task_id, store_id) = task_for_ci_failure(REPO, "fail-write").await;
+    store
+        .update_status(store_id, TaskStatus::Approved)
+        .await
+        .unwrap();
+    let backend: Arc<dyn ExternalBackend> = Arc::new(NoopBackend);
+    let task_manager = TaskManager::with_store(backend, Arc::clone(&store), REPO.to_string());
+    let id = ExternalId(task_id.clone());
+    let fields = [("last_error", serde_json::json!("CI failed"))];
+
+    assert_eq!(
+        count_ci_failure_for_head(&store, REPO, &task_id, SHA)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    store.fail_next_status_writes(1);
+    let err = apply_ci_failure_status(
+        &store,
+        &task_manager,
+        REPO,
+        &id,
+        SHA,
+        Status::Routed,
+        &fields,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("injected status write failure"),
+        "{err}"
+    );
+    let after_fail = store.get(store_id).await.unwrap();
+    assert_eq!(after_fail.status, TaskStatus::Approved);
+    assert_eq!(after_fail.ci_merge_failures, 0);
+    assert!(
+        store
+            .kv_get(&ci_failure_sha_key(REPO, &task_id, SHA))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    assert_eq!(
+        count_ci_failure_for_head(&store, REPO, &task_id, SHA)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    apply_ci_failure_status(
+        &store,
+        &task_manager,
+        REPO,
+        &id,
+        SHA,
+        Status::Routed,
+        &fields,
+    )
+    .await
+    .unwrap();
+    let after_retry = store.get(store_id).await.unwrap();
+    assert_eq!(after_retry.status, TaskStatus::Routed);
+    assert_eq!(after_retry.ci_merge_failures, 1);
+}
