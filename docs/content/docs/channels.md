@@ -56,7 +56,7 @@ channels:
     general_topic_id: "1"                # optional: topic ID for the General thread
 ```
 
-To keep the token out of the config file, `bot_token` also takes `${NAME}`, an environment variable of the orch service, or `passbox:<name>`, a passbox entry such as `passbox:orch/telegram-bot-token`. See [secrets in the config](@/docs/configuration.md).
+To keep the token out of the config file, `bot_token` also takes `${NAME}`, an environment variable of the orch service, `passbox:<name>`, a passbox entry such as `passbox:orch/telegram-bot-token`, or a 1Password reference `op://<vault>/<item>/<field>`. See [secrets in the config](@/docs/configuration.md).
 
 ### 4. Config reference
 
@@ -131,7 +131,7 @@ channels:
     shard_count: 1                              # optional (default: 1)
 ```
 
-To keep the token out of the config file, `bot_token` also takes `${NAME}`, an environment variable of the orch service, or `passbox:<name>`, a passbox entry such as `passbox:orch/discord-bot-token`. See [secrets in the config](@/docs/configuration.md).
+To keep the token out of the config file, `bot_token` also takes `${NAME}`, an environment variable of the orch service, `passbox:<name>`, a passbox entry such as `passbox:orch/discord-bot-token`, or a 1Password reference `op://<vault>/<item>/<field>`. See [secrets in the config](@/docs/configuration.md).
 
 ### 4. Config reference
 
@@ -218,7 +218,7 @@ channels:
     channel_id: "C0123456789"               # optional: restrict outgoing to one channel
 ```
 
-To keep the token out of the config file, `bot_token` also takes `${NAME}`, an environment variable of the orch service, or `passbox:<name>`, a passbox entry such as `passbox:orch/slack-bot-token`. See [secrets in the config](@/docs/configuration.md).
+To keep the token out of the config file, `bot_token` also takes `${NAME}`, an environment variable of the orch service, `passbox:<name>`, a passbox entry such as `passbox:orch/slack-bot-token`, or a 1Password reference `op://<vault>/<item>/<field>`. See [secrets in the config](@/docs/configuration.md).
 
 ### Config reference
 
@@ -335,7 +335,7 @@ Possible log messages:
 ### Telegram: bot not responding
 
 1. Verify the token with `curl https://api.telegram.org/bot<TOKEN>/getMe`
-2. With a `${NAME}` or `passbox:` value, check the service log for a `config secret unavailable` warning naming `channels.telegram.bot_token`: the variable is unset in the service's environment, or the passbox read failed
+2. With a `${NAME}`, `passbox:`, or `op://` value, check the service log for a `config secret unavailable` warning naming `channels.telegram.bot_token`: the variable is unset in the service's environment, or the passbox or `op read` failed
 3. Check `chat_id` format — it must be a numeric string (e.g. `"-100123456789"` for supergroups)
 
 ### Telegram: messages not sent

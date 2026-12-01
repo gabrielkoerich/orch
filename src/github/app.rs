@@ -561,7 +561,7 @@ fn nonempty_config(key: &str) -> Option<String> {
 }
 
 fn read_key() -> anyhow::Result<String> {
-    // `passbox:<name>` keeps the key out of every file an agent can read
+    // A passbox or op:// reference keeps the key out of every file an agent can read
     if let Some(reference) = nonempty_config("gh.app.private_key") {
         return normalize_pem(&secret_ref::resolve(&reference)?);
     }

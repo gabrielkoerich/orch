@@ -133,22 +133,23 @@ A `skills:` list or `router.default_skills` left in a config file has no effect.
 
 ## Secret values
 
-These keys hold secrets: `channels.telegram.bot_token`, `channels.discord.bot_token`, `channels.slack.bot_token`, `webhook.secret`, `relay.token` and `gh.app.private_key`. Each takes one of three forms, so the config file need not hold the secret:
+These keys hold secrets: `channels.telegram.bot_token`, `channels.discord.bot_token`, `channels.slack.bot_token`, `webhook.secret`, `relay.token` and `gh.app.private_key`. Each takes one of four forms, so the config file need not hold the secret:
 
 | Value | orch reads |
 |---|---|
 | `passbox:<name>` | the first line of that passbox entry, once per daemon start (one Touch ID prompt) |
+| `op://<vault>/<item>/<field>` | that 1Password field, once per daemon start, with `op read`. The 1Password desktop app must be running and unlocked |
 | `${NAME}` | the environment variable `NAME` of the orch process. A service started by launchd or systemd does not see variables exported in a shell profile |
 | anything else | the value as written |
 
-A reference is the whole value: `${NAME}` alone, not inside a longer string. An unset variable or a failed passbox read logs a warning naming the key, and that feature stays off.
+A reference is the whole value: `${NAME}` or `op://vault/item/field` alone, not inside a longer string. An unset variable, a failed passbox read, or a failed `op read` logs a warning naming the key, and that feature stays off. A brew service finds `op` on PATH, including `/opt/homebrew/bin`. Approve the 1Password prompt after a restart.
 
 ```yaml
 channels:
   telegram:
     bot_token: passbox:orch/telegram-bot-token
 relay:
-  token: ${ORCH_RELAY_TOKEN}
+  token: op://Private/orch-relay/credential
 ```
 
 ## GitHub Authentication
@@ -201,7 +202,7 @@ gh:
     private_key_path: "/path/to/app.pem"          # an absolute path
 ```
 
-Agents run as your user and can read any file you can, so keep the key in passbox. orch reads a `passbox:<name>` value with `passbox exec --stdin <name> -- /bin/cat` and keeps the first line of the output, so store the PEM on one line with `\n` for each newline, for example `awk '{printf "%s\\n", $0}' app.pem | passbox add orch/github-app-key`. orch reads the key once after it starts, in the background, and keeps it in memory for the life of the process. A passbox read waits on Touch ID, so until it succeeds orch posts comment reviews, logs one warning and retries every 5 minutes with at most one prompt pending. Debug builds and tests never load the App.
+Agents run as your user and can read any file you can, so keep the key in passbox or 1Password. orch reads a `passbox:<name>` value with `passbox exec --stdin <name> -- /bin/cat` and keeps the first line of the output, so store the PEM on one line with `\n` for each newline, for example `awk '{printf "%s\\n", $0}' app.pem | passbox add orch/github-app-key`. An `op://vault/item/field` value is read with `op read --no-newline`, so a PEM stored as a document or a multiline field keeps its newlines. orch reads the key once after it starts, in the background, and keeps it in memory for the life of the process. A passbox or 1Password read waits on approval, so until it succeeds orch posts comment reviews, logs one warning and retries every 5 minutes with at most one prompt pending. Debug builds and tests never load the App.
 
 orch signs an RS256 JWT, exchanges it for an installation token per installation, and refreshes each token 10 minutes before it expires. If the App review cannot be submitted, orch posts the decision as the `## Automated Review` comment instead.
 
