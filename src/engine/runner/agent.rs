@@ -201,7 +201,7 @@ status_file={sq_status_file}
 stderr_file={sq_stderr_file}
 trap 'status=$?; printf "%s\n" "$status" > "$status_file"{wipe_temp}' EXIT
 
-# Environment — ~/.path and ~/.private are loaded by orch at startup into the process env
+# Environment: orch loads ~/.path into its own environment at startup
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 export GIT_AUTHOR_NAME={sq_git_name}
 export GIT_COMMITTER_NAME={sq_git_name}
