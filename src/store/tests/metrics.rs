@@ -805,11 +805,9 @@ async fn metrics_summary_by_repo_no_duplication_on_id_collision() {
     let pool = store.pool();
     let base_row_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM task_metrics m
-         LEFT JOIN tasks t ON m.task_id = CAST(t.id AS TEXT)
-             OR (m.task_id = t.external_id AND NOT EXISTS (
-                 SELECT 1 FROM tasks t2 WHERE t2.id = CAST(m.task_id AS INTEGER) AND t2.repo = t.repo
-             ))
-         WHERE m.task_id = ?",
+         WHERE m.task_id = ?
+         AND (SELECT COUNT(*) FROM tasks t
+              WHERE CAST(t.id AS TEXT) = m.task_id OR t.external_id = m.task_id) >= 1",
     )
     .bind(&id2_str)
     .fetch_one(pool)
@@ -1312,4 +1310,31 @@ async fn recent_rate_limit_counts_skips_rows_before_cleared_at() {
     let counts = store.recent_rate_limit_counts(6).await.unwrap();
     assert_eq!(counts.get("claude"), Some(&1));
     assert_eq!(counts.get("codex"), Some(&1));
+}
+
+/// A rate limit stored with an issue number shared by two repos counts for one repo only.
+#[tokio::test]
+async fn rate_limits_do_not_fan_out_across_repos_sharing_an_issue_number() {
+    let store = TaskStore::open_memory().await.unwrap();
+    for repo in ["owner/a", "owner/b"] {
+        let id = store
+            .create_internal(repo, "Task", "", "test", "", None)
+            .await
+            .unwrap();
+        store.update_external_id(id, "5").await.unwrap();
+    }
+    store
+        .record_rate_limit("claude", "rpm", Some("5"))
+        .await
+        .unwrap();
+
+    let mut total = 0;
+    for repo in ["owner/a", "owner/b"] {
+        total += store
+            .get_metrics_summary_by_repo(repo, 24)
+            .await
+            .unwrap()
+            .rate_limits_24h;
+    }
+    assert_eq!(total, 1);
 }
