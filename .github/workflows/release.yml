@@ -3,7 +3,13 @@ name: CI
 # Push only, never pull_request, read "CI does not run on PRs" in AGENTS.md before changing this
 on:
   push:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump, auto reads it from the commit prefixes
+        type: choice
+        default: auto
+        options: [auto, patch, minor, major]
 
 permissions:
   contents: read
@@ -250,6 +256,8 @@ jobs:
       - name: Determine version bump from conventional commits
         if: steps.check.outputs.skip == 'false'
         id: version
+        env:
+          INPUT_BUMP: ${{ inputs.bump }}
         run: |
           LAST_TAG="${{ steps.check.outputs.last_tag }}"
 
@@ -266,6 +274,11 @@ jobs:
           fi
           if echo "$COMMITS" | grep -qE '^BREAKING CHANGE:|^breaking(\(.*\))?:'; then
             BUMP="major"
+          fi
+
+          # A manual run can set the bump, for a commit whose prefix understated it
+          if [ -n "$INPUT_BUMP" ] && [ "$INPUT_BUMP" != "auto" ]; then
+            BUMP="$INPUT_BUMP"
           fi
 
           if [ -z "$LAST_TAG" ]; then
