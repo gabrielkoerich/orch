@@ -1,4 +1,7 @@
-use super::comments::{CommentAction, MentionCursor, classify_comment, handle_slash_command};
+use super::comments::{
+    CommentAction, MentionCursor, classify_comment, handle_slash_command, mentions_cursor_key,
+    read_mention_cursor,
+};
 use super::*;
 use crate::backends::test_helpers::NoopBackend;
 use crate::backends::{Conversation, MergeState, TaskReader, TaskWriter, Tracker};
@@ -14,7 +17,7 @@ use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 
 #[serial(cooldown_state)]
 #[test]
@@ -160,17 +163,25 @@ fn mention_cursor_tracks_max_timestamp_until_gap() {
 struct AckTrackingBackend {
     ack_calls: Mutex<Vec<String>>,
     posted: Mutex<Vec<String>>,
+    since_calls: Mutex<Vec<String>>,
     ack_failure: bool,
     inner: NoopBackend,
+    mentions: Vec<Mention>,
 }
 
 impl AckTrackingBackend {
     fn new(ack_failure: bool) -> Arc<Self> {
+        Self::with_mentions(ack_failure, Vec::new())
+    }
+
+    fn with_mentions(ack_failure: bool, mentions: Vec<Mention>) -> Arc<Self> {
         Arc::new(Self {
             ack_calls: Mutex::new(Vec::new()),
             posted: Mutex::new(Vec::new()),
+            since_calls: Mutex::new(Vec::new()),
             ack_failure,
             inner: NoopBackend,
+            mentions,
         })
     }
 
@@ -252,9 +263,14 @@ impl Conversation for AckTrackingBackend {
         Ok(Some("bot".into()))
     }
 
-    // Override get_mentions to return empty (we use prefetched comments).
-    async fn get_mentions(&self, _since: &str) -> anyhow::Result<Vec<Mention>> {
-        Ok(vec![])
+    async fn get_mentions(&self, since: &str) -> anyhow::Result<Vec<Mention>> {
+        self.since_calls.lock().await.push(since.to_string());
+        Ok(self
+            .mentions
+            .iter()
+            .filter(|comment| comment.created_at.as_str() > since)
+            .cloned()
+            .collect())
     }
 
     async fn post_comment(&self, id: &ExternalId, b: &str) -> anyhow::Result<()> {
@@ -293,7 +309,7 @@ async fn create_mention_task_skips_on_ack_failure() {
     // Set an initial cursor so we can verify it wasn't advanced.
     let initial_ts = "2026-01-01T00:00:00Z";
     store
-        .kv_set("mentions_last_checked", initial_ts)
+        .kv_set(&mentions_cursor_key("owner/repo"), initial_ts)
         .await
         .unwrap();
 
@@ -334,7 +350,10 @@ async fn create_mention_task_skips_on_ack_failure() {
     );
 
     // Cursor was NOT advanced.
-    let cursor = store.kv_get("mentions_last_checked").await.unwrap();
+    let cursor = store
+        .kv_get(&mentions_cursor_key("owner/repo"))
+        .await
+        .unwrap();
     assert_eq!(
         cursor.as_deref(),
         Some(initial_ts),
@@ -353,7 +372,7 @@ async fn execute_command_for_mention_skips_on_ack_failure() {
 
     let initial_ts = "2026-01-01T00:00:00Z";
     store
-        .kv_set("mentions_last_checked", initial_ts)
+        .kv_set(&mentions_cursor_key("owner/repo"), initial_ts)
         .await
         .unwrap();
 
@@ -391,7 +410,10 @@ async fn execute_command_for_mention_skips_on_ack_failure() {
     );
 
     // Cursor was NOT advanced.
-    let cursor = store.kv_get("mentions_last_checked").await.unwrap();
+    let cursor = store
+        .kv_get(&mentions_cursor_key("owner/repo"))
+        .await
+        .unwrap();
     assert_eq!(
         cursor.as_deref(),
         Some(initial_ts),
@@ -409,7 +431,7 @@ async fn ack_failure_holds_cursor_before_later_skipped_comment() {
 
     let initial_ts = "2026-01-01T00:00:00Z";
     store
-        .kv_set("mentions_last_checked", initial_ts)
+        .kv_set(&mentions_cursor_key("owner/repo"), initial_ts)
         .await
         .unwrap();
 
@@ -444,7 +466,10 @@ async fn ack_failure_holds_cursor_before_later_skipped_comment() {
     .await
     .unwrap();
 
-    let cursor = store.kv_get("mentions_last_checked").await.unwrap();
+    let cursor = store
+        .kv_get(&mentions_cursor_key("owner/repo"))
+        .await
+        .unwrap();
     assert_eq!(
         cursor.as_deref(),
         Some(initial_ts),
@@ -596,7 +621,7 @@ async fn execute_command_keeps_cursor_on_fetch_failure() {
 
     let initial_ts = "2026-01-01T00:00:00Z";
     store
-        .kv_set("mentions_last_checked", initial_ts)
+        .kv_set(&mentions_cursor_key("owner/repo"), initial_ts)
         .await
         .unwrap();
 
@@ -628,11 +653,135 @@ async fn execute_command_keeps_cursor_on_fetch_failure() {
     );
     assert_eq!(
         store
-            .kv_get("mentions_last_checked")
+            .kv_get(&mentions_cursor_key("owner/repo"))
             .await
             .unwrap()
             .as_deref(),
         Some(initial_ts),
         "cursor must not advance past a command that never ran"
+    );
+}
+
+fn skip_comment(id: &str, created_at: &str, repo: &str) -> Mention {
+    Mention {
+        id: id.into(),
+        body: "just a comment".into(),
+        author: "alice".into(),
+        created_at: created_at.into(),
+        issue_url: Some(format!("https://api.github.com/repos/{repo}/issues/1")),
+    }
+}
+
+#[serial(cooldown_state)]
+#[tokio::test]
+async fn mention_cursor_prefers_per_repo_key_and_falls_back_to_global() {
+    cooldown::reset_global_state().await;
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    store
+        .kv_set("mentions_last_checked", "2026-01-01T00:00:00Z")
+        .await
+        .unwrap();
+    store
+        .kv_set(&mentions_cursor_key("owner/alpha"), "2026-02-01T00:00:00Z")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        read_mention_cursor(Some(&store), "owner/alpha").await,
+        "2026-02-01T00:00:00Z"
+    );
+    assert_eq!(
+        read_mention_cursor(Some(&store), "owner/beta").await,
+        "2026-01-01T00:00:00Z"
+    );
+}
+
+/// Two repos share one store. A's pass writes a later cursor, then B's pass
+/// still fetches from the upgrade fallback, not A's timestamp
+#[serial(cooldown_state)]
+#[tokio::test]
+async fn two_repos_keep_independent_mention_cursors() {
+    cooldown::reset_global_state().await;
+    let store: Arc<TaskStore> = Arc::new(TaskStore::open_memory().await.unwrap());
+    let initial_ts = "2026-01-01T00:00:00Z";
+    store
+        .kv_set("mentions_last_checked", initial_ts)
+        .await
+        .unwrap();
+
+    let ts_a = "2026-01-03T00:00:00Z";
+    let ts_b = "2026-01-02T12:00:00Z";
+    let backend_a =
+        AckTrackingBackend::with_mentions(false, vec![skip_comment("a1", ts_a, "owner/alpha")]);
+    let backend_b =
+        AckTrackingBackend::with_mentions(false, vec![skip_comment("b1", ts_b, "owner/beta")]);
+
+    let backend_a_trait: Arc<dyn ExternalBackend> = Arc::<AckTrackingBackend>::clone(&backend_a);
+    let backend_b_trait: Arc<dyn ExternalBackend> = Arc::<AckTrackingBackend>::clone(&backend_b);
+    let task_manager_a = Arc::new(TaskManager::new(Arc::clone(&backend_a_trait)));
+    let task_manager_b = Arc::new(TaskManager::new(Arc::clone(&backend_b_trait)));
+    let (wrote_a, start_b) = oneshot::channel();
+    let store_a = Arc::clone(&store);
+    let store_b = Arc::clone(&store);
+
+    let scan_a = async {
+        scan_comments(
+            &backend_a_trait,
+            Some(&store_a),
+            "owner/alpha",
+            &task_manager_a,
+            None,
+        )
+        .await
+        .unwrap();
+        wrote_a.send(()).unwrap();
+    };
+    let scan_b = async {
+        start_b.await.unwrap();
+        scan_comments(
+            &backend_b_trait,
+            Some(&store_b),
+            "owner/beta",
+            &task_manager_b,
+            None,
+        )
+        .await
+        .unwrap();
+    };
+    tokio::join!(scan_a, scan_b);
+
+    assert_eq!(
+        *backend_a.since_calls.lock().await,
+        vec![initial_ts.to_string()]
+    );
+    assert_eq!(
+        *backend_b.since_calls.lock().await,
+        vec![initial_ts.to_string()],
+        "B must keep scanning from the shared upgrade cursor, not A's later timestamp"
+    );
+    assert_eq!(
+        store
+            .kv_get(&mentions_cursor_key("owner/alpha"))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(ts_a)
+    );
+    assert_eq!(
+        store
+            .kv_get(&mentions_cursor_key("owner/beta"))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(ts_b)
+    );
+    assert_eq!(
+        store
+            .kv_get("mentions_last_checked")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(initial_ts),
+        "the pre-split global key stays put"
     );
 }

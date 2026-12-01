@@ -32,6 +32,24 @@ pub(super) fn filter_mentions_by_since(comments: &[Mention], since: &str) -> Vec
         .collect()
 }
 
+const MENTIONS_LAST_CHECKED: &str = "mentions_last_checked";
+
+pub(super) fn mentions_cursor_key(repo: &str) -> String {
+    format!("{MENTIONS_LAST_CHECKED}:{repo}")
+}
+
+/// This repo's mention cursor, or the pre-split global key, or 24h ago
+pub(super) async fn read_mention_cursor(store: Option<&Arc<TaskStore>>, repo: &str) -> String {
+    let per_repo = mentions_cursor_key(repo);
+    if let Some(ts) = kv_get_prefer_store(store, &per_repo).await {
+        return ts;
+    }
+    let fallback = chrono::Utc::now() - chrono::Duration::hours(24);
+    kv_get_prefer_store(store, MENTIONS_LAST_CHECKED)
+        .await
+        .unwrap_or_else(|| fallback.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
 /// Resolve the parent task ID for a mention.
 ///
 /// - If the mention is on a PR, look up the task that owns that PR via `pr_number`.
@@ -327,11 +345,7 @@ pub(super) async fn scan_comments(
     let comments = if let Some(c) = prefetched_comments {
         c.to_vec()
     } else {
-        let fallback = chrono::Utc::now() - chrono::Duration::hours(24);
-        let since_str = match kv_get_prefer_store(store, "mentions_last_checked").await {
-            Some(ts) => ts,
-            None => fallback.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        };
+        let since_str = read_mention_cursor(store, repo).await;
         match backend.get_mentions(&since_str).await {
             Ok(m) => m,
             Err(e) => {
@@ -558,7 +572,7 @@ pub(super) async fn scan_comments(
     }
 
     if let Some(ts) = cursor.into_last_safe_ts() {
-        kv_set_prefer_store(store, "mentions_last_checked", &ts).await;
+        kv_set_prefer_store(store, &mentions_cursor_key(repo), &ts).await;
     }
 
     Ok(())

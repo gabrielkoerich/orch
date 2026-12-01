@@ -1504,6 +1504,7 @@ async fn move_repo_keeps_tasks_and_dependencies() {
         ("dep_cycle_comment:a/x#1:sig", "dep_cycle_comment:b/x#1:sig"),
         ("review_approved_sha:a/x#2#9", "review_approved_sha:b/x#2#9"),
         ("issues_last_ingested:a/x", "issues_last_ingested:b/x"),
+        ("mentions_last_checked:a/x", "mentions_last_checked:b/x"),
         (
             "review_ci_wait_since:a/x#1#abc",
             "review_ci_wait_since:b/x#1#abc",
@@ -1522,7 +1523,11 @@ async fn move_repo_keeps_tasks_and_dependencies() {
         ),
     ];
     // a repo whose name starts with the moved one must keep its keys
-    let untouched = ["dep_blocker:a/x2#1", "issues_last_ingested:a/x2"];
+    let untouched = [
+        "dep_blocker:a/x2#1",
+        "issues_last_ingested:a/x2",
+        "mentions_last_checked:a/x2",
+    ];
     for key in dropped
         .iter()
         .chain(renamed.iter().map(|(from, _)| from))

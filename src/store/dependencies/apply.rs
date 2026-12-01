@@ -112,11 +112,13 @@ async fn move_repo_kv(conn: &mut SqliteConnection, old: &str, new: &str) -> anyh
     .bind(format!(":{old}#"))
     .execute(&mut *conn)
     .await?;
-    sqlx::query("UPDATE OR REPLACE kv SET key = ? WHERE key = ?")
-        .bind(format!("issues_last_ingested:{new}"))
-        .bind(format!("issues_last_ingested:{old}"))
-        .execute(&mut *conn)
-        .await?;
+    for prefix in ["issues_last_ingested", "mentions_last_checked"] {
+        sqlx::query("UPDATE OR REPLACE kv SET key = ? WHERE key = ?")
+            .bind(format!("{prefix}:{new}"))
+            .bind(format!("{prefix}:{old}"))
+            .execute(&mut *conn)
+            .await?;
+    }
     Ok(())
 }
 
