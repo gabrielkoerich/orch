@@ -1,6 +1,6 @@
 # Orch
 
-[![CI](https://github.com/gabrielkoerich/orch/actions/workflows/release.yml/badge.svg)](https://github.com/gabrielkoerich/orch/actions/workflows/release.yml)
+[![CI](https://github.com/gabrielkoerich/orch/actions/workflows/release.yml/badge.svg)](https://github.com/gabrielkoerich/orch/actions/workflows/release.yml) [![Release](https://img.shields.io/github/v/release/gabrielkoerich/orch)](https://github.com/gabrielkoerich/orch/releases/latest) [![Homebrew](https://img.shields.io/badge/homebrew-gabrielkoerich%2Ftap-orange)](https://github.com/gabrielkoerich/homebrew-tap) [![crates.io](https://img.shields.io/crates/v/orch-cli)](https://crates.io/crates/orch-cli) [![Docs](https://img.shields.io/badge/docs-orch.gabrielkoerich.com-blue)](https://orch.gabrielkoerich.com/docs/) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 An autonomous task orchestration engine that delegates work to AI coding agents (Claude, Codex, OpenCode, Kimi, MiniMax, Grok). Runs as a background service, manages isolated worktrees, syncs with GitHub Issues, and handles the full task lifecycle from routing to PR creation.
 
