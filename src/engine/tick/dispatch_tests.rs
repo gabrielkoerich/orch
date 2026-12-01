@@ -1,5 +1,6 @@
 use super::dispatch::block_task_without_project;
 use super::dispatch::group_orphaned_routed_tasks;
+use super::dispatch::route_is_pinned;
 use super::tests::MockBackend;
 use super::*;
 use crate::channels::transport::Transport;
@@ -7,6 +8,8 @@ use crate::cooldown;
 use crate::engine::router::Router;
 use crate::engine::router::RouterConfig;
 use crate::engine::runner::NoProjectDir;
+use crate::engine::runner::TaskRunner;
+use crate::engine::runner::WeightSignal;
 use crate::engine::tasks::TaskManager;
 use crate::store::DepSource;
 use crate::store::NewDependency;
@@ -16,10 +19,116 @@ use crate::store::TaskStatus;
 use crate::store::TaskStore;
 use crate::store::UpsertExternal;
 use crate::sys::tmux::TmuxManager;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio::time;
+
+struct DispatchHarness {
+    store: Arc<TaskStore>,
+    backend: Arc<dyn ExternalBackend>,
+    task_manager: Arc<TaskManager>,
+    tmux: Arc<TmuxManager>,
+    runner: Arc<TaskRunner>,
+    capture: Arc<CaptureService>,
+    semaphore: Arc<Semaphore>,
+    weight_tx: mpsc::Sender<WeightSignal>,
+    dispatching: Arc<DashMap<String, String>>,
+}
+
+impl DispatchHarness {
+    async fn new() -> Self {
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let backend: Arc<dyn ExternalBackend> = Arc::new(MockBackend::new());
+        let task_manager = Arc::new(TaskManager::with_store(
+            Arc::clone(&backend),
+            Arc::clone(&store),
+            "owner/repo".to_string(),
+        ));
+        let transport = Arc::new(Transport::new());
+        let (weight_tx, _weight_rx) = mpsc::channel(16);
+        Self {
+            store,
+            backend,
+            task_manager,
+            tmux: Arc::new(TmuxManager::new()),
+            runner: Arc::new(TaskRunner::new("owner/repo".to_string())),
+            capture: Arc::new(CaptureService::new(transport)),
+            semaphore: Arc::new(Semaphore::new(4)),
+            weight_tx,
+            dispatching: Arc::new(DashMap::new()),
+        }
+    }
+
+    async fn insert_routed(
+        &self,
+        ext_id: &str,
+        agent: &str,
+        model: &str,
+        reason: &str,
+        extra: &[(&str, serde_json::Value)],
+    ) -> i64 {
+        let id = self
+            .store
+            .upsert_external(&UpsertExternal {
+                repo: "owner/repo",
+                ext_id,
+                title: "Routed task",
+                body: "",
+                author: "user",
+                url: &format!("https://github.com/owner/repo/issues/{ext_id}"),
+                labels: &[],
+                origin: "github",
+            })
+            .await
+            .unwrap();
+        self.store
+            .store_route(&StoreRoute {
+                id,
+                agent,
+                model: Some(model),
+                complexity: "medium",
+                estimate: 0,
+                reason,
+                profile: "{}",
+            })
+            .await
+            .unwrap();
+        if !extra.is_empty() {
+            self.store.set_fields(id, extra).await.unwrap();
+        }
+        self.store
+            .update_status(id, DbStatus::Routed)
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn dispatch(&self) {
+        let dispatch_mode = DispatchMode {
+            is_degraded: false,
+            healthy_agents: 1,
+            threshold: 1,
+        };
+        tick_dispatch_tasks(
+            &self.backend,
+            &self.tmux,
+            "owner/repo",
+            &self.runner,
+            &self.capture,
+            &self.semaphore,
+            &self.task_manager,
+            &self.weight_tx,
+            dispatch_mode,
+            &self.dispatching,
+            &self.store,
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+    }
+}
 
 /// Regression test for #1361: tick_dispatch_tasks previously accepted
 /// `&Arc<RwLock<Router>>` and called `router_arc.read().await` internally.
@@ -85,94 +194,158 @@ async fn dispatch_does_not_deadlock_under_write_lock() {
     );
 }
 
-/// Regression test for #3599: a task routed to an agent/model that entered
-/// cooldown *after* routing but *before* dispatch must not be dispatched —
-/// the stale route was decided before the failure that triggered the
-/// cooldown was known. Dispatch must re-check the assigned agent/model
-/// against the same cooldown store used at routing time and, if stale,
-/// leave the task in `Routed` for the next tick to re-evaluate (no PR is
-/// spawned, no per-task defer timer is written).
+#[test]
+fn route_is_pinned_detects_label_and_retry_force() {
+    assert!(route_is_pinned("label agent:claude"));
+    assert!(route_is_pinned("forced via retry --agent grok"));
+    assert!(!route_is_pinned("round_robin (index 0 of 2 agents)"));
+    assert!(!route_is_pinned("re-dispatch after review changes"));
+    assert!(!route_is_pinned("test"));
+}
+
+/// An unpinned route that cooled after routing goes back to New (#3599, #4203)
 #[tokio::test]
-async fn dispatch_skips_task_whose_routed_model_entered_cooldown() {
-    let store = Arc::new(TaskStore::open_memory().await.unwrap());
-    let mock = MockBackend::new();
-    let backend: Arc<dyn ExternalBackend> = Arc::new(mock);
-    let task_manager = Arc::new(TaskManager::with_store(
-        Arc::clone(&backend),
-        Arc::clone(&store),
-        "owner/repo".to_string(),
-    ));
-    let tmux = Arc::new(TmuxManager::new());
-    let runner = Arc::new(TaskRunner::new("owner/repo".to_string()));
-    let semaphore = Arc::new(Semaphore::new(4));
-    let (weight_tx, _weight_rx) = mpsc::channel(16);
-    let dispatching: Arc<DashMap<String, String>> = Arc::new(DashMap::new());
-    let transport = Arc::new(Transport::new());
-    let capture = Arc::new(CaptureService::new(transport));
+async fn dispatch_resets_a_cooled_unpinned_route_to_new() {
+    let harness = DispatchHarness::new().await;
+    let id = harness
+        .insert_routed(
+            "999",
+            "minimax",
+            "opus",
+            "test",
+            &[
+                ("branch", serde_json::json!("gh-issue-999")),
+                ("worktree", serde_json::json!("/tmp/wt-999")),
+                ("pr_number", serde_json::json!(42)),
+                ("attempts", serde_json::json!(2)),
+                ("route_attempts", serde_json::json!(1)),
+            ],
+        )
+        .await;
 
-    let id = store
-        .upsert_external(&UpsertExternal {
-            repo: "owner/repo",
-            ext_id: "999",
-            title: "Stale routed task",
-            body: "",
-            author: "user",
-            url: "https://github.com/owner/repo/issues/999",
-            labels: &[],
-            origin: "github",
-        })
-        .await
-        .unwrap();
-    store
-        .store_route(&StoreRoute {
-            id,
-            agent: "minimax",
-            model: Some("opus"),
-            complexity: "medium",
-            estimate: 0,
-            reason: "test",
-            profile: "{}",
-        })
-        .await
-        .unwrap();
-    store.update_status(id, DbStatus::Routed).await.unwrap();
-
-    // Simulate a billing/rate-limit cooldown recorded for minimax:opus after
-    // this task was routed but before it dispatched.
     cooldown::set_model_cooldown("minimax", "opus", 300, "rate_limit_usage_window").await;
 
-    let dispatch_mode = DispatchMode {
-        is_degraded: false,
-        healthy_agents: 1,
-        threshold: 1,
-    };
+    harness.dispatch().await;
 
-    tick_dispatch_tasks(
-        &backend,
-        &tmux,
+    let task = harness.store.get(id).await.unwrap();
+    assert_eq!(
+        task.status,
+        DbStatus::New,
+        "unpinned cooled route must go back to New so the next route pass can pick a free agent"
+    );
+    assert!(task.agent.is_none(), "stored agent must be cleared");
+    assert!(task.model.is_none(), "stored model must be cleared");
+    assert!(
+        task.route_reason.is_empty(),
+        "stored route reason must be cleared"
+    );
+    assert_eq!(task.branch, "gh-issue-999");
+    assert_eq!(task.worktree, "/tmp/wt-999");
+    assert_eq!(task.pr_number, Some(42));
+    assert_eq!(task.attempts, 2);
+    assert_eq!(task.route_attempts, 1);
+    assert!(
+        harness.dispatching.is_empty(),
+        "dispatch guard must be released when resetting a stale-cooldown task"
+    );
+}
+
+/// An `agent:` label pin waits out the cooled agent instead of re-routing
+#[tokio::test]
+async fn dispatch_keeps_a_label_pinned_task_waiting_on_a_cooled_agent() {
+    let harness = DispatchHarness::new().await;
+    let id = harness
+        .insert_routed(
+            "1001",
+            "pinned-agent",
+            "pinned-model",
+            "label agent:pinned-agent",
+            &[],
+        )
+        .await;
+
+    cooldown::set_model_cooldown(
+        "pinned-agent",
+        "pinned-model",
+        300,
+        "rate_limit_usage_window",
+    )
+    .await;
+
+    harness.dispatch().await;
+    let first = harness.store.get(id).await.unwrap();
+    assert_eq!(first.status, DbStatus::Routed);
+    assert_eq!(first.agent.as_deref(), Some("pinned-agent"));
+    assert_eq!(first.model.as_deref(), Some("pinned-model"));
+    assert!(
+        first.last_error.starts_with("waiting for cooled "),
+        "first wait must record last_error so later ticks can stay quiet: {}",
+        first.last_error
+    );
+    let recorded = first.last_error.clone();
+
+    harness.dispatch().await;
+    let second = harness.store.get(id).await.unwrap();
+    assert_eq!(second.status, DbStatus::Routed);
+    assert_eq!(second.agent.as_deref(), Some("pinned-agent"));
+    assert_eq!(second.last_error, recorded);
+    assert!(harness.dispatching.is_empty());
+}
+
+/// After dispatch resets a cooled route, the next route pass picks a free agent
+#[tokio::test]
+async fn cooled_routed_task_is_rerouted_to_a_free_agent_within_two_ticks() {
+    let harness = DispatchHarness::new().await;
+    let id = harness
+        .insert_routed(
+            "1002",
+            "cooled-agent",
+            "cool-model",
+            "round_robin (index 0 of 2 agents)",
+            &[],
+        )
+        .await;
+
+    cooldown::set_agent_cooldown("cooled-agent", 3600).await;
+    harness.dispatch().await;
+    assert_eq!(
+        harness.store.get(id).await.unwrap().status,
+        DbStatus::New,
+        "first tick must clear the cooled route"
+    );
+
+    let mut tier = HashMap::new();
+    tier.insert("cooled-agent".into(), vec!["cool-model".into()]);
+    tier.insert("free-agent".into(), vec!["free-model".into()]);
+    let mut model_map = HashMap::new();
+    for complexity in ["simple", "medium", "complex"] {
+        model_map.insert(complexity.to_string(), tier.clone());
+    }
+    let config = RouterConfig {
+        mode: "round_robin".into(),
+        agents: vec!["cooled-agent".into(), "free-agent".into()],
+        model_map,
+        ..Default::default()
+    };
+    let mut router = Router::new_for_test(config, vec!["cooled-agent".into(), "free-agent".into()]);
+    let mut quota = RoutingTickQuota::new(10);
+    tick_route_tasks(
+        &harness.backend,
+        &harness.task_manager,
+        &mut router,
+        &harness.store,
         "owner/repo",
-        &runner,
-        &capture,
-        &semaphore,
-        &task_manager,
-        &weight_tx,
-        dispatch_mode,
-        &dispatching,
-        &store,
-        &HashMap::new(),
+        &mut quota,
     )
     .await
     .unwrap();
 
-    let task = store.get(id).await.unwrap();
+    let task = harness.store.get(id).await.unwrap();
+    assert_eq!(task.status, DbStatus::Routed);
     assert_eq!(
-        task.status,
-        DbStatus::Routed,
-        "task whose routed model is now cooled down must stay Routed, not be dispatched"
-    );
-    assert!(
-        dispatching.is_empty(),
-        "dispatch guard must be released when skipping a stale-cooldown task"
+        task.agent.as_deref(),
+        Some("free-agent"),
+        "second tick must route the unpinned task to the free agent"
     );
 }
 
