@@ -1,130 +1,5 @@
-// Standalone styles for the orch.works landing page, the docs keep the zola-docs theme
-$bg: #070d18;
-$bg-alt: #0b1424;
-$panel: #0f1b2e;
-$border: #1e2d45;
-$text: #c3cddb;
-$muted: #8191a8;
-$heading: #eef3f9;
-$accent: #6cb2ff;
-$green: #4ade80;
-$amber: #fbbf24;
-$sans: 'Schibsted Grotesk', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-$mono: 'JetBrains Mono', 'SF Mono', Monaco, Consolas, monospace;
-
-* {
-  box-sizing: border-box;
-}
-
-html {
-  scroll-behavior: smooth;
-}
-
-body {
-  margin: 0;
-  background: $bg;
-  color: $text;
-  font-family: $sans;
-  font-size: 17px;
-  line-height: 1.6;
-  -webkit-font-smoothing: antialiased;
-}
-
-a {
-  color: $accent;
-  text-decoration: none;
-
-  &:hover {
-    text-decoration: underline;
-  }
-}
-
-code {
-  font-family: $mono;
-  font-size: .85em;
-  color: $heading;
-}
-
-.wrap {
-  max-width: 1120px;
-  margin: 0 auto;
-  padding: 0 24px;
-}
-
-.brand {
-  color: $heading;
-  font-weight: 800;
-  font-size: 1.25rem;
-  letter-spacing: -.02em;
-
-  &:hover {
-    text-decoration: none;
-  }
-}
-
-.brand-mark {
-  color: $accent;
-}
-
-.nav {
-  position: sticky;
-  top: 0;
-  z-index: 10;
-  background: rgba($bg, .85);
-  backdrop-filter: blur(10px);
-  border-bottom: 1px solid $border;
-}
-
-.nav-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  height: 64px;
-}
-
-.nav-links {
-  display: flex;
-  align-items: center;
-  gap: 24px;
-
-  a {
-    color: $text;
-    font-size: .95rem;
-  }
-
-  .btn {
-    color: $bg;
-  }
-}
-
-.btn {
-  display: inline-block;
-  padding: 12px 22px;
-  border-radius: 8px;
-  background: $heading;
-  color: $bg;
-  font-weight: 600;
-  font-size: .95rem;
-
-  &:hover {
-    text-decoration: none;
-    background: #fff;
-  }
-}
-
-.btn-small {
-  padding: 7px 14px;
-}
-
-.btn-ghost {
-  background: transparent;
-  color: $heading;
-  border: 1px solid $border;
-
-  &:hover {
-    background: $panel;
-  }
-}
+// Home page sections, the tokens, header and footer come from _site.scss
+@import 'site';
 
 .hero {
   padding: 96px 0 64px;
@@ -564,25 +439,6 @@ h1 {
   }
 }
 
-.footer {
-  border-top: 1px solid $border;
-  padding: 32px 0;
-  color: $muted;
-  font-size: .9rem;
-}
-
-.footer-row {
-  display: flex;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
-
-  nav a {
-    margin-left: 20px;
-    color: $muted;
-  }
-}
-
 @media (max-width: 860px) {
   .hero {
     padding: 64px 0 40px;
@@ -597,10 +453,6 @@ h1 {
 
   .board {
     grid-template-columns: repeat(2, 1fr);
-  }
-
-  .nav-links a:not(.btn):not(:first-child) {
-    display: none;
   }
 
   .copy-box {

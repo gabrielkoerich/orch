@@ -1,8 +1,6 @@
 {% extends "base.html" %}
 {% import "docs-macros.html" as docs_macros %}
 
-{% block header_title %}{{ docs_macros::header() }}{% endblock header_title %}
-
 {% block content %}
 {% set docs = get_section(path="docs/_index.md") %}
 <div class="docs-layout">

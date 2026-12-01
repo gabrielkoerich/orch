@@ -1,37 +1,13 @@
-<!DOCTYPE html>
-<html lang="{{ config.default_language }}">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>orch · Write the plan. orch builds it.</title>
-    <meta name="description" content="{{ config.description }}">
-    <meta property="og:type" content="website">
-    <meta property="og:title" content="orch · Write the plan. orch builds it.">
-    <meta property="og:description" content="{{ config.description }}">
-    <meta property="og:url" content="{{ current_url | safe }}">
-    <link rel="canonical" href="{{ current_url | safe }}">
-    <link rel="stylesheet" href="{{ get_url(path='landing.css', cachebust=true) }}">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400..800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
-</head>
-<body>
+{% extends "base.html" %}
+
+{% block title %}orch · Write the plan. orch builds it.{% endblock title %}
+{% block og_title %}orch · Write the plan. orch builds it.{% endblock og_title %}
+{% block stylesheet %}{{ get_url(path='landing.css', cachebust=true) }}{% endblock stylesheet %}
+
+{% block main %}
 {% set docs = get_section(path="docs/_index.md") %}
 {% set proof = load_data(path="static/proof.json", required=false) %}
 
-<header class="nav">
-    <div class="wrap nav-row">
-        <a class="brand" href="{{ get_url(path='/') }}"><span class="brand-mark">◆</span> orch</a>
-        <nav class="nav-links">
-            <a href="{{ get_url(path='@/docs/_index.md') }}">Docs</a>
-            <a href="{{ get_url(path='@/posts/_index.md') }}">Updates</a>
-            <a href="{{ config.extra.github }}">GitHub</a>
-            <a class="btn btn-small" href="#install">Install</a>
-        </nav>
-    </div>
-</header>
-
-<main>
 <section class="hero">
     <div class="wrap">
         <p class="eyebrow">Open source · runs on your machine · MIT</p>
@@ -202,15 +178,9 @@ orch plan PLAN.md</code></pre>
         <details><summary>What does it not do?</summary><p>Work that needs taste, such as design and copy, stays with you. Mark it <code>Owner: human</code> in the plan and orch builds around it.</p></details>
     </div></div>
 </section>
-</main>
+{% endblock main %}
 
-<footer class="footer">
-    <div class="wrap footer-row">
-        <span><span class="brand-mark">◆</span> orch · MIT · built by <a href="{{ config.extra.home_url }}">{{ config.extra.author }}</a></span>
-        <nav><a href="{{ get_url(path='@/docs/_index.md') }}">Docs</a><a href="{{ get_url(path='@/posts/_index.md') }}">Updates</a><a href="{{ config.extra.github }}">GitHub</a></nav>
-    </div>
-</footer>
-
+{% block scripts %}
 <script>
 for (const box of document.querySelectorAll(".copy-box")) {
     const button = box.querySelector(".copy-btn");
@@ -223,5 +193,4 @@ for (const box of document.querySelectorAll(".copy-box")) {
     });
 }
 </script>
-</body>
-</html>
+{% endblock scripts %}

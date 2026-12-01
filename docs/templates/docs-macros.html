@@ -1,7 +1,3 @@
-{% macro header() %}
-<a class="brand" href="{{ get_url(path='/') }}"><span class="brand-mark">◆</span> orch</a>
-{% endmacro header %}
-
 {% macro sidebar(docs, current) %}
 <nav class="docs-sidebar" aria-label="Docs">
     {% for group in config.extra.docs_groups %}
