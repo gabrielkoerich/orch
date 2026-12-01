@@ -713,8 +713,12 @@ mod tests {
 
     #[test]
     fn format_num_thousands() {
-        assert_eq!(format_num(1_234_567), "1,234,567");
+        assert_eq!(format_num(0), "0");
         assert_eq!(format_num(999), "999");
+        assert_eq!(format_num(1_000), "1,000");
+        assert_eq!(format_num(1_234_567), "1,234,567");
+        assert_eq!(format_num(-1_234), "-1,234");
+        assert_eq!(format_num(-123_456), "-,123,456");
     }
 
     #[test]

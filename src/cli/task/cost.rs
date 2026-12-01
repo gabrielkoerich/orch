@@ -194,10 +194,12 @@ mod tests {
     #[test]
     fn format_tokens_small() {
         assert_eq!(format_tokens(123), "123");
+        assert_eq!(format_tokens(999), "999");
     }
 
     #[test]
     fn format_tokens_thousands() {
+        assert_eq!(format_tokens(1_000), "1,000");
         assert_eq!(format_tokens(1_234), "1,234");
     }
 
