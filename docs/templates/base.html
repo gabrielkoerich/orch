@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="{{ config.default_language }}">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}{% if page.title %}{{page.title}} | {% endif %}{{config.title}}{% endblock title %}</title>
+    <meta name="description" content="{% if page.description %}{{page.description}}{% else %}{{config.description}}{% endif %}">
+
+    <meta property="og:type" content="{% if page.title %}article{% else %}website{% endif %}">
+    <meta property="og:title" content="{% block og_title %}{% if page.title %}{{page.title}}{% else %}{{config.title}}{% endif %}{% endblock og_title %}">
+    <meta property="og:description" content="{% if page.description %}{{page.description}}{% else %}{{config.description}}{% endif %}">
+    <meta property="og:url" content="{{current_url | safe}}">
+    {% if config.extra.og_image %}
+    <meta property="og:image" content="{{get_url(path=config.extra.og_image, cachebust=true)}}">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
+    {% endif %}
+    <meta name="twitter:card" content="{% if config.extra.og_image %}summary_large_image{% else %}summary{% endif %}">
+    <meta name="twitter:title" content="{% if page.title %}{{page.title}}{% else %}{{config.title}}{% endif %}">
+    <meta name="twitter:description" content="{% if page.description %}{{page.description}}{% else %}{{config.description}}{% endif %}">
+    {% if config.extra.og_image %}
+    <meta name="twitter:image" content="{{get_url(path=config.extra.og_image, cachebust=true)}}">
+    {% endif %}
+    <link rel="canonical" href="{{current_url | safe}}">
+    <link rel="icon" type="image/png" href="{{ get_url(path='mascot.png') }}">
+    <link rel="apple-touch-icon" href="{{ get_url(path='mascot.png') }}">
+    {% block head_extra %}{% endblock head_extra %}
+
+    <link rel="stylesheet" href="{% block stylesheet %}{{ get_url(path=config.extra.stylesheet, cachebust=true) }}{% endblock stylesheet %}">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400..800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+</head>
+<body>
+{% include "partials/header.html" %}
+
+<main>
+{% block main %}
+<div class="wrap page">
+{% block content %}{% endblock content %}
+</div>
+{% endblock main %}
+</main>
+
+{% block before_footer %}{% endblock before_footer %}
+
+{% include "partials/footer.html" %}
+
+{% if page.extra.mermaid %}
+<script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+    // Zola emits fenced blocks as <pre><code class="language-mermaid">, mermaid wants a div with the raw text
+    for (const block of document.querySelectorAll("pre > code.language-mermaid")) {
+        const holder = document.createElement("div");
+        holder.className = "mermaid";
+        holder.textContent = block.textContent;
+        block.parentElement.replaceWith(holder);
+    }
+    mermaid.initialize({ startOnLoad: true, theme: "dark", securityLevel: "strict" });
+</script>
+{% endif %}
+{% block scripts %}{% endblock scripts %}
+</body>
+</html>

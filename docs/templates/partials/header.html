@@ -1,0 +1,11 @@
+<header class="nav">
+    <div class="wrap nav-row">
+        <a class="brand" href="{{ get_url(path='/') }}"><img class="brand-mascot" src="{{ get_url(path='mascot.png') }}" alt="orch mascot, a robot conductor" width="28" height="28"> orch</a>
+        <nav class="nav-links">
+            <a href="{{ get_url(path='@/docs/_index.md') }}"{% if current_path is starting_with("/docs/") %} aria-current="page"{% endif %}>Docs</a>
+            <a href="{{ get_url(path='@/posts/_index.md') }}"{% if current_path is starting_with("/posts/") %} aria-current="page"{% endif %}>Updates</a>
+            <a href="{{ config.extra.github }}">GitHub</a>
+            <a class="btn btn-small" href="{{ get_url(path='/') }}#install">Install</a>
+        </nav>
+    </div>
+</header>

@@ -1,132 +1,265 @@
-/* Orch docs styles, the shared layout comes from the zola-docs theme */
-#intro {
-  margin: 2rem 0 3rem;
+// Docs and updates pages, the tokens, header and footer come from _site.scss
+@import 'site';
 
-  em {
-    color: var(--text-secondary);
-    font-style: italic;
+.page {
+  padding-top: 56px;
+  padding-bottom: 88px;
+  background: radial-gradient(ellipse 50% 320px at 50% 0%, rgba($accent, .08), transparent 70%);
+}
+
+h1,
+h2,
+h3,
+h4 {
+  color: $heading;
+  line-height: 1.2;
+  letter-spacing: -.02em;
+}
+
+h1 {
+  font-size: clamp(2rem, 5vw, 2.8rem);
+  font-weight: 800;
+  letter-spacing: -.035em;
+  line-height: 1.08;
+  margin: 0 0 24px;
+}
+
+// Running text of a docs page or an update
+.content {
+  min-width: 0;
+
+  h2 {
+    font-size: 1.6rem;
+    font-weight: 700;
+    margin: 56px 0 16px;
   }
-}
 
-pre {
-  background: var(--bg-secondary);
-  padding: 1.25rem 1.5rem;
-  border-radius: 8px;
-  border: 1px solid var(--border-color);
-  overflow-x: auto;
-  font-family: var(--font-mono);
-  font-size: .85rem;
-  margin: 1.5rem 0;
-  line-height: 1.7;
-  color: var(--text-color);
-}
-code {
-  font-family: var(--font-mono);
-  font-size: .85em;
-  background: var(--bg-secondary);
-  padding: .2em .4em;
-  border-radius: 3px;
-  border: 1px solid var(--border-color);
-}
-pre code {
-  background: none;
-  padding: 0;
-  font-size: inherit;
-  border: none;
-}
+  h3 {
+    font-size: 1.2rem;
+    font-weight: 700;
+    margin: 40px 0 12px;
+  }
 
-// Syntax highlighting (landing page custom spans)
-pre .comment { color: #6e7681; font-style: italic; }
-pre .command { color: #d2a8ff; }
-pre .string { color: #a5d6ff; }
-pre .flag { color: #79c0ff; }
-pre .output { color: #7ee787; }
-pre .prompt { color: #8b949e; }
+  h4 {
+    font-size: 1.05rem;
+    margin: 32px 0 8px;
+  }
 
-table {
-  width: 100%;
-  border-collapse: collapse;
-  margin: 1.5rem 0;
-  font-size: .9rem;
+  p {
+    margin: 0 0 18px;
+  }
 
-  th, td {
+  ul,
+  ol {
+    margin: 0 0 18px;
+    padding-left: 1.5rem;
+  }
+
+  li {
+    margin: 6px 0;
+  }
+
+  strong {
+    color: $heading;
+  }
+
+  :is(p, li, td, blockquote) a {
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+    text-decoration-color: rgba($accent, .45);
+
+    &:hover {
+      text-decoration-color: $accent;
+    }
+  }
+
+  :not(pre) > code {
+    padding: .15em .4em;
+    background: $panel;
+    border: 1px solid $border;
+    border-radius: 5px;
+    white-space: nowrap;
+  }
+
+  pre {
+    margin: 24px 0;
+    padding: 18px 20px;
+    background: $code-bg;
+    border: 1px solid $border;
+    border-radius: 12px;
+    overflow-x: auto;
+    font-size: .82rem;
+    line-height: 1.7;
+    scrollbar-width: thin;
+    scrollbar-color: $border transparent;
+
+    code {
+      font-size: inherit;
+      color: $text;
+      white-space: pre;
+    }
+  }
+
+  blockquote {
+    margin: 24px 0;
+    padding: 16px 20px;
+    border-left: 3px solid $accent;
+    background: $panel;
+    border-radius: 0 12px 12px 0;
+
+    p:last-child {
+      margin-bottom: 0;
+    }
+  }
+
+  img {
+    max-width: 100%;
+    height: auto;
+    border-radius: 12px;
+  }
+
+  hr {
+    border: none;
+    border-top: 1px solid $border;
+    margin: 40px 0;
+  }
+
+  table {
+    display: block;
+    width: max-content;
+    max-width: 100%;
+    overflow-x: auto;
+    border-collapse: collapse;
+    margin: 24px 0;
+    font-size: .9rem;
+    line-height: 1.5;
+  }
+
+  th,
+  td {
     text-align: left;
-    padding: .75rem 1rem;
-    border-bottom: 1px solid var(--border-color);
+    vertical-align: top;
+    padding: 10px 20px 10px 0;
+    border-bottom: 1px solid $border;
   }
+
   th {
-    color: var(--text-secondary);
-    font-weight: 400;
-    font-size: .8rem;
+    font-family: $mono;
+    font-size: .72rem;
+    font-weight: 600;
     text-transform: uppercase;
-    letter-spacing: .05em;
+    letter-spacing: .04em;
+    color: $muted;
   }
+
   td:first-child {
-    font-family: var(--font-mono);
-    color: var(--accent-color);
+    color: $heading;
+    font-weight: 600;
+    white-space: nowrap;
   }
+
   tr:last-child td {
     border-bottom: none;
   }
 }
 
-// Landing page feature grid
-.feature-grid {
-  list-style: none;
-  margin: 1.5rem 0;
-  padding: 0;
+// Zola's class highlighter emits z- scopes, this palette fits the navy panels
+.content pre {
+  .z-comment {
+    color: #6b7a90;
+    font-style: italic;
+  }
+
+  .z-string {
+    color: #9ece6a;
+  }
+
+  .z-constant,
+  .z-variable.z-parameter {
+    color: #ff9e64;
+  }
+
+  .z-keyword,
+  .z-storage {
+    color: #bb9af7;
+  }
+
+  .z-entity,
+  .z-function,
+  .z-variable.z-function {
+    color: #7aa2f7;
+  }
+
+  .z-support {
+    color: #7dcfff;
+  }
+}
+
+.zola-anchor {
+  margin-left: 6px;
+  color: $muted;
+  opacity: 0;
+
+  .content :is(h2, h3, h4):hover &,
+  &:focus {
+    opacity: 1;
+  }
+}
+
+// Docs: grouped sidebar beside the page
+.docs-layout {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 1rem;
-
-  @media (max-width: 768px) {
-    grid-template-columns: 1fr;
-  }
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 56px;
+  align-items: start;
 }
 
-.feature-item {
-  margin: 0;
-  padding: 1rem;
-  background: var(--bg-secondary);
-  border: 1px solid var(--border-color);
-  border-radius: 6px;
-  transition: border-color .2s;
+.docs-content {
+  max-width: 780px;
+}
 
-  &:hover { border-color: var(--accent-color); }
+.docs-sidebar {
+  position: sticky;
+  top: 88px;
+  max-height: calc(100vh - 112px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: $border transparent;
 
-  h3 {
-    font-size: 1rem;
-    margin: 0 0 .5rem;
-    color: var(--accent-color);
-  }
-  p {
-    font-size: .9rem;
-    color: var(--text-secondary);
+  ul {
+    list-style: none;
     margin: 0;
-    line-height: 1.5;
+    padding: 0;
   }
-}
 
-// Product docs: orch wordmark, grouped sidebar, docs home cards and pager
-.brand {
-  color: var(--heading-color);
-  font-weight: 800;
-  font-size: 1.25rem;
-  letter-spacing: -.02em;
-  text-decoration: none;
-}
+  li a {
+    display: block;
+    padding: 5px 12px;
+    border-radius: 6px;
+    color: $text;
+    font-size: .92rem;
 
-.brand-mark {
-  color: var(--accent-color);
+    &:hover {
+      color: $heading;
+      background: $panel;
+      text-decoration: none;
+    }
+  }
+
+  li.active a {
+    color: $accent;
+    background: $panel;
+  }
 }
 
 .docs-group {
-  margin: 1.25rem 0 .35rem;
-  font-family: var(--font-mono);
+  margin: 24px 0 6px 12px;
+  font-family: $mono;
   font-size: .7rem;
   text-transform: uppercase;
-  letter-spacing: .05em;
-  color: var(--text-secondary);
+  letter-spacing: .04em;
+  color: $muted;
 
   &:first-child {
     margin-top: 0;
@@ -134,64 +267,167 @@ table {
 }
 
 .docs-crumb {
-  margin: 0 0 .25rem;
-  font-family: var(--font-mono);
+  margin: 0 0 12px;
+  font-family: $mono;
   font-size: .75rem;
   text-transform: uppercase;
-  color: var(--accent-color);
+  letter-spacing: .04em;
+  color: $accent;
 }
 
 .docs-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 1rem;
-  margin-top: 2rem;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 16px;
+  margin-top: 32px;
 }
 
 .docs-card {
-  border: 1px solid var(--border-color);
-  border-radius: 10px;
-  padding: 1.1rem 1.25rem;
-  background: var(--bg-secondary);
+  padding: 22px;
+  background: $panel;
+  border: 1px solid $border;
+  border-radius: 12px;
 
   h2 {
-    margin: 0 0 .5rem;
-    font-size: 1rem;
+    margin: 0 0 8px;
+    font-family: $mono;
+    font-size: .75rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: .04em;
+    color: $accent;
   }
 
   ul {
     list-style: none;
-    padding: 0;
     margin: 0;
+    padding: 0;
   }
 
   li {
-    margin: .5rem 0;
+    margin: 12px 0 0;
+  }
+
+  li a {
+    color: $heading;
+    font-weight: 600;
+    text-decoration: none;
   }
 
   span {
     display: block;
-    font-size: .85rem;
-    color: var(--text-secondary);
+    color: $muted;
+    font-size: .88rem;
+    line-height: 1.45;
   }
 }
 
 .docs-pager {
   display: flex;
   justify-content: space-between;
-  gap: 1rem;
-  margin-top: 3rem;
-  padding-top: 1.5rem;
-  border-top: 1px solid var(--border-color);
+  gap: 16px;
+  margin-top: 56px;
+  padding-top: 24px;
+  border-top: 1px solid $border;
+
+  a {
+    text-decoration: none;
+  }
 }
 
 .docs-edit {
-  margin-top: 1rem;
+  margin-top: 16px;
   font-size: .85rem;
 }
 
-// Product docs read in the sans face, the theme's serif suits the blog posts
-.docs-content.content {
-  font-family: var(--font-main);
-  font-size: 1rem;
+// Updates
+.posts,
+.post {
+  max-width: 780px;
+}
+
+.page-lede {
+  margin: 0 0 32px;
+  font-size: 1.1rem;
+  color: $muted;
+}
+
+.post-card {
+  margin-bottom: 12px;
+  padding: 18px 22px;
+  background: $panel;
+  border: 1px solid $border;
+  border-radius: 12px;
+
+  h3 {
+    margin: 0 0 4px;
+    font-size: 1.05rem;
+
+    a {
+      color: $heading;
+    }
+  }
+
+  p {
+    margin: 0 0 6px;
+    color: $muted;
+    font-size: .92rem;
+  }
+}
+
+.post-card time,
+.post-header time {
+  font-family: $mono;
+  font-size: .78rem;
+  color: $muted;
+}
+
+.post-header {
+  margin-bottom: 32px;
+
+  h1 {
+    margin-bottom: 8px;
+  }
+}
+
+.post-back {
+  margin-top: 48px;
+}
+
+@media (max-width: 860px) {
+  .page {
+    padding-top: 32px;
+    padding-bottom: 64px;
+  }
+
+  .docs-layout {
+    grid-template-columns: 1fr;
+    gap: 32px;
+  }
+
+  .docs-sidebar {
+    position: static;
+    max-height: none;
+    padding-bottom: 20px;
+    border-bottom: 1px solid $border;
+
+    ul {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 2px;
+    }
+  }
+
+  .docs-group {
+    margin-left: 0;
+  }
+
+  .content h2 {
+    margin-top: 40px;
+  }
+
+  .content :not(pre, td:first-child) > code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
