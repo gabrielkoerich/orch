@@ -3,6 +3,7 @@ use super::tests::MockBackend;
 use super::*;
 use crate::backends::Status;
 use crate::channels::transport::Transport;
+use crate::cooldown::{is_agent_in_cooldown, is_model_in_cooldown};
 use crate::engine::RunTimeouts;
 use crate::engine::router::RouterConfig;
 use crate::engine::tasks::TaskManager;
@@ -500,6 +501,78 @@ async fn untracked_repo_recovery_resets_stale_in_progress_to_new() {
     assert_eq!(task.route_attempts, 0, "route attempts should be cleared");
     assert!(task.agent.is_none(), "agent should be cleared");
     assert!(task.model.is_none(), "model should be cleared");
+}
+
+#[tokio::test]
+async fn untracked_repo_recovery_resets_a_stale_internal_task_to_new() {
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let tmux = Arc::new(TmuxManager::new());
+    let config = EngineConfig {
+        no_session_stuck_timeout: 600,
+        stuck_timeout: 1800,
+        ..EngineConfig::default()
+    };
+    let id = store
+        .create_internal("owner/other", "Orphaned internal", "", "cron", "1", None)
+        .await
+        .unwrap();
+    store
+        .update_status(id, TaskStatus::InProgress)
+        .await
+        .unwrap();
+    set_task_updated_at_past(&store, id).await;
+
+    let active = HashSet::from(["owner/repo".to_string()]);
+    recover_untracked_repo_stuck_tasks(
+        &tmux,
+        &config,
+        &store,
+        &HashMap::new(),
+        &Arc::new(DashMap::new()),
+        &active,
+    )
+    .await;
+
+    assert_eq!(store.get(id).await.unwrap().status, TaskStatus::New);
+}
+
+#[tokio::test]
+async fn untracked_repo_recovery_cools_the_agent_and_model_of_a_hung_live_run() {
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let tmux = Arc::new(TmuxManager::new());
+    let Some((id, session_name)) =
+        live_complex_untracked_run(&store, &tmux, "4206-cool", 66, 0).await
+    else {
+        eprintln!("Skipping test: tmux not available or failed to create test session");
+        return;
+    };
+    store
+        .set_fields(
+            id,
+            &[
+                ("agent", serde_json::json!("cool4206agent")),
+                ("model", serde_json::json!("cool4206model")),
+            ],
+        )
+        .await
+        .unwrap();
+    let session_map = tmux.batch_session_active().await;
+    let active = HashSet::from(["owner/repo".to_string()]);
+
+    recover_untracked_repo_stuck_tasks(
+        &tmux,
+        &long_run_config(),
+        &store,
+        &session_map,
+        &Arc::new(DashMap::new()),
+        &active,
+    )
+    .await;
+
+    let _ = tmux.kill_session(&session_name).await;
+    assert_eq!(store.get(id).await.unwrap().status, TaskStatus::New);
+    assert!(is_agent_in_cooldown("cool4206agent"));
+    assert!(is_model_in_cooldown("cool4206agent", "cool4206model"));
 }
 
 #[tokio::test]
