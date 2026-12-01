@@ -289,6 +289,18 @@ pub fn hours_to_label(hours: u32) -> String {
     }
 }
 
+/// Group digits in threes from the right (`1234567` → `1,234,567`)
+pub(crate) fn format_thousands(n: &str) -> String {
+    let mut result = String::new();
+    for (i, c) in n.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            result.push(',');
+        }
+        result.push(c);
+    }
+    result.chars().rev().collect()
+}
+
 /// Parse a `--since` string like "24h", "7d", "30d" into hours.
 /// Returns `None` if the format is unrecognised.
 pub fn parse_since(s: &str) -> Option<u32> {

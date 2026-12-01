@@ -215,15 +215,7 @@ pub async fn stats(session_id: &str) -> anyhow::Result<()> {
 }
 
 fn format_number(n: i64) -> String {
-    let s = n.to_string();
-    let mut result = String::new();
-    for (count, c) in s.chars().rev().enumerate() {
-        if count > 0 && count % 3 == 0 {
-            result.push(',');
-        }
-        result.push(c);
-    }
-    result.chars().rev().collect()
+    super::format_thousands(&n.to_string())
 }
 
 #[cfg(test)]

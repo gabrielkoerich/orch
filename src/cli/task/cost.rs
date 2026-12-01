@@ -125,18 +125,7 @@ pub(crate) fn format_cost(cost_usd: f64) -> String {
 }
 
 fn format_tokens(n: u64) -> String {
-    if n == 0 {
-        return "0".to_string();
-    }
-    let s = n.to_string();
-    let mut result = String::new();
-    for (i, c) in s.chars().rev().enumerate() {
-        if i > 0 && i % 3 == 0 {
-            result.push(',');
-        }
-        result.push(c);
-    }
-    result.chars().rev().collect()
+    cli::format_thousands(&n.to_string())
 }
 
 fn format_cost_groups(

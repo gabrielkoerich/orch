@@ -1,3 +1,4 @@
+use crate::cli::format_thousands;
 use crate::cli::init_store;
 use crate::cli::task::cost::format_cost;
 use crate::cli::task::reference;
@@ -445,15 +446,7 @@ fn task_id_display(internal_id: i64, external_id: Option<&String>) -> String {
 }
 
 fn format_num(n: i64) -> String {
-    let s = n.to_string();
-    let mut result = String::new();
-    for (i, c) in s.chars().rev().enumerate() {
-        if i > 0 && i % 3 == 0 {
-            result.push(',');
-        }
-        result.push(c);
-    }
-    result.chars().rev().collect()
+    format_thousands(&n.to_string())
 }
 
 fn format_duration(secs: f64) -> String {
