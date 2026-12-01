@@ -226,6 +226,71 @@ impl InProgressStuck<'_> {
         }
         Some(timing)
     }
+
+    /// Cool the agent and model of a hung live session, so the router does not pick them again and
+    /// repeat the hang. Returns the store id it resolved, for the caller to reuse
+    async fn cool_hung_session(
+        &self,
+        repo: &str,
+        session_task_id: &str,
+        timing: &StuckTaskTiming,
+        kind: &str,
+    ) -> Option<i64> {
+        let store_id = match self.store.resolve_task_id(repo, session_task_id).await {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(task_id = session_task_id, error = %e, "failed to resolve task id for {kind} cooldown");
+                None
+            }
+        };
+        let store_task = match store_id {
+            Some(id) => match self.store.get(id).await {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    tracing::warn!(task_id = session_task_id, error = %e, "failed to fetch task from store for {kind} cooldown");
+                    None
+                }
+            },
+            None => None,
+        };
+        let agent_name = store_task
+            .as_ref()
+            .and_then(|t| t.agent.clone())
+            .unwrap_or_default();
+        let model_name = store_task
+            .as_ref()
+            .and_then(|t| t.model.clone())
+            .unwrap_or_default();
+
+        if !agent_name.is_empty() && !model_name.is_empty() {
+            set_model_cooldown(
+                &agent_name,
+                &model_name,
+                self.config.silence_cooldown,
+                "silence_detected",
+            )
+            .await;
+            record_agent_failure_with_message(
+                &agent_name,
+                &format!(
+                    "{kind} stuck with active session after {}m",
+                    timing.age.num_minutes()
+                ),
+            )
+            .await;
+        }
+        if !agent_name.is_empty() {
+            set_agent_cooldown(&agent_name, SILENCE_AGENT_COOLDOWN_SECS).await;
+        }
+        tracing::warn!(
+            task_id = session_task_id,
+            agent = %agent_name,
+            model = %model_name,
+            cooldown_secs = self.config.silence_cooldown,
+            "{kind} cooldown applied, router will avoid this agent/model on next attempt"
+        );
+        store_id
+    }
 }
 
 /// When the task last entered in_review, and whether a review decision landed since. Age from the
@@ -603,65 +668,12 @@ pub(crate) async fn tick_recover_stuck_tasks(
         let Some(timing) = stuck.reclaim(repo, &task.id.0, &task.updated_at).await else {
             continue;
         };
-        // For stuck tasks with an active session, record agent/model failure + cooldown so the
-        // router picks a different agent/model on the next attempt. Without this, the router
-        // sees the agent as healthy and selects it again, causing the hang to repeat.
-        // (Mirrors the pattern in tick_detect_silent_agents lines 219–284.)
+        // A hung live session cools its agent and model, or the router picks them again
         let mut cached_store_id: Option<i64> = None;
         if timing.has_session {
-            let store_task = match store.resolve_task_id(repo, &task.id.0).await {
-                Ok(Some(store_id)) => {
-                    cached_store_id = Some(store_id);
-                    match store.get(store_id).await {
-                        Ok(t) => Some(t),
-                        Err(e) => {
-                            tracing::warn!(task_id = task.id.0, error = %e, "failed to fetch task from store for stuck-task cooldown");
-                            None
-                        }
-                    }
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    tracing::warn!(task_id = task.id.0, error = %e, "failed to resolve task id for stuck-task cooldown");
-                    None
-                }
-            };
-            let agent_name = store_task
-                .as_ref()
-                .and_then(|t| t.agent.clone())
-                .unwrap_or_default();
-            let model_name = store_task
-                .as_ref()
-                .and_then(|t| t.model.clone())
-                .unwrap_or_default();
-
-            if !agent_name.is_empty() && !model_name.is_empty() {
-                set_model_cooldown(
-                    &agent_name,
-                    &model_name,
-                    config.silence_cooldown,
-                    "silence_detected",
-                )
+            cached_store_id = stuck
+                .cool_hung_session(repo, &task.id.0, &timing, "stuck-task")
                 .await;
-                record_agent_failure_with_message(
-                    &agent_name,
-                    &format!(
-                        "stuck with active session after {}m",
-                        timing.age.num_minutes()
-                    ),
-                )
-                .await;
-            }
-            if !agent_name.is_empty() {
-                set_agent_cooldown(&agent_name, SILENCE_AGENT_COOLDOWN_SECS).await;
-            }
-            tracing::warn!(
-                task_id = task.id.0,
-                agent = %agent_name,
-                model = %model_name,
-                cooldown_secs = config.silence_cooldown,
-                "stuck-task cooldown applied — router will avoid this agent/model on next attempt"
-            );
         }
 
         // Remove stale agent/model labels so the LLM router re-routes properly.
@@ -863,64 +875,11 @@ pub(crate) async fn tick_recover_stuck_tasks(
         let Some(timing) = stuck.reclaim(repo, &task_id, &task.updated_at).await else {
             continue;
         };
-        // Apply agent/model cooldown for internal stuck tasks with active sessions,
-        // mirroring the external path (lines 501-546). Without this, the router picks
-        // the same agent/model that caused the hang, creating an infinite loop.
         let mut cached_store_id: Option<i64> = None;
         if timing.has_session {
-            let store_task = match store.resolve_task_id(repo, &task_id).await {
-                Ok(Some(store_id)) => {
-                    cached_store_id = Some(store_id);
-                    match store.get(store_id).await {
-                        Ok(t) => Some(t),
-                        Err(e) => {
-                            tracing::warn!(task_id, error = %e, "failed to fetch task from store for stuck internal-task cooldown");
-                            None
-                        }
-                    }
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    tracing::warn!(task_id, error = %e, "failed to resolve task id for stuck internal-task cooldown");
-                    None
-                }
-            };
-            let agent_name = store_task
-                .as_ref()
-                .and_then(|t| t.agent.clone())
-                .unwrap_or_default();
-            let model_name = store_task
-                .as_ref()
-                .and_then(|t| t.model.clone())
-                .unwrap_or_default();
-
-            if !agent_name.is_empty() && !model_name.is_empty() {
-                set_model_cooldown(
-                    &agent_name,
-                    &model_name,
-                    config.silence_cooldown,
-                    "silence_detected",
-                )
+            cached_store_id = stuck
+                .cool_hung_session(repo, &task_id, &timing, "internal stuck-task")
                 .await;
-                record_agent_failure_with_message(
-                    &agent_name,
-                    &format!(
-                        "internal task stuck with active session after {}m",
-                        timing.age.num_minutes()
-                    ),
-                )
-                .await;
-            }
-            if !agent_name.is_empty() {
-                set_agent_cooldown(&agent_name, SILENCE_AGENT_COOLDOWN_SECS).await;
-            }
-            tracing::warn!(
-                task_id,
-                agent = %agent_name,
-                model = %model_name,
-                cooldown_secs = config.silence_cooldown,
-                "internal stuck-task cooldown applied — router will avoid this agent/model on next attempt"
-            );
         }
         // Reset routing state so the LLM router is used on the next attempt
         // (same reset that external tasks perform).
@@ -1148,7 +1107,7 @@ pub(crate) async fn tick_recover_stuck_tasks(
     Ok(())
 }
 
-/// External tasks stuck in_progress in a repo no project ticks, such as a project removed from
+/// Tasks stuck in_progress in a repo no project ticks, such as a project removed from
 /// the config. Store-wide, so `tick_all` runs it once per tick rather than once per project
 pub(crate) async fn recover_untracked_repo_stuck_tasks(
     tmux: &Arc<TmuxManager>,
@@ -1182,18 +1141,23 @@ pub(crate) async fn recover_untracked_repo_stuck_tasks(
     };
     for task in all_external_in_progress
         .iter()
-        .filter(|t| t.origin != "internal" && !active_repos.contains(&t.repo))
+        .filter(|t| !active_repos.contains(&t.repo))
     {
         let external_id = task
             .external_id
             .clone()
-            .unwrap_or_else(|| task.id.to_string());
+            .unwrap_or_else(|| format!("internal:{}", task.id));
         let Some(timing) = stuck
             .reclaim(&task.repo, &external_id, &task.updated_at)
             .await
         else {
             continue;
         };
+        if timing.has_session {
+            stuck
+                .cool_hung_session(&task.repo, &external_id, &timing, "cross-repo stuck-task")
+                .await;
+        }
 
         if let Err(e) = store_set_by_id(
             Some(store),
