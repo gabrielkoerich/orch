@@ -45,7 +45,7 @@ passbox: [mail/password, bank/pdf-password]
 
 When orch dispatches one of the job's tasks, it runs `passbox grant` over those names for 24 hours, and hands the token to the task as `PASSBOX_TOKEN`. One approval covers the day: on the Mac, or on the phone when Touch ID goes unanswered. A tool that reads `PASSBOX_TOKEN`, such as `passbox exec --token-stdin`, then reads those names with no prompt, and no other name. orch keeps the token in memory, checks it still works before each reuse, since a grant dies when the passbox broker restarts, and asks for a new one an hour before it expires. When passbox is missing or the approval does not come within two minutes, the task runs without a token and the log names the job.
 
-The token works inside the sandbox, which lets an agent reach the passbox broker's socket. orch reads the list from the main checkout, so an agent cannot widen it for itself.
+Only an internal job's tasks get a grant. An external job (`external: true`) makes GitHub issues that other people can edit, so orch gives their agent no token and logs a warning. orch reads the list from the main checkout, so an agent cannot widen it for itself. Each job gets its own grant, even when two jobs list the same names, so the approval always names the job. orch also treats the token as a secret: a post to GitHub that contains it is blocked, like one with any other token. The token works inside the sandbox, which lets an agent reach the passbox broker's socket.
 
 ## How It Works
 

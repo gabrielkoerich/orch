@@ -5,6 +5,33 @@ pub mod passbox_grant;
 pub mod secret_ref;
 
 use secret_redact::Finding;
+use std::sync::OnceLock;
+use std::sync::PoisonError;
+use std::sync::RwLock;
+
+/// The rule named for a secret orch handed out itself, which no pattern would recognize
+const KNOWN_RULE: &str = "orch-secret";
+
+fn known() -> &'static RwLock<Vec<String>> {
+    static KNOWN: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+    KNOWN.get_or_init(Default::default)
+}
+
+/// Treat `value` as a secret from now on, for a token orch gives an agent, such as a passbox grant
+pub fn register_secret(value: &str) {
+    let mut values = known().write().unwrap_or_else(PoisonError::into_inner);
+    if value.len() >= 8 && !values.iter().any(|v| v == value) {
+        values.push(value.to_string());
+    }
+}
+
+fn holds_known(text: &str) -> bool {
+    known()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|v| text.contains(v.as_str()))
+}
 
 /// Every leaked secret in `text`, with its rule and line
 pub fn scan(text: &str) -> Vec<Finding> {
@@ -13,12 +40,20 @@ pub fn scan(text: &str) -> Vec<Finding> {
 
 /// Whether `text` holds anything that looks like a secret. Nothing is posted to GitHub when it does
 pub fn has_leaks(text: &str) -> bool {
-    secret_redact::strict().contains_secret(text)
+    secret_redact::strict().contains_secret(text) || holds_known(text)
 }
 
 /// `text` with every secret replaced by `[REDACTED:{rule}]`
 pub fn redact(text: &str) -> String {
-    secret_redact::strict().redact(text).text
+    let mut out = secret_redact::strict().redact(text).text;
+    for value in known()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+    {
+        out = out.replace(value.as_str(), &format!("[REDACTED:{KNOWN_RULE}]"));
+    }
+    out
 }
 
 pub fn redact_posted_body(body: &str) -> String {
@@ -26,10 +61,13 @@ pub fn redact_posted_body(body: &str) -> String {
         return body.to_string();
     }
     let leaks = scan(body);
-    let rules: Vec<&str> = leaks.iter().map(|leak| leak.rule).collect();
+    let mut rules: Vec<&str> = leaks.iter().map(|leak| leak.rule).collect();
+    if holds_known(body) {
+        rules.push(KNOWN_RULE);
+    }
     let warning = format!(
         "\n\n> ⚠️ **Security Notice**: {} potential secret(s) detected and redacted: {}",
-        leaks.len(),
+        rules.len(),
         rules.join(", ")
     );
     format!("{}{warning}", redact(body))

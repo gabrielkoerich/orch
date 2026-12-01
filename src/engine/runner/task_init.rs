@@ -266,9 +266,9 @@ pub async fn prepare_task(
     };
     let sandboxed = super::sandbox::enabled(&wt.main_project_dir)
         && job.as_ref().is_none_or(|j| j.sandbox != Some(false));
-    let passbox_token = match &job {
-        Some(j) if !j.passbox.is_empty() => passbox_grant::token_for(&j.id, &j.passbox).await,
-        _ => None,
+    let passbox_token = match job.as_ref().and_then(jobs::Job::grant_names) {
+        Some((id, names)) => passbox_grant::token_for(&format!("{repo}/{id}"), names).await,
+        None => None,
     };
     let shipcheck = agent::Shipcheck::detect(&wt.work_dir).await;
     agent::install_shipcheck_hooks(&wt.work_dir, shipcheck, Path::new("shipcheck")).await;

@@ -1,6 +1,7 @@
 //! A passbox grant for a scheduled job, so its unattended run reads the secrets the job lists with
 //! one approval a day instead of a Touch ID prompt per read. The token opens those names alone
 
+use crate::security;
 use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Debug;
@@ -46,29 +47,27 @@ struct Cached {
     expires: Instant,
 }
 
-/// The grant for `names`, minted once and kept in memory until shortly before it expires. `None`
-/// when passbox is missing or the approval does not come, and the job then runs without one
-pub async fn token_for(job_id: &str, names: &[String]) -> Option<PassboxToken> {
-    static CACHE: OnceLock<Mutex<HashMap<Vec<String>, Cached>>> = OnceLock::new();
-    token_with(
-        CACHE.get_or_init(Default::default),
-        "passbox",
-        job_id,
-        names,
-    )
-    .await
+type Key = (String, Vec<String>);
+
+/// The grant of the job `job`, named `<repo>/<id>`, over `names`, minted once and kept in memory
+/// until shortly before it expires. `None` when passbox is missing or the approval does not come
+pub async fn token_for(job: &str, names: &[String]) -> Option<PassboxToken> {
+    static CACHE: OnceLock<Mutex<HashMap<Key, Cached>>> = OnceLock::new();
+    token_with(CACHE.get_or_init(Default::default), "passbox", job, names).await
 }
 
 async fn token_with(
-    cache: &Mutex<HashMap<Vec<String>, Cached>>,
+    cache: &Mutex<HashMap<Key, Cached>>,
     program: &str,
-    job_id: &str,
+    job: &str,
     names: &[String],
 ) -> Option<PassboxToken> {
     let first = names.first()?;
-    let mut key = names.to_vec();
-    key.sort();
-    key.dedup();
+    let mut sorted = names.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    // Each job approves its own grant, so the prompt and the log always name the job that reads
+    let key = (job.to_string(), sorted);
 
     let cached = cache
         .lock()
@@ -84,7 +83,7 @@ async fn token_with(
         return Some(token);
     }
 
-    let token = mint(program, job_id, &key).await?;
+    let token = mint(program, job, &key.1).await?;
     cache.lock().unwrap_or_else(PoisonError::into_inner).insert(
         key,
         Cached {
@@ -95,12 +94,12 @@ async fn token_with(
     Some(token)
 }
 
-async fn mint(program: &str, job_id: &str, names: &[String]) -> Option<PassboxToken> {
+async fn mint(program: &str, job: &str, names: &[String]) -> Option<PassboxToken> {
     let run = Command::new(program)
         .arg("grant")
         .args(names)
         .args(["--for", &GRANT_SECS.to_string()])
-        .env("PASSBOX_AGENT", format!("orch-job-{job_id}"))
+        .env("PASSBOX_AGENT", format!("orch job {job}"))
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
@@ -109,29 +108,30 @@ async fn mint(program: &str, job_id: &str, names: &[String]) -> Option<PassboxTo
         Ok(Ok(out)) if out.status.success() => {
             let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if token.is_empty() {
-                tracing::warn!(job_id, "passbox grant printed no token");
+                tracing::warn!(job, "passbox grant printed no token");
                 return None;
             }
 
             tracing::info!(
-                job_id,
+                job,
                 secrets = names.len(),
                 "minted a passbox grant for the job"
             );
+            security::register_secret(&token);
             Some(PassboxToken(token))
         }
         Ok(Ok(out)) => {
             let err = String::from_utf8_lossy(&out.stderr);
-            tracing::warn!(job_id, err = %err.trim(), "passbox grant refused, the job runs without one");
+            tracing::warn!(job, err = %err.trim(), "passbox grant refused, the job runs without one");
             None
         }
         Ok(Err(e)) => {
-            tracing::warn!(job_id, err = %e, "passbox grant could not run, the job runs without one");
+            tracing::warn!(job, err = %e, "passbox grant could not run, the job runs without one");
             None
         }
         Err(_) => {
             tracing::warn!(
-                job_id,
+                job,
                 "passbox grant approval timed out, the job runs without one"
             );
             None
@@ -184,7 +184,7 @@ mod tests {
         fs::write(
             &bin,
             format!(
-                "#!/bin/sh\ncase \"$1\" in\n  grant) echo x >> '{g}'; echo \"token-$(wc -l < '{g}' | tr -d ' ')\" ;;\n  exec) cat >/dev/null; [ -e '{a}' ] ;;\nesac\n",
+                "#!/bin/sh\ncase \"$1\" in\n  grant) echo x >> '{g}'; echo \"grant-token-$(wc -l < '{g}' | tr -d ' ')\" ;;\n  exec) cat >/dev/null; [ -e '{a}' ] ;;\nesac\n",
                 g = grants.display(),
                 a = alive.display(),
             ),
@@ -212,9 +212,29 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(first.expose(), "token-1");
+        assert_eq!(first.expose(), "grant-token-1");
         assert_eq!(first, second);
         assert_eq!(grants(dir.path()), 1);
+    }
+
+    #[tokio::test]
+    async fn each_job_gets_its_own_grant_and_the_token_is_a_known_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = fake_passbox(dir.path());
+        let cache = Mutex::default();
+        let names = vec!["a/one".to_string()];
+
+        let first = token_with(&cache, &program, "owner/repo/close", &names)
+            .await
+            .unwrap();
+        let other = token_with(&cache, &program, "owner/other/close", &names)
+            .await
+            .unwrap();
+
+        assert_ne!(first, other);
+        assert_eq!(grants(dir.path()), 2);
+        assert!(security::has_leaks(&format!("output {}", first.expose())));
+        assert!(!security::redact(first.expose()).contains(first.expose()));
     }
 
     #[tokio::test]
@@ -228,7 +248,7 @@ mod tests {
         fs::remove_file(dir.path().join("alive")).unwrap();
         let again = token_with(&cache, &program, "job", &names).await.unwrap();
 
-        assert_eq!(again.expose(), "token-2");
+        assert_eq!(again.expose(), "grant-token-2");
         assert_eq!(grants(dir.path()), 2);
     }
 

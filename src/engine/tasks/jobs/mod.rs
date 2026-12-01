@@ -87,6 +87,26 @@ pub struct Job {
     pub prompt_file: Option<PathBuf>,
 }
 
+impl Job {
+    /// The job's id and the passbox names its tasks get a grant over. An external job's tasks are
+    /// GitHub issues others can edit, so their agent never gets one, and the log says so
+    pub fn grant_names(&self) -> Option<(&str, &[String])> {
+        if self.passbox.is_empty() {
+            return None;
+        }
+
+        if self.external {
+            tracing::warn!(
+                job = self.id,
+                "passbox is set on an external job, its tasks get no grant"
+            );
+            return None;
+        }
+
+        Some((self.id.as_str(), self.passbox.as_slice()))
+    }
+}
+
 /// Template for creating a task from a job.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskTemplate {
@@ -1485,6 +1505,18 @@ jobs:
             .unwrap();
         assert_eq!(saved.active_task_id.as_deref(), Some(task.as_str()));
         assert!(sandbox_off_for(&store, "owner/repo", dir.path(), &task).await);
+    }
+
+    #[test]
+    fn only_an_internal_job_that_lists_secrets_gets_a_grant() {
+        let mut job = bash_job("close", "true".to_string(), None);
+        assert!(job.grant_names().is_none());
+
+        job.passbox = vec!["a/one".to_string()];
+        assert_eq!(job.grant_names(), Some(("close", job.passbox.as_slice())));
+
+        job.external = true;
+        assert!(job.grant_names().is_none());
     }
 
     #[tokio::test]
