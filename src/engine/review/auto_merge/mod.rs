@@ -21,7 +21,8 @@ pub(crate) use crate::engine::ci::{
     CI_FAILURE_AUTO_MERGE_STAGE, MAX_CI_MERGE_FAILURES, ci_failure_limit_reason,
 };
 pub(crate) use crate::engine::ci::{
-    billing_failed_runs, count_ci_failure_for_head, red_ci_context, required_checks_state,
+    apply_ci_failure_status, billing_failed_runs, count_ci_failure_for_head, red_ci_context,
+    required_checks_state,
 };
 use crate::engine::ci::{
     ci_check_ts_key, ci_pending_elapsed, clear_ci_pending_since, failing_optional_check_names,
@@ -789,9 +790,16 @@ pub(crate) async fn auto_merge_pr(
                         "block_reason",
                         serde_json::json!(ci_failure_limit_reason(CI_FAILURE_AUTO_MERGE_STAGE)),
                     )];
-                    if let Err(e) = task_manager
-                        .update_task_status_and_result(&task.id, Status::Blocked, &fields)
-                        .await
+                    if let Err(e) = apply_ci_failure_status(
+                        store,
+                        task_manager,
+                        repo,
+                        &task.id,
+                        &head_sha,
+                        Status::Blocked,
+                        &fields,
+                    )
+                    .await
                     {
                         tracing::error!(task_id = task.id.0, err = %e, "failed to write block_reason and set Blocked");
                         return Ok(());
@@ -818,9 +826,20 @@ pub(crate) async fn auto_merge_pr(
                         ),
                         ("pr_review_context", serde_json::json!(context)),
                     ];
-                    task_manager
-                        .update_task_status_and_result(&task.id, Status::Routed, &fields)
-                        .await?;
+                    if let Err(e) = apply_ci_failure_status(
+                        store,
+                        task_manager,
+                        repo,
+                        &task.id,
+                        &head_sha,
+                        Status::Routed,
+                        &fields,
+                    )
+                    .await
+                    {
+                        tracing::error!(task_id = task.id.0, err = %e, "failed to re-route after CI failure");
+                        return Ok(());
+                    }
                     store_reset_failure_counters(&Some(Arc::clone(store)), repo, &task.id.0).await;
                 }
                 return Ok(());
@@ -887,9 +906,16 @@ pub(crate) async fn auto_merge_pr(
                                 MAX_CI_MERGE_FAILURES
                             )),
                         )];
-                        if let Err(e) = task_manager
-                            .update_task_status_and_result(&task.id, Status::Blocked, &fields)
-                            .await
+                        if let Err(e) = apply_ci_failure_status(
+                            store,
+                            task_manager,
+                            repo,
+                            &task.id,
+                            &head_sha,
+                            Status::Blocked,
+                            &fields,
+                        )
+                        .await
                         {
                             tracing::error!(task_id = task.id.0, err = %e, "failed to write block_reason and set Blocked");
                             return Ok(());
@@ -904,9 +930,20 @@ pub(crate) async fn auto_merge_pr(
                             ci_failures,
                             "CI checks still pending after timeout — re-routing to agent"
                         );
-                        task_manager
-                            .update_task_status(&task.id, Status::Routed)
-                            .await?;
+                        if let Err(e) = apply_ci_failure_status(
+                            store,
+                            task_manager,
+                            repo,
+                            &task.id,
+                            &head_sha,
+                            Status::Routed,
+                            &[],
+                        )
+                        .await
+                        {
+                            tracing::error!(task_id = task.id.0, err = %e, "failed to re-route after CI timeout");
+                            return Ok(());
+                        }
                         store_reset_failure_counters(&Some(Arc::clone(store)), repo, &task.id.0)
                             .await;
                     }

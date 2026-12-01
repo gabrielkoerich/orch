@@ -930,9 +930,16 @@ async fn route_back_on_red_ci(
             ],
         )
     };
-    if let Err(e) = task_manager
-        .update_task_status_and_result(&task.id, status, &fields)
-        .await
+    if let Err(e) = ci::apply_ci_failure_status(
+        store,
+        task_manager,
+        repo,
+        &task.id,
+        head_sha,
+        status,
+        &fields,
+    )
+    .await
     {
         tracing::error!(task_id, err = %e, "failed to move a task whose CI failed before review");
     }

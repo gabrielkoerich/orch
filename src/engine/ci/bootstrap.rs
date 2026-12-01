@@ -430,6 +430,59 @@ async fn handle_failed_checks(
         }
     };
 
+    let max = ci::MAX_CI_MERGE_FAILURES;
+    let id = ExternalId(task_id.to_string());
+    let (status, fields) = if failures >= max {
+        tracing::error!(
+            task_id,
+            failures,
+            details,
+            "CI bootstrap default-branch checks failed, CI failure limit reached"
+        );
+        (
+            Status::Blocked,
+            vec![(
+                "block_reason",
+                serde_json::json!(format!(
+                    "CI failure limit ({max}) reached after the CI bootstrap merge"
+                )),
+            )],
+        )
+    } else {
+        tracing::warn!(
+            task_id,
+            failures,
+            details,
+            "CI bootstrap default-branch checks failed, routing back to the task agent"
+        );
+        (
+            Status::Routed,
+            vec![
+                (
+                    "last_error",
+                    serde_json::json!(format!(
+                        "CI failed on the default branch after the CI bootstrap merge: {details}. Fix the failing checks"
+                    )),
+                ),
+                (
+                    "route_reason",
+                    serde_json::json!(
+                        "re-dispatch after CI bootstrap default-branch checks failed"
+                    ),
+                ),
+            ],
+        )
+    };
+    if let Err(e) =
+        ci::apply_ci_failure_status(store, task_manager, repo, &id, sha, status, &fields).await
+    {
+        tracing::error!(
+            task_id,
+            err = %e,
+            "failed to apply CI bootstrap status after failed default-branch checks"
+        );
+        return Ok(());
+    }
     comment_issue(
         gh,
         repo,
@@ -439,62 +492,6 @@ async fn handle_failed_checks(
         ),
     )
     .await;
-
-    let max = ci::MAX_CI_MERGE_FAILURES;
-    let id = ExternalId(task_id.to_string());
-    if failures >= max {
-        tracing::error!(
-            task_id,
-            failures,
-            details,
-            "CI bootstrap default-branch checks failed, CI failure limit reached"
-        );
-        let fields = [(
-            "block_reason",
-            serde_json::json!(format!(
-                "CI failure limit ({max}) reached after the CI bootstrap merge"
-            )),
-        )];
-        if let Err(e) = task_manager
-            .update_task_status_and_result(&id, Status::Blocked, &fields)
-            .await
-        {
-            tracing::error!(
-                task_id,
-                err = %e,
-                "failed to block CI bootstrap after failed default-branch checks"
-            );
-        }
-    } else {
-        tracing::warn!(
-            task_id,
-            failures,
-            details,
-            "CI bootstrap default-branch checks failed, routing back to the task agent"
-        );
-        let fields = [
-            (
-                "last_error",
-                serde_json::json!(format!(
-                    "CI failed on the default branch after the CI bootstrap merge: {details}. Fix the failing checks"
-                )),
-            ),
-            (
-                "route_reason",
-                serde_json::json!("re-dispatch after CI bootstrap default-branch checks failed"),
-            ),
-        ];
-        if let Err(e) = task_manager
-            .update_task_status_and_result(&id, Status::Routed, &fields)
-            .await
-        {
-            tracing::error!(
-                task_id,
-                err = %e,
-                "failed to re-route CI bootstrap after failed default-branch checks"
-            );
-        }
-    }
     Ok(())
 }
 

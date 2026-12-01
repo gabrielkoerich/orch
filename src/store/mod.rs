@@ -47,6 +47,8 @@ use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(test)]
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tasks::{StoreRouteCmd, UpsertExternalCmd};
@@ -97,6 +99,8 @@ pub struct TaskStore {
     raft: Arc<OnceLock<Node>>,
     /// Set on the CLI when a daemon runs, so its writes go through the daemon's log
     daemon: Arc<OnceLock<Endpoint>>,
+    #[cfg(test)]
+    pub(crate) fail_status_writes: Arc<AtomicU32>,
 }
 
 impl Debug for TaskStore {
@@ -123,11 +127,7 @@ impl TaskStore {
             .await
             .with_context(|| format!("opening task store: {}", db_path.display()))?;
 
-        let store = Self {
-            pool,
-            raft: Arc::default(),
-            daemon: Arc::default(),
-        };
+        let store = Self::from_pool(pool);
         store.migrate().await?;
         Ok(store)
     }
@@ -151,11 +151,7 @@ impl TaskStore {
             .await
             .with_context(|| format!("opening task store (single): {}", db_path.display()))?;
 
-        let store = Self {
-            pool,
-            raft: Arc::default(),
-            daemon: Arc::default(),
-        };
+        let store = Self::from_pool(pool);
         store.migrate().await?;
         Ok(store)
     }
@@ -171,13 +167,19 @@ impl TaskStore {
             .connect_with(options)
             .await?;
 
-        let store = Self {
+        let store = Self::from_pool(pool);
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    fn from_pool(pool: SqlitePool) -> Self {
+        Self {
             pool,
             raft: Arc::default(),
             daemon: Arc::default(),
-        };
-        store.migrate().await?;
-        Ok(store)
+            #[cfg(test)]
+            fail_status_writes: Arc::new(AtomicU32::new(0)),
+        }
     }
 
     /// Run migrations.

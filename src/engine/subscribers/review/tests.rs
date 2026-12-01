@@ -698,6 +698,35 @@ done\n",
 }
 
 #[tokio::test]
+async fn route_back_on_red_ci_retries_the_same_head_after_a_failed_status_write() {
+    let repo = "owner/repo";
+    let (store, task_manager, task, store_id) = needs_review_task(repo, "fail-write").await;
+    let failed = ["check".to_string()];
+    let red = RedCi {
+        failed: &failed,
+        head_sha: "aaa",
+    };
+
+    store.fail_next_status_writes(1);
+    route_back_on_red_ci(&store, &task_manager, repo, &task, 1, &red, None).await;
+    let after_fail = store.get(store_id).await.unwrap();
+    assert_eq!(after_fail.status, TaskStatus::NeedsReview);
+    assert_eq!(after_fail.ci_merge_failures, 0);
+    assert!(
+        store
+            .kv_get(&ci::ci_failure_sha_key(repo, &task.id.0, "aaa"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    route_back_on_red_ci(&store, &task_manager, repo, &task, 1, &red, None).await;
+    let after_retry = store.get(store_id).await.unwrap();
+    assert_eq!(after_retry.status, TaskStatus::Routed);
+    assert_eq!(after_retry.ci_merge_failures, 1);
+}
+
+#[tokio::test]
 async fn route_back_on_red_ci_blocks_after_max_distinct_heads() {
     let repo = "owner/repo";
     let (store, task_manager, task, store_id) = needs_review_task(repo, "max-sha").await;
