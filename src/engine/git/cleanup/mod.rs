@@ -911,16 +911,32 @@ async fn cleanup_task_worktree_with_opts_impl(
     Ok(did_clean)
 }
 
-/// Fetch the default branch so the merge is visible, then let git-cow remove the worktree
+// Where the step after a merge keeps the fetched tip of the default branch
+const LANDED_BASE_REF: &str = "refs/orch/landed-base";
+
+/**
+ * Fetch the default branch into a ref of orch's own and let git-cow compare the worktree with it.
+ * A bare clone has no fetch refspec, so a plain fetch moves only FETCH_HEAD and its local default
+ * branch stays where the clone left it. FETCH_HEAD is not used because another fetch in the same
+ * repository can point it at a task branch
+ **/
 async fn remove_landed_worktree(wt: &Path, repo_root: &Path) -> bool {
     const GIT_TIMEOUT: Duration = Duration::from_secs(60);
     let default_branch = worktree::detect_default_branch(repo_root).await;
-    let _ = timeout(
+    let refspec = format!("+refs/heads/{default_branch}:{LANDED_BASE_REF}");
+    let fetched = timeout(
         GIT_TIMEOUT,
-        git_in(repo_root, &["fetch", "origin", &default_branch]),
+        git_in(repo_root, &["fetch", "origin", &refspec]),
     )
-    .await;
-    cow::remove_landed(repo_root, wt).await
+    .await
+    .ok()
+    .flatten()
+    .is_some_and(|o| o.status.success());
+    if !fetched {
+        tracing::debug!(worktree = %wt.display(), "default branch fetch failed, skipping git-cow cleanup");
+        return false;
+    }
+    cow::remove_landed(repo_root, wt, Some(LANDED_BASE_REF)).await
 }
 
 /// Result of saving a task branch's unpushed work before cleanup deletes it

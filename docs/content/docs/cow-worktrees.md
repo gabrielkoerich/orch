@@ -31,7 +31,7 @@ Any failure removes the half-built worktree and falls back to `git worktree add`
 
 ## After the merge
 
-When a task is done or its PR merged, cleanup warms the template, fetches the default branch and asks git-cow to remove the task worktree (`cow::remove_landed()`, which runs git-cow's `cleanup::plan_worktree` and `cleanup::execute`). git-cow removes the worktree and deletes the local branch when the work is in the default branch, merged or squash-merged. It needs git 2.40 to see a squash merge.
+When a task is done or its PR merged, cleanup warms the template, fetches the default branch into `refs/orch/landed-base` and asks git-cow to remove the task worktree (`cow::remove_landed()`, which runs git-cow's `cleanup::plan_worktree` and `cleanup::execute`). git-cow removes the worktree and deletes the local branch when the work is in that ref, merged or squash-merged. The ref is orch's own because a bare clone has no fetch refspec, so its `main` never moves. It needs git 2.40 to see a squash merge.
 
 ## Decisions
 

@@ -35,12 +35,15 @@ pub async fn warm_from_merged(repo_root: &Path, project: &str, wt_dir: &Path) {
 }
 
 // The step after a merge: git-cow removes the worktree and its local branch when the work is in
-// the base, merged or squash-merged, and keeps the branch tip under refs/git-cow/deleted/.
-// False when the worktree stays, so the caller removes it its own way
-pub async fn remove_landed(repo_root: &Path, wt_dir: &Path) -> bool {
+// `base`, merged or squash-merged. False when the worktree stays, so the caller removes it
+pub async fn remove_landed(repo_root: &Path, wt_dir: &Path, base: Option<&str>) -> bool {
     let (repo, wt) = (repo_root.to_path_buf(), wt_dir.to_path_buf());
+    let opts = Options {
+        base: base.map(String::from),
+        ..Options::default()
+    };
     let res = task::spawn_blocking(move || {
-        let plan = cleanup::plan_worktree(&repo, &wt, &Options::default())?;
+        let plan = cleanup::plan_worktree(&repo, &wt, &opts)?;
         for item in plan.items() {
             if let Action::Keep(why) = item.action() {
                 tracing::debug!(worktree = %wt.display(), state = item.state().label(), %why, "git-cow keeps the worktree");
@@ -71,7 +74,10 @@ pub async fn remove_landed(repo_root: &Path, wt_dir: &Path) -> bool {
             tracing::debug!(error = %e, "git-cow cleanup plan failed");
             false
         }
-        Err(_) => false,
+        Err(e) => {
+            tracing::warn!(error = %e, "git-cow cleanup task failed");
+            false
+        }
     }
 }
 
@@ -415,7 +421,7 @@ mod tests {
         let wt = task_worktree(project.path(), home.path(), "task-7");
         squash_merge(project.path(), "task-7");
 
-        assert!(remove_landed(project.path(), &wt).await);
+        assert!(remove_landed(project.path(), &wt, None).await);
         assert!(!wt.exists());
         assert!(!ref_exists(project.path(), "refs/heads/task-7"));
         assert!(ref_exists(project.path(), "refs/git-cow/deleted/"));
@@ -426,19 +432,23 @@ mod tests {
         let (_remote, project, home) = repo_with_origin();
         let wt = task_worktree(project.path(), home.path(), "task-8");
 
-        assert!(!remove_landed(project.path(), &wt).await);
+        assert!(!remove_landed(project.path(), &wt, None).await);
         assert!(wt.join("task.txt").exists());
         assert!(ref_exists(project.path(), "refs/heads/task-8"));
     }
 
     #[tokio::test]
     async fn remove_landed_keeps_a_merged_worktree_with_an_untracked_file() {
+        if !cleanup::squash_check_works() {
+            return;
+        }
         let (_remote, project, home) = repo_with_origin();
         let wt = task_worktree(project.path(), home.path(), "task-9");
         squash_merge(project.path(), "task-9");
+        // Without the file git-cow removes this worktree, as the squash-merged test shows
         fs::write(wt.join("notes.txt"), "not committed\n").unwrap();
 
-        assert!(!remove_landed(project.path(), &wt).await);
+        assert!(!remove_landed(project.path(), &wt, None).await);
         assert!(wt.join("notes.txt").exists());
         assert!(ref_exists(project.path(), "refs/heads/task-9"));
     }

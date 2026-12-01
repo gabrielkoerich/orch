@@ -3,6 +3,7 @@ use crate::backends::{Conversation, MergeState, TaskReader, TaskWriter, Tracker}
 use crate::engine::tasks;
 use crate::store::{NewTask, TaskStore};
 use async_trait::async_trait;
+use git_cow::cleanup as cow_cleanup;
 use serial_test::serial;
 use std::collections::HashMap;
 use std::env;
@@ -999,6 +1000,63 @@ fn local_has(clone: &Path, branch: &str) -> bool {
         .status()
         .unwrap()
         .success()
+}
+
+/// A bare clone of `origin.git` with a task worktree on `task`, one pushed commit ahead of main
+fn bare_project_with_task_worktree(tmp: &Path, task: &str) -> (PathBuf, PathBuf) {
+    let origin = tmp.join("origin.git");
+    std_fs::create_dir_all(&origin).unwrap();
+    git_ok(&origin, &["init", "--bare", "-b", "main"]);
+    git_ok(tmp, &["clone", origin.to_str().unwrap(), "seed"]);
+    let seed = tmp.join("seed");
+    std_fs::write(seed.join("base.txt"), "base").unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "base"]);
+    git_ok(&seed, &["push", "origin", "HEAD:main"]);
+    git_ok(
+        tmp,
+        &["clone", "--bare", origin.to_str().unwrap(), "project.git"],
+    );
+    let bare = tmp.join("project.git");
+    let wt = tmp.join("worktrees").join(task);
+    git_ok(
+        &bare,
+        &["worktree", "add", "-b", task, wt.to_str().unwrap(), "main"],
+    );
+    std_fs::write(wt.join("work.txt"), "work").unwrap();
+    git_ok(&wt, &["add", "."]);
+    git_ok(&wt, &["commit", "-m", "work"]);
+    git_ok(&wt, &["push", "origin", task]);
+    (bare, wt)
+}
+
+/// A bare clone has no fetch refspec, so its local main never sees the squash commit
+#[tokio::test]
+async fn remove_landed_worktree_sees_a_squash_merge_in_a_bare_clone() {
+    if !cow_cleanup::squash_check_works() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (bare, wt) = bare_project_with_task_worktree(tmp.path(), "task-1");
+    let seed = tmp.path().join("seed");
+    git_ok(&seed, &["fetch", "origin"]);
+    git_ok(&seed, &["merge", "--squash", "origin/task-1"]);
+    git_ok(&seed, &["commit", "-m", "work (#1)"]);
+    git_ok(&seed, &["push", "origin", "HEAD:main"]);
+
+    assert!(remove_landed_worktree(&wt, &bare).await);
+    assert!(!wt.exists());
+    assert!(!local_has(&bare, "task-1"));
+}
+
+#[tokio::test]
+async fn remove_landed_worktree_keeps_unmerged_work_in_a_bare_clone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (bare, wt) = bare_project_with_task_worktree(tmp.path(), "task-2");
+
+    assert!(!remove_landed_worktree(&wt, &bare).await);
+    assert!(wt.join("work.txt").exists());
+    assert!(local_has(&bare, "task-2"));
 }
 
 /// Deleting a pushed branch whose commits main lacks would destroy the only copy of the
