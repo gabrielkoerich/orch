@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::RwLock;
 
+use crate::config;
 use crate::security::secret_ref;
 
 /// Centralized token resolver for GitHub authentication.
@@ -80,7 +81,7 @@ impl TokenResolver {
         if let Some(t) = Self::resolve_env_token() {
             return Ok(Some(t));
         }
-        if let Some(t) = Self::resolve_config_token().await {
+        if let Some(t) = Self::resolve_config_token().await? {
             return Ok(Some(t));
         }
 
@@ -112,14 +113,14 @@ impl TokenResolver {
     }
 
     /// Resolve `gh.auth.token`, which holds the token, `${NAME}` or `passbox:<name>`.
-    async fn resolve_config_token() -> Option<String> {
-        // A missing key and a failed reference both fall through to the gh CLI, the failure is logged
-        let t = secret_ref::config_secret("gh.auth.token").await.ok()?;
-        if t.is_empty() {
-            return None;
+    async fn resolve_config_token() -> anyhow::Result<Option<String>> {
+        // A missing or empty key falls through to the gh CLI, a configured reference that fails must not
+        if config::get_global("gh.auth.token").is_ok_and(|v| !v.is_empty()) {
+            let t = secret_ref::config_secret("gh.auth.token").await?;
+            tracing::info!("Resolved GitHub token from gh.auth.token config");
+            return Ok(Some(t));
         }
-        tracing::info!("Resolved GitHub token from gh.auth.token config");
-        Some(t)
+        Ok(None)
     }
 
     /// Resolve token using `gh auth token` CLI.
@@ -203,6 +204,8 @@ pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -374,6 +377,59 @@ mod tests {
 
         // SAFETY: nextest runs each test in its own process, so no other test touches the environment
         unsafe { env::remove_var("GH_TOKEN") };
+    }
+
+    /// Points ORCH_HOME at a temp config holding `yaml`, so the operator's config is never read
+    fn config_home(yaml: &str) -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("config.yml"), yaml).unwrap();
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::set_var("ORCH_HOME", home.path()) };
+        home
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn config_token_is_used_as_written() {
+        let _home = config_home("gh:\n  auth:\n    token: plain-token\n");
+        let token = TokenResolver::resolve_config_token().await.unwrap();
+        assert_eq!(token, Some("plain-token".to_string()));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn config_token_expands_an_env_reference() {
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::set_var("ORCH_GH_TOKEN_TEST_SET", "from-env") };
+        let _home = config_home("gh:\n  auth:\n    token: \"${ORCH_GH_TOKEN_TEST_SET}\"\n");
+        let token = TokenResolver::resolve_config_token().await.unwrap();
+        assert_eq!(token, Some("from-env".to_string()));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn config_token_missing_key_falls_through() {
+        let _home = config_home("gh:\n  repo: owner/repo\n");
+        let token = TokenResolver::resolve_config_token().await.unwrap();
+        assert!(token.is_none());
+    }
+
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard keeps env var tests serial across awaits"
+    )]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_config_reference_does_not_fall_through_to_the_gh_cli() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::remove_var("GH_TOKEN") };
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::remove_var("GITHUB_TOKEN") };
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::remove_var("ORCH_GH_TOKEN_TEST_UNSET") };
+        let _home = config_home("gh:\n  auth:\n    token: \"${ORCH_GH_TOKEN_TEST_UNSET}\"\n");
+
+        // The gh fallback is on, so a fall-through would return a token or Ok(None), never an error
+        let resolver = TokenResolver::default_env();
+        let err = resolver.get_token().await.unwrap_err().to_string();
+        assert!(err.contains("ORCH_GH_TOKEN_TEST_UNSET"), "{err}");
     }
 
     #[test]

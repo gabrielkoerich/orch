@@ -75,7 +75,7 @@ All runtime configuration lives in `~/.orch/config.yml` (`ORCH_HOME`), unless ov
 | `gh` | `project_status_map` | Mapping for `backlog/in_progress/review/done` option IDs | `{}` |
 | `gh.backoff` | `base_seconds` | Initial backoff duration in seconds | `30` |
 | `gh.backoff` | `max_seconds` | Max backoff duration in seconds | `900` |
-| `gh` | `auth.token` | Explicit Personal Access Token, or a `${NAME}` or `passbox:<name>` reference | `""` |
+| `gh` | `auth.token` | Explicit Personal Access Token, a secret value (see [Secret values](#secret-values)) | `""` |
 | `channels.discord` | `bot_token` | Discord bot token | `""` |
 | `channels.telegram` | `bot_token` / `chat_id` | Telegram bot credentials | `""` |
 | `channels.slack` | `bot_token` / `channel_id` | Slack bot credentials | `""` |
@@ -133,7 +133,7 @@ A `skills:` list or `router.default_skills` left in a config file has no effect.
 
 ## Secret values
 
-These keys hold secrets: `channels.telegram.bot_token`, `channels.discord.bot_token`, `channels.slack.bot_token`, `webhook.secret`, `relay.token` and `gh.app.private_key`. Each takes one of four forms, so the config file need not hold the secret:
+These keys hold secrets: `channels.telegram.bot_token`, `channels.discord.bot_token`, `channels.slack.bot_token`, `webhook.secret`, `relay.token`, `gh.app.private_key` and `gh.auth.token`. Each takes one of four forms, so the config file need not hold the secret:
 
 | Value | orch reads |
 |---|---|
