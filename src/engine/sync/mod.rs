@@ -40,7 +40,9 @@ use crate::store::TaskRun;
 use crate::store::TaskStatus;
 use crate::store::TaskStore;
 use crate::sys::tmux::TmuxManager;
-use comments::{fetch_comments_since, filter_mentions_by_since, scan_comments};
+use comments::{
+    fetch_comments_since, filter_mentions_by_since, read_mention_cursor, scan_comments,
+};
 use dashmap::{DashMap, DashSet};
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -628,10 +630,7 @@ pub(crate) async fn sync_tick(
     at = Instant::now();
 
     if !gh_circuit_open {
-        let mention_fallback = chrono::Utc::now() - chrono::Duration::hours(24);
-        let mention_since = kv_get_prefer_store(Some(store), "mentions_last_checked")
-            .await
-            .unwrap_or_else(|| mention_fallback.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        let mention_since = read_mention_cursor(Some(store), repo).await;
         let shared_since = mention_since.clone();
 
         let cached_router_config = router.read().await.config.clone();
