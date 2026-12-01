@@ -646,6 +646,7 @@ async fn build_review_context(
         sandbox: sandboxed,
         main_project_dir,
         branch: branch_name.clone(),
+        passbox_token: None,
     };
 
     let head_sha = match GhHttp::new() {

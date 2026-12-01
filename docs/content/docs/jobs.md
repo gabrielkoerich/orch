@@ -35,6 +35,18 @@ orch job cron "0 9 * * *" [--since <ts>]                      # check whether a 
 
 A `task` job whose agent must script an app, such as Mail.app over AppleScript, sets `sandbox: false` in its frontmatter or inline definition. Its tasks run outside the OS sandbox, and the project's other jobs and tasks keep it. No sandboxed process may send Apple Events: Mail refuses them with `-10004` even when the profile allows them. orch reads the setting from the main checkout, so an agent cannot turn it off for itself, and a change takes effect only once merged.
 
+## Secrets for a job
+
+An unattended run cannot answer a Touch ID prompt, so a job that reads passbox secrets lists them:
+
+```yaml
+passbox: [mail/password, bank/pdf-password]
+```
+
+When orch dispatches one of the job's tasks, it runs `passbox grant` over those names for 24 hours, and hands the token to the task as `PASSBOX_TOKEN`. One approval covers the day: on the Mac, or on the phone when Touch ID goes unanswered. A tool that reads `PASSBOX_TOKEN`, such as `passbox exec --token-stdin`, then reads those names with no prompt, and no other name. orch keeps the token in memory, checks it still works before each reuse, since a grant dies when the passbox broker restarts, and asks for a new one an hour before it expires. When passbox is missing or the approval does not come within two minutes, the task runs without a token and the log names the job.
+
+The token works inside the sandbox, which lets an agent reach the passbox broker's socket. orch reads the list from the main checkout, so an agent cannot widen it for itself.
+
 ## How It Works
 
 1. Jobs are loaded from **two sources**:

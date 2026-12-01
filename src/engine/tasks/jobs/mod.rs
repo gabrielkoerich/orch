@@ -74,6 +74,10 @@ pub struct Job {
     /// over Apple Events, which no sandboxed process may send. Unset follows the project
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<bool>,
+    /// passbox names the job's tasks read. orch mints one grant over them a day and hands it to the
+    /// task as `PASSBOX_TOKEN`, so an unattended run needs no Touch ID per read
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passbox: Vec<String>,
     /// Path to the `prompts/jobs/*.md` file this job was loaded from, if any.
     ///
     /// `None` means the job was defined inline in `.orch.yml` / `config.yml`.
@@ -275,6 +279,8 @@ struct JobFrontmatter {
     dir: Option<String>,
     #[serde(default)]
     sandbox: Option<bool>,
+    #[serde(default)]
+    passbox: Vec<String>,
 }
 
 /// Split a markdown file into (frontmatter, body). Returns `None` if the file
@@ -334,38 +340,45 @@ pub fn scan_prompt_jobs(base_dir: &Path) -> anyhow::Result<Vec<Job>> {
             notify: meta.notify,
             notify_target: meta.notify_target,
             sandbox: meta.sandbox,
+            passbox: meta.passbox,
             prompt_file: Some(path.clone()),
         });
     }
     Ok(jobs)
 }
 
-/// Whether the job that started `task_id` turns the sandbox off. The jobs are read from the main
-/// checkout, which the agent cannot write, so only a merged change can turn it off
+/// The job that started `task_id`, read from the main checkout, which the agent cannot write, so
+/// only a merged change to a job alters what its tasks get
+pub async fn job_for_task(
+    store: &TaskStore,
+    repo: &str,
+    project_dir: &Path,
+    task_id: &str,
+) -> Option<Job> {
+    let states = store.list_job_states(repo).await.ok()?;
+    let job_id = states
+        .into_iter()
+        .find(|s| s.active_task_id.as_deref() == Some(task_id))?
+        .job_id;
+
+    let path = project_dir.join(".orch.yml");
+    let jobs = task::spawn_blocking(move || load_jobs(&path))
+        .await
+        .ok()?
+        .ok()?;
+    jobs.into_iter().find(|j| j.id == job_id)
+}
+
+/// Whether the job that started `task_id` turns the sandbox off
 pub async fn sandbox_off_for(
     store: &TaskStore,
     repo: &str,
     project_dir: &Path,
     task_id: &str,
 ) -> bool {
-    let Ok(states) = store.list_job_states(repo).await else {
-        return false;
-    };
-    let Some(job_id) = states
-        .into_iter()
-        .find(|s| s.active_task_id.as_deref() == Some(task_id))
-        .map(|s| s.job_id)
-    else {
-        return false;
-    };
-
-    let path = project_dir.join(".orch.yml");
-    let Ok(Ok(jobs)) = task::spawn_blocking(move || load_jobs(&path)).await else {
-        return false;
-    };
-
-    jobs.iter()
-        .any(|j| j.id == job_id && j.sandbox == Some(false))
+    job_for_task(store, repo, project_dir, task_id)
+        .await
+        .is_some_and(|j| j.sandbox == Some(false))
 }
 
 /// Save jobs back to the config file, preserving all other keys.
@@ -1068,6 +1081,7 @@ mod tests {
             notify: false,
             notify_target: None,
             sandbox: None,
+            passbox: Vec::new(),
             prompt_file: None,
         }
     }
@@ -1471,6 +1485,32 @@ jobs:
             .unwrap();
         assert_eq!(saved.active_task_id.as_deref(), Some(task.as_str()));
         assert!(sandbox_off_for(&store, "owner/repo", dir.path(), &task).await);
+    }
+
+    #[tokio::test]
+    async fn a_task_finds_its_job_and_the_secrets_it_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs_dir = dir.path().join("prompts/jobs");
+        fs::create_dir_all(&jobs_dir).unwrap();
+        fs::write(
+            jobs_dir.join("close.md"),
+            "---\nid: close\nschedule: '0 8 * * *'\ntitle: Close\npassbox: [mail/pass, bank/pdf]\n---\n\nbody\n",
+        )
+        .unwrap();
+        let store = TaskStore::open_memory().await.unwrap();
+        let mut state = JobState::new("owner/repo", "close");
+        state.active_task_id = Some("internal:1".to_string());
+        store.upsert_job_state(&state).await.unwrap();
+
+        let job = job_for_task(&store, "owner/repo", dir.path(), "internal:1")
+            .await
+            .unwrap();
+        assert_eq!(job.passbox, ["mail/pass", "bank/pdf"]);
+        assert!(
+            job_for_task(&store, "owner/repo", dir.path(), "internal:2")
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]

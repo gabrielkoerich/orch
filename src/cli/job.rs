@@ -116,6 +116,7 @@ pub fn add(
         notify: false,
         notify_target: None,
         sandbox: None,
+        passbox: Vec::new(),
         prompt_file: None,
     };
 

@@ -13,6 +13,7 @@ use crate::engine::agents::shell_single_quote;
 use crate::engine::router::RouteResult;
 use crate::engine::runner::template::render_template_str;
 use crate::github::token;
+use crate::security::passbox_grant::PassboxToken;
 use crate::store::cluster;
 use crate::sys::home;
 use crate::sys::tmux::TmuxManager;
@@ -100,6 +101,8 @@ pub struct AgentInvocation {
     pub branch: String,
     /// Current attempt number (1-indexed)
     pub attempt: u32,
+    /// The grant over the secrets of the job that started the task, set as `PASSBOX_TOKEN`
+    pub passbox_token: Option<PassboxToken>,
 }
 
 impl AgentInvocation {
@@ -456,6 +459,10 @@ pub async fn spawn_in_tmux(tmux: &TmuxManager, inv: &AgentInvocation) -> anyhow:
         env.insert("GH_TOKEN".to_string(), token.clone());
     }
 
+    if let Some(ref token) = inv.passbox_token {
+        env.insert("PASSBOX_TOKEN".to_string(), token.expose().to_string());
+    }
+
     let env_vec: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
 
     let session = tmux
@@ -742,6 +749,7 @@ mod tests {
             sandbox: false,
             main_project_dir: PathBuf::from("/tmp"),
             branch: String::new(),
+            passbox_token: None,
         }
     }
 

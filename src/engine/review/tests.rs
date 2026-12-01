@@ -1103,6 +1103,7 @@ fn test_review_context(agent: &str, model: &str, work_dir: &Path) -> ReviewConte
             sandbox: false,
             main_project_dir: work_dir.to_path_buf(),
             branch: String::new(),
+            passbox_token: None,
         },
         same_agent_fallback: false,
     }

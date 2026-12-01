@@ -24,6 +24,7 @@ use crate::engine::git::cleanup;
 use crate::engine::git::git_ops;
 use crate::engine::git::worktree;
 use crate::engine::tasks::jobs;
+use crate::security::passbox_grant;
 use crate::sys::home;
 
 /// Result of task preparation: everything needed to run an agent session.
@@ -259,11 +260,16 @@ pub async fn prepare_task(
     )
     .await;
 
+    let job = match store {
+        Some(s) => jobs::job_for_task(s, repo, &wt.main_project_dir, task_id).await,
+        None => None,
+    };
     let sandboxed = super::sandbox::enabled(&wt.main_project_dir)
-        && !match store {
-            Some(s) => jobs::sandbox_off_for(s, repo, &wt.main_project_dir, task_id).await,
-            None => false,
-        };
+        && job.as_ref().is_none_or(|j| j.sandbox != Some(false));
+    let passbox_token = match &job {
+        Some(j) if !j.passbox.is_empty() => passbox_grant::token_for(&j.id, &j.passbox).await,
+        _ => None,
+    };
     let shipcheck = agent::Shipcheck::detect(&wt.work_dir).await;
     agent::install_shipcheck_hooks(&wt.work_dir, shipcheck, Path::new("shipcheck")).await;
 
@@ -375,6 +381,7 @@ pub async fn prepare_task(
         sandbox: sandboxed,
         main_project_dir: wt.main_project_dir.clone(),
         branch: wt.branch.clone(),
+        passbox_token,
     };
 
     // Increment attempts counter — must succeed so max_attempts guard cannot be bypassed.
