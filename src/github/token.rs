@@ -4,7 +4,7 @@
 //! Resolution order:
 //! 1. `GH_TOKEN` environment variable
 //! 2. `GITHUB_TOKEN` environment variable
-//! 3. `gh.auth.token` config value
+//! 3. `gh.auth.token` config value, as written, `${NAME}` or `passbox:<name>`
 //! 4. `gh auth token` CLI (via `allow_gh_fallback = true`)
 
 use std::env;
@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::RwLock;
 
-use crate::config;
+use crate::security::secret_ref;
 
 /// Centralized token resolver for GitHub authentication.
 ///
@@ -61,7 +61,7 @@ impl TokenResolver {
             return Ok(Some(t.clone()));
         }
 
-        let token = self.resolve_fresh()?;
+        let token = self.resolve_fresh().await?;
         if let Some(ref t) = token {
             *self.cached.write().await = Some(t.clone());
         }
@@ -76,8 +76,11 @@ impl TokenResolver {
     }
 
     /// Resolve a fresh token: env vars and config first, then the gh CLI.
-    fn resolve_fresh(&self) -> anyhow::Result<Option<String>> {
+    async fn resolve_fresh(&self) -> anyhow::Result<Option<String>> {
         if let Some(t) = Self::resolve_env_token() {
+            return Ok(Some(t));
+        }
+        if let Some(t) = Self::resolve_config_token().await {
             return Ok(Some(t));
         }
 
@@ -90,12 +93,7 @@ impl TokenResolver {
         Ok(None)
     }
 
-    /// Resolve token from environment variables and config.
-    ///
-    /// Checks (in order):
-    /// 1. `GH_TOKEN` env var
-    /// 2. `GITHUB_TOKEN` env var
-    /// 3. `gh.auth.token` config value
+    /// Resolve token from the `GH_TOKEN` and `GITHUB_TOKEN` environment variables, in that order.
     fn resolve_env_token() -> Option<String> {
         if let Ok(t) = env::var("GH_TOKEN")
             && !t.is_empty()
@@ -110,14 +108,18 @@ impl TokenResolver {
             tracing::info!("Resolved GitHub token from GITHUB_TOKEN environment variable");
             return Some(t);
         }
-        // Config-based token (explicit override in ~/.orch/config.yml)
-        if let Ok(t) = config::get("gh.auth.token")
-            && !t.is_empty()
-        {
-            tracing::info!("Resolved GitHub token from gh.auth.token config");
-            return Some(t);
-        }
         None
+    }
+
+    /// Resolve `gh.auth.token`, which holds the token, `${NAME}` or `passbox:<name>`.
+    async fn resolve_config_token() -> Option<String> {
+        // A missing key and a failed reference both fall through to the gh CLI, the failure is logged
+        let t = secret_ref::config_secret("gh.auth.token").await.ok()?;
+        if t.is_empty() {
+            return None;
+        }
+        tracing::info!("Resolved GitHub token from gh.auth.token config");
+        Some(t)
     }
 
     /// Resolve token using `gh auth token` CLI.

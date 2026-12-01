@@ -75,7 +75,7 @@ All runtime configuration lives in `~/.orch/config.yml` (`ORCH_HOME`), unless ov
 | `gh` | `project_status_map` | Mapping for `backlog/in_progress/review/done` option IDs | `{}` |
 | `gh.backoff` | `base_seconds` | Initial backoff duration in seconds | `30` |
 | `gh.backoff` | `max_seconds` | Max backoff duration in seconds | `900` |
-| `gh` | `auth.token` | Explicit Personal Access Token | `""` |
+| `gh` | `auth.token` | Explicit Personal Access Token, or a `${NAME}` or `passbox:<name>` reference | `""` |
 | `channels.discord` | `bot_token` | Discord bot token | `""` |
 | `channels.telegram` | `bot_token` / `chat_id` | Telegram bot credentials | `""` |
 | `channels.slack` | `bot_token` / `channel_id` | Slack bot credentials | `""` |
