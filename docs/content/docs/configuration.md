@@ -138,7 +138,7 @@ These keys hold secrets: `channels.telegram.bot_token`, `channels.discord.bot_to
 | Value | orch reads |
 |---|---|
 | `passbox:<name>` | the first line of that passbox entry, once per daemon start (one Touch ID prompt) |
-| `${NAME}` | the environment variable `NAME`. orch loads `~/.private` at startup, so a variable exported there reaches the service |
+| `${NAME}` | the environment variable `NAME` of the orch process. A service started by launchd or systemd does not see variables exported in a shell profile |
 | anything else | the value as written |
 
 A reference is the whole value: `${NAME}` alone, not inside a longer string. An unset variable or a failed passbox read logs a warning naming the key, and that feature stays off.

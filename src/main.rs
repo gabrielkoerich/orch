@@ -95,34 +95,6 @@ fn ensure_path() {
     }
 }
 
-/// Load `export KEY=VALUE` lines from `~/.private` into the process environment.
-///
-/// Called once at startup so all child processes (router LLM, agent runners)
-/// inherit tokens like KIMI_API_KEY without requiring a shell source.
-fn load_private_env() {
-    let home = env::var("HOME").unwrap_or_default();
-    let path = format!("{home}/.private");
-    let Ok(contents) = fs::read_to_string(&path) else {
-        return;
-    };
-    for line in contents.lines() {
-        let line = line.trim();
-        // Match: export KEY="value" or export KEY=value
-        let Some(rest) = line.strip_prefix("export ") else {
-            continue;
-        };
-        let Some((key, val)) = rest.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let val = val.trim().trim_matches('"');
-        if !key.is_empty() && env::var(key).is_err() {
-            // SAFETY: main calls this before it builds the tokio runtime, so the process has one thread
-            unsafe { env::set_var(key, val) };
-        }
-    }
-}
-
 fn rotate_log_if_needed(path: &Path) {
     let Ok(meta) = fs::metadata(path) else {
         return;
@@ -1224,11 +1196,6 @@ fn main() -> anyhow::Result<()> {
     // that excludes Homebrew, Cargo, npm globals, etc.
     // Env writes must happen before the runtime starts its worker threads.
     ensure_path();
-
-    // Load private environment variables from ~/.private into the process.
-    // This makes tokens (KIMI_API_KEY, etc.) available to all child processes
-    // (router, agents) without requiring the shell to source the file first.
-    load_private_env();
 
     Builder::new_multi_thread()
         .enable_all()

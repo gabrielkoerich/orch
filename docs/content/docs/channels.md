@@ -51,17 +51,18 @@ Add the following to `~/.orch/config.yml`:
 ```yaml
 channels:
   telegram:
-    bot_token: "${TELEGRAM_BOT_TOKEN}"   # required
+    bot_token: "passbox:orch/telegram-bot-token"   # required
     chat_id: "123456789"                  # optional: restrict sends to one chat
     general_topic_id: "1"                # optional: topic ID for the General thread
 ```
 
-Store the token in `~/.private`. orch loads its `export` lines at startup, so the service picks it up:
+Store the token in passbox, which prompts for the value:
 
 ```bash
-echo 'export TELEGRAM_BOT_TOKEN="123456789:ABCDef..."' >> ~/.private
-chmod 600 ~/.private
+passbox add orch/telegram-bot-token
 ```
+
+The key also takes the token as written, or an environment variable as `${NAME}`. See [secrets in the config](@/docs/configuration.md).
 
 ### 4. Config reference
 
@@ -129,19 +130,20 @@ In Discord, enable **Developer Mode** (Settings → Advanced → Developer Mode)
 ```yaml
 channels:
   discord:
-    bot_token: "${DISCORD_BOT_TOKEN}"          # required
+    bot_token: "passbox:orch/discord-bot-token"          # required
     channel_id: "1234567890123456789"           # optional: restrict to one channel
     general_channel_id: "9876543210987654321"   # optional: general channel (global commands)
     shard_id: 0                                 # optional (default: 0)
     shard_count: 1                              # optional (default: 1)
 ```
 
-Store the token in `~/.private`:
+Store the token in passbox, which prompts for the value:
 
 ```bash
-echo 'export DISCORD_BOT_TOKEN="MTI3..."' >> ~/.private
-chmod 600 ~/.private
+passbox add orch/discord-bot-token
 ```
+
+The key also takes the token as written, or an environment variable as `${NAME}`. See [secrets in the config](@/docs/configuration.md).
 
 ### 4. Config reference
 
@@ -162,7 +164,7 @@ channels:
   discord:
     channel_id: "1111222233334444"   # Discord channel ID for this project
     # optional overrides:
-    bot_token: "${DISCORD_BOT_TOKEN}"
+    bot_token: "passbox:orch/discord-bot-token"
     guild_id: "5555666677778888"
 ```
 
@@ -224,16 +226,17 @@ Discord uses standard Markdown bold (`**`) instead of Telegram-style `*`.
 ```yaml
 channels:
   slack:
-    bot_token: "${SLACK_BOT_TOKEN}"        # required (xoxb-...)
+    bot_token: "passbox:orch/slack-bot-token"        # required (xoxb-...)
     channel_id: "C0123456789"               # optional: restrict outgoing to one channel
 ```
 
-Store the token in `~/.private`:
+Store the token in passbox, which prompts for the value:
 
 ```bash
-echo 'export SLACK_BOT_TOKEN="xoxb-..."' >> ~/.private
-chmod 600 ~/.private
+passbox add orch/slack-bot-token
 ```
+
+The key also takes the token as written, or an environment variable as `${NAME}`. See [secrets in the config](@/docs/configuration.md).
 
 ### Config reference
 
@@ -350,7 +353,7 @@ Possible log messages:
 ### Telegram: bot not responding
 
 1. Verify the token with `curl https://api.telegram.org/bot<TOKEN>/getMe`
-2. Make sure `~/.private` exports the token, since orch loads it at startup: `grep TELEGRAM ~/.private`
+2. Check that `channels.telegram.bot_token` resolves: the passbox entry exists (`passbox ls`), and the service log has no warning naming the key
 3. Check `chat_id` format — it must be a numeric string (e.g. `"-100123456789"` for supergroups)
 
 ### Telegram: messages not sent

@@ -56,7 +56,7 @@ orch plan PLAN.md
 
 ## GitHub Authentication
 
-The simplest setup is `gh auth login` — orch picks up the token automatically. No extra config needed.
+The simplest setup is `gh auth login`. orch picks up the token it stored, with no other config.
 
 Tokens are resolved in this order (first match wins):
 
@@ -65,33 +65,17 @@ Tokens are resolved in this order (first match wins):
 3. `gh.auth.token` in `~/.orch/config.yml`
 4. `gh auth token` CLI
 
-### Security: Service Deployments (Homebrew / launchd)
+### Running as a service
 
-When orch runs as a background service (launchd on macOS, the systemd user unit on Linux), it does **not** inherit your shell environment. The service process starts with a minimal environment, so you must pass the token through one of these channels:
+The background service (launchd on macOS, a systemd user unit on Linux) does not inherit your shell's environment, so `GH_TOKEN` set in a shell profile does not reach it. It still runs as your user, so the last step above, `gh auth token`, reads the login `gh auth login` stored. With `gh auth login` done, the service needs nothing else.
 
-**Option A — `~/.private` file** (recommended for local installs):
+To give the service a different token, set `gh.auth.token` in `~/.orch/config.yml`. It holds the token itself, in plain text.
 
-```bash
-# Create ~/.private with mode 600
-echo 'export GH_TOKEN="ghp_xxxxxxxxxxxxxxxxxxxx"' >> ~/.private
-chmod 600 ~/.private
-```
+Do not put the token in the service's plist. `brew services` writes `~/Library/LaunchAgents/sh.brew.orch.plist` again on every restart and upgrade, so an edit there does not last.
 
-At startup orch loads the `export KEY=VALUE` lines of `~/.private` into its environment, if the file exists.
+### Where the token goes
 
-**Option B — launchd `EnvironmentVariables`** in the plist (for system-wide installs):
-
-```xml
-<key>EnvironmentVariables</key>
-<dict>
-  <key>GH_TOKEN</key>
-  <string>ghp_xxxxxxxxxxxxxxxxxxxx</string>
-</dict>
-```
-
-Edit your plist with `sudo launchctl edit <label>` or update it via the Homebrew formula.
-
-> **Security guarantee:** Orch never embeds `GH_TOKEN` in runner scripts on disk. Tokens are injected into the tmux session environment at spawn time (via `tmux set-environment`) and live only in process memory, not in `~/.orch/state/` artifacts.
+orch writes no token into the runner scripts or other files under `~/.orch/state/`. It passes `GH_TOKEN` to an agent's tmux session as `tmux new-session -e GH_TOKEN=...`, so the token reaches the agent's environment from its first command. The cost is that the token appears in the arguments of that short-lived `tmux` command, where another process running as your user could read it with `ps`. Setting it with `tmux set-environment` after the session starts avoids that, but needs a second window, and orch's session monitoring watches the first one (#2903 was reverted for that reason). orch also clears `GH_TOKEN` from the tmux server's global environment.
 
 ## Files
 

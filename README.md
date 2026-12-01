@@ -80,26 +80,11 @@ Tokens are resolved in this order (first match wins):
 3. `gh.auth.token` in `~/.orch/config.yml`
 4. `gh auth token` CLI
 
-### Security: Service Deployments (Homebrew / launchd)
+### Running as a service
 
-When running as a background service (e.g., `brew services start orch`), the service process does **not** inherit your shell environment. Pass the token securely:
+The background service (`brew services`, or a systemd user unit) does not inherit your shell's environment, but it runs as your user, so `gh auth token` reads the login from `gh auth login` and the service needs nothing else. To give it a different token, set `gh.auth.token` in `~/.orch/config.yml`. See [Getting started](https://orch.gabrielkoerich.com/docs/getting-started/#github-authentication).
 
-**Option A — `~/.private` file**, loaded by orch at startup:
-```bash
-# ~/.private  (chmod 600)
-export GH_TOKEN="ghp_xxxxxxxxxxxxxxxxxxxx"
-```
-
-**Option B — launchd `EnvironmentVariables`** in the plist:
-```xml
-<key>EnvironmentVariables</key>
-<dict>
-  <key>GH_TOKEN</key>
-  <string>ghp_xxxxxxxxxxxxxxxxxxxx</string>
-</dict>
-```
-
-> **Important:** Orch never writes `GH_TOKEN` into runner scripts on disk. Tokens are injected into the tmux session environment at spawn time and exist only in process memory.
+orch writes no token into runner scripts on disk. It passes `GH_TOKEN` to an agent's tmux session with `tmux new-session -e`, so the token is briefly in that command's arguments.
 
 ### GitHub App (optional)
 
