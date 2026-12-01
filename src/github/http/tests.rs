@@ -192,6 +192,59 @@ fn parse_classic_required_status_checks_empty_when_unprotected() {
 }
 
 #[test]
+fn parse_classic_required_status_checks_treats_zero_app_id_as_any_app() {
+    let value = serde_json::json!({
+        "required_status_checks": {
+            "checks": [{ "context": "ci/test", "app_id": 0 }]
+        }
+    });
+    assert_eq!(
+        parse_classic_required_status_checks(&value),
+        vec![RequiredStatusCheck {
+            context: "ci/test".to_string(),
+            integration_id: None,
+        }]
+    );
+}
+
+#[test]
+fn parse_classic_required_status_checks_skips_a_check_without_context() {
+    let value = serde_json::json!({
+        "required_status_checks": {
+            "contexts": ["lint"],
+            "checks": [
+                { "app_id": 42 },
+                { "context": "ci/test", "app_id": 7 }
+            ]
+        }
+    });
+    assert_eq!(
+        parse_classic_required_status_checks(&value),
+        vec![RequiredStatusCheck {
+            context: "ci/test".to_string(),
+            integration_id: Some(7),
+        }]
+    );
+}
+
+#[test]
+fn parse_classic_required_status_checks_falls_back_when_no_check_has_context() {
+    let value = serde_json::json!({
+        "required_status_checks": {
+            "contexts": ["lint"],
+            "checks": [{ "app_id": 42 }]
+        }
+    });
+    assert_eq!(
+        parse_classic_required_status_checks(&value),
+        vec![RequiredStatusCheck {
+            context: "lint".to_string(),
+            integration_id: None,
+        }]
+    );
+}
+
+#[test]
 fn parse_ruleset_required_status_checks_reads_integration_id() {
     let rules = vec![
         serde_json::json!({ "type": "pull_request" }),
@@ -233,6 +286,41 @@ fn parse_ruleset_required_status_checks_treats_zero_integration_id_as_any_app() 
         vec![RequiredStatusCheck {
             context: "ci/test".to_string(),
             integration_id: None,
+        }]
+    );
+}
+
+#[test]
+fn parse_ruleset_required_status_checks_reads_checks_at_the_rule_root() {
+    let rules = vec![serde_json::json!({
+        "type": "required_status_checks",
+        "required_status_checks": [{ "context": "lint", "integration_id": 9 }]
+    })];
+    assert_eq!(
+        parse_ruleset_required_status_checks(&rules),
+        vec![RequiredStatusCheck {
+            context: "lint".to_string(),
+            integration_id: Some(9),
+        }]
+    );
+}
+
+#[test]
+fn parse_ruleset_required_status_checks_skips_a_check_without_context() {
+    let rules = vec![serde_json::json!({
+        "type": "required_status_checks",
+        "parameters": {
+            "required_status_checks": [
+                { "integration_id": 42 },
+                { "context": "ci/test", "integration_id": 7 }
+            ]
+        }
+    })];
+    assert_eq!(
+        parse_ruleset_required_status_checks(&rules),
+        vec![RequiredStatusCheck {
+            context: "ci/test".to_string(),
+            integration_id: Some(7),
         }]
     );
 }

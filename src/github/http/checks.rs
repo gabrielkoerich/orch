@@ -625,8 +625,10 @@ pub(super) fn parse_classic_required_status_checks(
         .pointer("/required_status_checks/checks")
         .and_then(|v| v.as_array())
     {
-        let parsed: Vec<RequiredStatusCheck> =
-            checks.iter().filter_map(parse_classic_check).collect();
+        let parsed: Vec<RequiredStatusCheck> = checks
+            .iter()
+            .filter_map(|check| parse_required_check(check, "app_id"))
+            .collect();
         if !parsed.is_empty() {
             return parsed;
         }
@@ -649,10 +651,10 @@ pub(super) fn parse_classic_required_status_checks(
         .unwrap_or_default()
 }
 
-fn parse_classic_check(check: &serde_json::Value) -> Option<RequiredStatusCheck> {
+fn parse_required_check(check: &serde_json::Value, id_field: &str) -> Option<RequiredStatusCheck> {
     let context = check.get("context")?.as_str()?.to_string();
     let integration_id = check
-        .get("app_id")
+        .get(id_field)
         .and_then(serde_json::Value::as_i64)
         .filter(|&id| id > 0);
     Some(RequiredStatusCheck {
@@ -678,17 +680,9 @@ pub(super) fn parse_ruleset_required_status_checks(
             continue;
         };
         for check in checks {
-            let Some(context) = check.get("context").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let integration_id = check
-                .get("integration_id")
-                .and_then(serde_json::Value::as_i64)
-                .filter(|&id| id > 0);
-            out.push(RequiredStatusCheck {
-                context: context.to_string(),
-                integration_id,
-            });
+            if let Some(parsed) = parse_required_check(check, "integration_id") {
+                out.push(parsed);
+            }
         }
     }
     out

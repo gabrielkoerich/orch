@@ -215,13 +215,20 @@ pub async fn stats(session_id: &str) -> anyhow::Result<()> {
 }
 
 fn format_number(n: i64) -> String {
-    let s = n.to_string();
-    let mut result = String::new();
-    for (count, c) in s.chars().rev().enumerate() {
-        if count > 0 && count % 3 == 0 {
-            result.push(',');
-        }
-        result.push(c);
+    super::format_thousands(&n.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_number_groups_digits_from_the_right() {
+        assert_eq!(format_number(0), "0");
+        assert_eq!(format_number(999), "999");
+        assert_eq!(format_number(1_000), "1,000");
+        assert_eq!(format_number(1_234_567), "1,234,567");
+        assert_eq!(format_number(-1_234), "-1,234");
+        assert_eq!(format_number(-123_456), "-,123,456");
     }
-    result.chars().rev().collect()
 }
