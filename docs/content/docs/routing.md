@@ -122,3 +122,7 @@ The router performs a pre-emptive routability check before attempting to invoke 
 - When `router.weighted_round_robin` is enabled, an additional weight-based threshold is applied after the degraded check. Agents whose routing weight has decayed below this threshold are skipped proactively to avoid sending work to recently rate-limited agents. This weight-based exclusion only layers on top of existing cooldown/degraded logic and does not replace it.
 
 The threshold is fixed at `0.3`. No config key changes it.
+
+## Cooldown after routing
+
+Routing and dispatch run on different ticks. If the stored agent or model goes on cooldown in between, dispatch clears that route and sends the task back to `new`. The next routing pass calls `available_agents_for_complexity()` and picks from agents that are free. An `agent:` label or `retry --agent` pin stays in `routed` and waits for that agent. There is no per-task timer: the cooldown store is the only source of truth. When every agent is cooled, `AllAgentsCooledError` keeps the task in `new` and retries on the next tick.

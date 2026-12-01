@@ -8,7 +8,7 @@ use crate::config;
 use crate::cooldown::{is_agent_in_cooldown, is_model_in_cooldown};
 use crate::engine;
 use crate::engine::router::config as router_config;
-use crate::engine::router::{RouteResultError, Router, get_route_result};
+use crate::engine::router::{RouteResult, RouteResultError, Router, get_route_result};
 use crate::engine::runner::{NoProjectDir, TaskRunner, WeightSignal};
 use crate::engine::tasks;
 use crate::engine::tasks::dependencies;
@@ -31,6 +31,8 @@ use std::time::Duration;
 use std::time::Instant;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time;
+
+const COOLED_PIN_WAIT_PREFIX: &str = "waiting for cooled ";
 
 /// Phase 3b of tick: spawn agents for all status:routed tasks up to the parallel limit.
 #[derive(Debug, Clone, Copy)]
@@ -239,11 +241,8 @@ async fn dispatch_tasks_for_repo(
             }
         };
 
-        // Re-check the assigned agent/model against the cooldown store: routing and
-        // dispatch are decoupled by ticks, and a failure recorded after this task was
-        // routed but before it dispatched would otherwise burn a full run on an
-        // already-cooled agent/model. Leave the task in Routed so the next tick's
-        // dispatch pass re-evaluates it — no new per-task defer state (see #3243).
+        // A cooldown after routing would burn a run (#3599). An unpinned task goes
+        // back to New so the next route pass picks a live agent (#4203), a label pin waits
         if let Some(route) = route_result.as_ref() {
             let agent_cooled = is_agent_in_cooldown(&route.agent);
             let model_cooled = route
@@ -251,12 +250,11 @@ async fn dispatch_tasks_for_repo(
                 .as_deref()
                 .is_some_and(|model| is_model_in_cooldown(&route.agent, model));
             if agent_cooled || model_cooled {
-                tracing::warn!(
-                    task_id,
-                    agent = route.agent,
-                    model = route.model.as_deref().unwrap_or(""),
-                    "routed agent/model entered cooldown after routing — deferring dispatch to next tick"
-                );
+                if route_is_pinned(&route.reason) {
+                    log_pinned_cooled_wait(store, repo, &task_id, route).await;
+                } else {
+                    reset_cooled_route_to_new(task_manager, &task.id, route).await;
+                }
                 continue; // dispatch_guard drops here, removing the key
             }
         }
@@ -520,6 +518,87 @@ pub(super) fn skips_agent(labels: &[String]) -> bool {
     labels
         .iter()
         .any(|label| label == "no-agent" || label == "owner:human")
+}
+
+/// True when the stored route came from an `agent:` label or `retry --agent`
+pub(super) fn route_is_pinned(reason: &str) -> bool {
+    reason.starts_with("label agent:") || reason.starts_with("forced via retry --agent")
+}
+
+async fn log_pinned_cooled_wait(store: &TaskStore, repo: &str, task_id: &str, route: &RouteResult) {
+    let wait_msg = format!(
+        "{COOLED_PIN_WAIT_PREFIX}{}:{} (label pin)",
+        route.agent,
+        route.model.as_deref().unwrap_or("")
+    );
+    let already_logged = match store.resolve_id_by_external(repo, task_id).await {
+        Ok(Some(id)) => match store.get(id).await {
+            Ok(task) => {
+                let already = task.last_error.starts_with(COOLED_PIN_WAIT_PREFIX);
+                if !already
+                    && let Err(e) = store
+                        .set_fields_silent(id, &[("last_error", serde_json::json!(wait_msg))])
+                        .await
+                {
+                    tracing::debug!(
+                        task_id,
+                        error = %e,
+                        "failed to record cooled label-pin wait"
+                    );
+                }
+                already
+            }
+            Err(_) => false,
+        },
+        _ => false,
+    };
+    if already_logged {
+        tracing::debug!(
+            task_id,
+            agent = %route.agent,
+            model = route.model.as_deref().unwrap_or(""),
+            "routed agent/model entered cooldown after routing — label pin, waiting"
+        );
+    } else {
+        tracing::warn!(
+            task_id,
+            agent = %route.agent,
+            model = route.model.as_deref().unwrap_or(""),
+            "routed agent/model entered cooldown after routing — label pin, waiting until cooldown ends"
+        );
+    }
+}
+
+async fn reset_cooled_route_to_new(
+    task_manager: &TaskManager,
+    task_id: &ExternalId,
+    route: &RouteResult,
+) {
+    tracing::info!(
+        task_id = %task_id.0,
+        agent = %route.agent,
+        model = route.model.as_deref().unwrap_or(""),
+        "routed agent/model entered cooldown after routing — resetting to new for re-route"
+    );
+    if let Err(e) = task_manager
+        .update_task_status_and_result(
+            task_id,
+            Status::New,
+            &[
+                ("agent", serde_json::json!(null)),
+                ("model", serde_json::json!(null)),
+                ("route_reason", serde_json::json!("")),
+                ("agent_profile", serde_json::json!("")),
+            ],
+        )
+        .await
+    {
+        tracing::error!(
+            task_id = %task_id.0,
+            error = %e,
+            "failed to reset cooled route to new"
+        );
+    }
 }
 
 /// Filter routed tasks down to those belonging to a repo outside `active_repos`,
