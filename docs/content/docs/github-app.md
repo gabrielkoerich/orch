@@ -11,7 +11,7 @@ group = "Integrations"
 A GitHub App is optional. Without one, orch reviews with an `## Automated Review` comment and polls GitHub every 45 seconds. With one:
 
 - **Reviews** are real `APPROVE` or `REQUEST_CHANGES` reviews from the App's bot account, with each issue on a changed line as an inline comment, and an `orch/review` check run. See [Review Agent](@/docs/review-agent.md).
-- **Events** reach orch as soon as GitHub sends them, through a relay, so orch syncs at once instead of on the next poll.
+- **Events** reach orch as soon as GitHub sends them, through a relay. orch reads the one item each event names, and the full read of every project drops to a slower reconciliation pass.
 
 The App only reviews. Every other call (pushes, pull requests, comments, labels, reads) uses your `gh` token, and you stay the author of the pull requests. GitHub refuses a review from a pull request's author, so the App must never open the pull requests it reviews.
 
@@ -141,12 +141,39 @@ The relay is [orch-relay](https://github.com/gabrielkoerich/orch-relay): one Clo
 
 ### What orch does with events
 
-orch opens a websocket to `<url>/ws` with the token and keeps a cursor, so it resumes where it stopped after a restart. On each event:
+orch opens a websocket to `<url>/ws` with the token and keeps a cursor, so it resumes where it stopped after a restart. The log shows `relay stream connected` when the stream is up.
+
+An event is a hint. orch never uses the payload as data: it reads the item the event names from GitHub, through the endpoint for that item, and runs the step the sync runs for it. The trusted-author and duplicate-title checks apply as on the sync. Only the cluster leader acts on events, as it is the only node that syncs. After the step, the tick runs at once, so routing, dispatch, the CI gate and merges see the change.
 
 | Event | orch |
 |---|---|
-| Any event | Starts a sync at once, for every project |
-| `issues` `closed` | Also releases tasks waiting on that issue, since a merged orch PR closes its issue |
-| A gap (the relay dropped events orch never read) | Syncs every project |
+| `issues` opened, edited, reopened, labeled, unlabeled and other actions | Reads that issue alone and upserts it through ingest |
+| `issues` closed | Releases tasks waiting on that issue, since a merged orch PR closes its issue, then syncs that one repository |
+| `issues` deleted, transferred | Syncs that one repository |
+| `issue_comment` | Runs the mention and slash-command scan of that repository, from its mention cursor |
+| `pull_request`, `pull_request_review`, `pull_request_review_comment`, `pull_request_review_thread` | Reads that PR and runs the merge check and the review step for the task that owns it |
+| `check_run`, `check_suite`, `workflow_run` (`completed`) | The same for each PR the check lists. A check with no PR only wakes the tick. Other actions are ignored |
+| `push` to the default branch | The merge check and the review step for every task with a PR in that repository, since they may be behind. A push to another branch only wakes the tick |
+| Any other event | Syncs that one repository |
+| A truncated event (payload over 1 MB) | The event and repository still say where to look: `issues` reads the open issues of the repository, `issue_comment` and `push` act as above, the rest sync that one repository |
 
-Polling stays on every 45 seconds as the fallback, so a relay that is down delays events but loses nothing. The log shows `relay stream connected` when the stream is up.
+An event that names no number syncs that one repository. An event and the sync never run for the same project at once.
+
+### Reconciliation
+
+With `gh.app.id`, a private key and `relay.url` all set, the full sync of every project runs every `engine.reconcile_interval` (600 seconds) while the relay is connected. It catches what no event announced. The schedule:
+
+| State | Full sync |
+|---|---|
+| Relay connected | Once on connect, then every `engine.reconcile_interval` |
+| Relay disconnects | Once at once, then every `engine.sync_interval` until it connects again |
+| Relay reports a gap (it dropped events orch never read) | Once at once |
+| A node becomes the cluster leader | Once at once |
+| No App or no relay | Every `engine.sync_interval`, and each relay event starts a full sync, as before |
+
+The tick (routing, dispatch, recovery, merges of approved tasks) keeps `engine.tick_interval` in every state.
+
+Costs:
+
+- A change that sends no event, or whose event is lost, is seen at the next reconciliation pass, up to `engine.reconcile_interval` later. The App has no event for blocked-by links between issues, so a dependency change waits for that pass.
+- More paths reach ingest and the review step, so both must stay safe to run twice for the same item.

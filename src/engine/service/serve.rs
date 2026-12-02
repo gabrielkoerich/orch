@@ -43,11 +43,13 @@ use crate::channels::notification;
 use crate::channels::notification::TaskNotification;
 use crate::channels::transport;
 use crate::cooldown as engine_cooldown;
+use crate::engine::service::schedule::{Reaction, SyncSchedule};
 use crate::engine::tasks::events;
 use crate::engine::{
     EngineConfig, EngineRef, ProjectEngine, RATE_LIMITED_UNTIL_KEY, Shared,
-    format_rate_limited_until, hosted_repos, reset_orphaned_reviews, spawn_sync_pass,
-    start_relay_client, subscribers, sync_cluster_projects, sync_project_engines, tick,
+    format_rate_limited_until, hosted_repos, reset_orphaned_reviews, spawn_relay_item,
+    spawn_sync_pass, start_relay_client, subscribers, sync_cluster_projects, sync_project_engines,
+    tick,
 };
 use crate::github::app;
 use crate::security::secret_ref;
@@ -144,6 +146,25 @@ pub(crate) fn resize_dispatch_pool(semaphore: &Semaphore, in_force: usize, targe
 /// long-lived websockets and the webhook listener binds its port once.
 pub(crate) const RESTART_ONLY_KEYS: [&str; 3] = ["channels", "webhook", "relay"];
 
+/// Feeds the weight signals from this iteration's runs to the router
+async fn drain_weight_signals(router: &RwLock<Router>, weight_rx: &mut Receiver<WeightSignal>) {
+    while let Ok(signal) = weight_rx.try_recv() {
+        let mut rw = router.write().await;
+        match signal {
+            WeightSignal::RateLimited { ref agent } => {
+                rw.record_rate_limit(agent);
+            }
+            WeightSignal::Success { ref agent } => {
+                rw.record_success(agent);
+            }
+            WeightSignal::Failed { .. }
+            | WeightSignal::Rerouted
+            | WeightSignal::Blocked
+            | WeightSignal::None => {}
+        }
+    }
+}
+
 /// Read the restart-only subtrees so a later reload can tell they changed.
 fn restart_only_snapshot() -> Vec<Option<String>> {
     RESTART_ONLY_KEYS
@@ -187,6 +208,7 @@ fn log_engine_config_changes(old: &EngineConfig, new: &EngineConfig) {
     log_changed!(
         "engine.tick_interval" => tick_interval,
         "engine.sync_interval" => sync_interval,
+        "engine.reconcile_interval" => reconcile_interval,
         "engine.webhook_health_check_interval" => webhook_health_check_interval,
         "engine.max_parallel" => max_parallel,
         "engine.stuck_timeout" => stuck_timeout,
@@ -1062,7 +1084,11 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
         );
     }
 
-    start_relay_client(&store, &webhook_notify);
+    // The sender stays here, so the receiver never closes when the relay is off
+    let (relay_tx, mut relay_rx) = mpsc::unbounded_channel();
+    let relay_items = start_relay_client(&store, &relay_tx);
+    // Woken when a relay event's item was handled, to run the tick at once
+    let item_tick = Arc::new(Notify::new());
     app::start_loader();
 
     // Agent router (selects agent + model per task) - shared across projects.
@@ -1117,8 +1143,10 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
     // Subscribe to config file changes for hot reload
     let mut config_rx = config::subscribe();
 
-    // Track sync interval
-    let mut last_sync = Instant::now();
+    // When the full sync of every project runs
+    let mut schedule = SyncSchedule::new(relay_items, Instant::now());
+    // A node that becomes leader runs one full sync
+    let mut was_leader = false;
 
     // Track upgrade check interval
     let mut last_upgrade_check: Option<Instant> = None;
@@ -1420,27 +1448,21 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
 
                 // Drain pending weight signals after tick processing so the router
                 // learns from outcomes produced by this iteration's task dispatches.
-                while let Ok(signal) = weight_rx.try_recv() {
-                    let mut rw = router.write().await;
-                    match signal {
-                        WeightSignal::RateLimited { ref agent } => {
-                            rw.record_rate_limit(agent);
-                        }
-                        WeightSignal::Success { ref agent } => {
-                            rw.record_success(agent);
-                        }
-                        WeightSignal::Failed { .. }
-                        | WeightSignal::Rerouted
-                        | WeightSignal::Blocked
-                        | WeightSignal::None => {}
-                    }
-                }
+                drain_weight_signals(&router, &mut weight_rx).await;
 
                 // Periodic sync (less frequent) — spawned as a background task so it
                 // cannot block the main tick loop. A stalled sync (hung HTTP call, slow
                 // DB query, lock contention) previously parked all tokio workers for 12+
                 // minutes because it ran inline. See issue #2574.
-                if last_sync.elapsed() >= config.sync_interval {
+                if clustered {
+                    let leader = store.is_leader();
+                    if leader && !was_leader {
+                        schedule.force();
+                    }
+                    was_leader = leader;
+                }
+
+                if schedule.due(&config, Instant::now()) {
                     if sync_in_progress.compare_exchange(
                         false,
                         true,
@@ -1455,15 +1477,14 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                             &dispatching,
                             &auto_merge_in_flight,
                             &sync_in_progress,
-                            "periodic",
+                            if schedule.reconciling() { "reconcile" } else { "periodic" },
                         );
+                        // Records sync *schedule* time (not completion). This prevents
+                        // re-entering the sync branch every tick while one is in flight
+                        schedule.ran(Instant::now());
                     } else {
                         tracing::debug!("sync tick still in progress, skipping");
                     }
-                    // Records sync *schedule* time (not completion). This prevents
-                    // re-entering the sync branch every tick while one is in flight.
-                    // The sync_in_progress guard handles actual concurrency control.
-                    last_sync = Instant::now();
                 }
 
                 // Periodic webhook health check
@@ -1541,6 +1562,63 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                     Ordering::Relaxed,
                 );
             }
+            Some(signal) = relay_rx.recv() => {
+                match schedule.on_signal(signal) {
+                    Reaction::None => {
+                        // A connect, disconnect or gap asks for a full sync, run it now
+                        if schedule.due(&config, Instant::now()) {
+                            interval.reset_immediately();
+                        }
+                    }
+                    Reaction::Wake => webhook_notify.notify_one(),
+                    Reaction::Item(event) => {
+                        let engine = project_engines
+                            .iter()
+                            .find(|e| e.repo.eq_ignore_ascii_case(&event.repo));
+                        // Only the leader reads GitHub, the same as for the sync
+                        if !store.is_leader() {
+                            tracing::debug!(repo = %event.repo, "not the leader, relay event left to the leader");
+                        } else if let Some(remaining) = GhHttp::is_rate_limited() {
+                            tracing::warn!(remaining_secs = remaining.as_secs(), repo = %event.repo, "GitHub API rate-limited, relay event left to the reconciliation pass");
+                        } else if engine_cooldown::is_github_circuit_open() {
+                            tracing::warn!(repo = %event.repo, "GitHub 5xx circuit open, relay event left to the reconciliation pass");
+                        } else if let Some(engine) = engine {
+                            spawn_relay_item(
+                                engine,
+                                event,
+                                &tmux,
+                                &config,
+                                &router,
+                                &dispatching,
+                                &auto_merge_in_flight,
+                                &item_tick,
+                            );
+                        } else {
+                            tracing::debug!(repo = %event.repo, "relay event for a repository orch does not manage");
+                        }
+                    }
+                }
+            }
+            // A relay event's item was handled, so run the tick for it without a full sync
+            () = item_tick.notified() => {
+                if GhHttp::is_rate_limited().is_none() {
+                    tick::tick_all(
+                        &project_engines,
+                        &tmux,
+                        &capture_for_tick,
+                        &semaphore,
+                        &config,
+                        &router,
+                        &weight_tx,
+                        &dispatching,
+                        Some(&transport),
+                        &active_repos,
+                        &auto_merge_in_flight,
+                    ).await;
+                    drain_weight_signals(&router, &mut weight_rx).await;
+                }
+                interval.reset();
+            }
             // Webhook events trigger an immediate tick (bypass polling interval)
             () = webhook_notify.notified() => {
                 if let Some(remaining) = GhHttp::is_rate_limited() {
@@ -1566,21 +1644,7 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                     ).await;
 
                 // Drain pending weight signals after webhook-triggered tick processing.
-                while let Ok(signal) = weight_rx.try_recv() {
-                    let mut rw = router.write().await;
-                    match signal {
-                        WeightSignal::RateLimited { ref agent } => {
-                            rw.record_rate_limit(agent);
-                        }
-                        WeightSignal::Success { ref agent } => {
-                            rw.record_success(agent);
-                        }
-                        WeightSignal::Failed { .. }
-                        | WeightSignal::Rerouted
-                        | WeightSignal::Blocked
-                        | WeightSignal::None => {}
-                    }
-                }
+                drain_weight_signals(&router, &mut weight_rx).await;
 
                 // Also attempt to run an immediate sync (ingest/cleanup) in the
                 // background so webhook-driven events (e.g. new issues) are
@@ -1604,7 +1668,7 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                         "webhook",
                     );
                     // Record schedule time so periodic sync doesn't immediately re-run.
-                    last_sync = Instant::now();
+                    schedule.ran(Instant::now());
                 } else {
                     tracing::debug!("sync tick still in progress, skipping webhook-triggered immediate sync");
                 }

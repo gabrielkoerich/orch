@@ -5,6 +5,7 @@ pub(crate) mod cluster_projects;
 pub mod control;
 pub(super) mod registry;
 pub mod relay;
+pub(crate) mod schedule;
 pub(super) mod serve;
 pub(crate) mod shutdown;
 pub(super) mod startup;
