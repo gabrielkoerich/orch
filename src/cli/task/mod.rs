@@ -20,7 +20,7 @@ use crate::cli::task::tree::render_forest;
 use crate::cli::task::tree::render_single_tree;
 use crate::config;
 use crate::engine;
-use crate::engine::agents::truncate_at_char_boundary;
+use crate::engine::agents::truncate_str;
 use crate::engine::git::cleanup;
 use crate::engine::router::Router;
 use crate::engine::router::get_route_result;
@@ -101,8 +101,7 @@ fn review_attempt_line(activity: &store::TaskActivity) -> String {
 
 fn truncate_err(err: &str, max: usize) -> String {
     if err.len() > max {
-        let end = truncate_at_char_boundary(err, max);
-        format!("{}...", &err[..end])
+        format!("{}...", truncate_str(err, max))
     } else {
         err.to_string()
     }

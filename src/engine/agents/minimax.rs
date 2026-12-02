@@ -19,10 +19,7 @@ use std::fmt::Debug;
 use std::fmt::Formatter;
 
 use super::claude::ClaudeRunner;
-use super::{
-    AgentError, AgentRunner, ParsedResponse, PermissionRules, StreamEvent,
-    truncate_at_char_boundary,
-};
+use super::{AgentError, AgentRunner, ParsedResponse, PermissionRules, StreamEvent, truncate_str};
 use crate::engine::agents::parser::AgentResponse;
 
 fn assistant_messages(raw: &str) -> impl Iterator<Item = serde_json::Value> + '_ {
@@ -194,10 +191,7 @@ impl AgentRunner for MiniMaxClaudeRunner {
 
         let response = AgentResponse {
             status,
-            summary: {
-                let end = truncate_at_char_boundary(&summary, 500);
-                summary[..end].to_string()
-            },
+            summary: truncate_str(&summary, 500).to_string(),
             accomplished: vec![],
             remaining: vec![],
             files: vec![],
