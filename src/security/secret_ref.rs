@@ -63,7 +63,20 @@ fn env_name(value: &str) -> Option<&str> {
     valid.then_some(name)
 }
 
-fn resolve_with(passbox: &str, op: &str, value: &str) -> anyhow::Result<String> {
+/// What kind of reference a value is, for errors that must name it without the value, None for a plain value
+pub fn kind(value: &str) -> Option<&'static str> {
+    if value.starts_with("passbox:") {
+        Some("passbox reference")
+    } else if value.starts_with("op://") {
+        Some("1Password reference")
+    } else if env_name(value).is_some() {
+        Some("environment variable reference")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn resolve_with(passbox: &str, op: &str, value: &str) -> anyhow::Result<String> {
     if let Some(name) = value.strip_prefix("passbox:") {
         return read_passbox(passbox, name);
     }
