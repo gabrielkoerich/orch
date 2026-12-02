@@ -1859,6 +1859,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "thiserror 2.0.18",
+ "tmux-sessions",
  "tokio",
  "tokio-test",
  "tokio-tungstenite",
@@ -3079,6 +3080,15 @@ name = "tinyvec_macros"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
+
+[[package]]
+name = "tmux-sessions"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ca04f554147de77627e9ae5dc5b27f2811a31b0c040f6954517071d8a684dad"
+dependencies = [
+ "tokio",
+]
 
 [[package]]
 name = "tokio"
