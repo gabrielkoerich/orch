@@ -43,6 +43,7 @@ pub use storage::RaftStore;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::sync::watch;
+use tokio::task;
 use tokio::time;
 use tokio::time::Instant;
 use version::{Version, Versions};
@@ -65,7 +66,8 @@ pub fn enabled() -> bool {
 /// Start this machine's node from the `cluster:` section and the tailnet. A learner keeps asking
 /// the cluster to add it until a member proves the secret and takes it
 pub async fn start(store: &TaskStore, raft_db: &Path) -> anyhow::Result<Node> {
-    let cfg = config::ClusterConfig::load()?
+    let cfg = task::spawn_blocking(config::ClusterConfig::load)
+        .await??
         .ok_or_else(|| anyhow::anyhow!("no cluster.secret in the config"))?;
     let tailnet = discovery::status().await?;
     let plan = config::plan(&cfg, &tailnet)?;

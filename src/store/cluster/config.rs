@@ -3,11 +3,13 @@
 use super::discovery::Tailnet;
 use super::{NodeId, discovery};
 use crate::config;
+use crate::security::secret_ref;
 use std::collections::BTreeMap;
+use std::fmt;
 
 pub const DEFAULT_PORT: u16 = 7420;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClusterConfig {
     pub secret: String,
     pub port: u16,
@@ -19,15 +21,44 @@ pub struct ClusterConfig {
     pub auto_upgrade: bool,
 }
 
+impl fmt::Debug for ClusterConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClusterConfig")
+            .field("secret", &"<redacted>")
+            .field("port", &self.port)
+            .field("voters", &self.voters)
+            .field("witness", &self.witness)
+            .field("auto_upgrade", &self.auto_upgrade)
+            .finish()
+    }
+}
+
 impl ClusterConfig {
-    /// None without a `cluster.secret`, which keeps orch on one machine
+    /// None without a `cluster.secret`, which keeps orch on one machine. Blocking, a secret
+    /// reference waits on passbox or 1Password, so call it from `spawn_blocking`
     pub fn load() -> anyhow::Result<Option<Self>> {
-        let Ok(secret) = config::get("cluster.secret") else {
+        Self::load_with(secret_ref::resolve)
+    }
+
+    fn load_with(
+        resolve: impl FnOnce(&str) -> anyhow::Result<String>,
+    ) -> anyhow::Result<Option<Self>> {
+        let Ok(raw) = config::get("cluster.secret") else {
             return Ok(None);
         };
-        if secret.is_empty() {
+        if raw.is_empty() {
             return Ok(None);
         }
+
+        // An unreadable reference stops the cluster, its text must never become the secret
+        let secret = resolve(&raw).map_err(|e| match secret_ref::kind(&raw) {
+            Some(kind) => e.context(format!("cluster.secret: could not read the {kind}")),
+            None => e.context("cluster.secret: could not read the value"),
+        })?;
+        anyhow::ensure!(
+            !secret.is_empty(),
+            "cluster.secret resolved to an empty value"
+        );
 
         let port = match config::get("cluster.port") {
             Ok(p) => p.parse()?,
@@ -108,6 +139,97 @@ pub fn plan(cfg: &ClusterConfig, tailnet: &Tailnet) -> anyhow::Result<Plan> {
 mod tests {
     use super::*;
     use crate::store::cluster::discovery::Host;
+    use std::env;
+    use std::fs;
+    use tempfile::TempDir;
+
+    /// A home whose config holds `secret` as `cluster.secret`, or no cluster section for None
+    fn home_with(secret: Option<&str>) -> TempDir {
+        let home = tempfile::tempdir().unwrap();
+        let yaml = secret.map_or_else(
+            || "engine:\n  tick_interval: 10\n".to_string(),
+            |s| format!("cluster:\n  secret: '{s}'\n  voters: [node-a]\n"),
+        );
+        fs::write(home.path().join("config.yml"), yaml).unwrap();
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::set_var("ORCH_HOME", home.path()) };
+        home
+    }
+
+    fn load_in(
+        secret: Option<&str>,
+        resolve: impl FnOnce(&str) -> anyhow::Result<String>,
+    ) -> anyhow::Result<Option<ClusterConfig>> {
+        let _home = home_with(secret);
+        let got = ClusterConfig::load_with(resolve);
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::remove_var("ORCH_HOME") };
+        got
+    }
+
+    fn real(value: &str) -> anyhow::Result<String> {
+        secret_ref::resolve_with("/nonexistent", "/nonexistent", value)
+    }
+
+    #[test]
+    #[serial_test::serial(orch_home)]
+    fn a_plain_secret_loads_unchanged() {
+        let cfg = load_in(Some("plain-secret"), real).unwrap().unwrap();
+        assert_eq!(cfg.secret, "plain-secret");
+        assert_eq!(cfg.voters, vec!["node-a".to_string()]);
+    }
+
+    #[test]
+    #[serial_test::serial(orch_home)]
+    fn an_env_reference_loads_the_variable() {
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::set_var("ORCH_CLUSTER_SECRET_TEST_SET", "from-env") };
+        let cfg = load_in(Some("${ORCH_CLUSTER_SECRET_TEST_SET}"), real)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.secret, "from-env");
+    }
+
+    #[test]
+    #[serial_test::serial(orch_home)]
+    fn an_unset_env_reference_fails_and_names_the_key() {
+        let err = load_in(Some("${ORCH_CLUSTER_SECRET_TEST_UNSET}"), real).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("cluster.secret"), "{msg}");
+        assert!(msg.contains("environment variable reference"), "{msg}");
+    }
+
+    #[test]
+    #[serial_test::serial(orch_home)]
+    fn a_failed_passbox_read_fails_and_never_uses_the_reference_text() {
+        let err = load_in(Some("passbox:orch/cluster"), real).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("cluster.secret"), "{msg}");
+        assert!(msg.contains("passbox reference"), "{msg}");
+
+        let failing = |_: &str| anyhow::bail!("passbox could not read orch/cluster: denied");
+        assert!(load_in(Some("passbox:orch/cluster"), failing).is_err());
+    }
+
+    #[test]
+    #[serial_test::serial(orch_home)]
+    fn a_resolved_secret_stays_out_of_errors_and_debug() {
+        let err = load_in(Some("passbox:orch/cluster"), |_| Ok(String::new())).unwrap_err();
+        assert!(err.to_string().contains("cluster.secret"), "{err}");
+
+        let cfg = load_in(Some("passbox:orch/cluster"), |_| Ok("hunter2".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.secret, "hunter2");
+        assert!(!format!("{cfg:?}").contains("hunter2"));
+    }
+
+    #[test]
+    #[serial_test::serial(orch_home)]
+    fn no_secret_keeps_the_cluster_off() {
+        let resolve = |_: &str| -> anyhow::Result<String> { panic!("nothing to resolve") };
+        assert!(load_in(None, resolve).unwrap().is_none());
+    }
 
     fn host(name: &str, ip: &str, online: bool) -> Host {
         Host {

@@ -76,11 +76,11 @@ Find each machine's node name. It is the first label of its MagicDNS name, in lo
 tailscale status --json | jq -r '.Self.DNSName' | cut -d. -f1
 ```
 
-Add the same section to `~/.orch/config.yml` on every machine. Only `witness` differs between machines. Orch reads the secret as written and does not expand environment variables, so the file now holds a secret: keep it readable by your user only (`chmod 600 ~/.orch/config.yml`).
+Add the same section to `~/.orch/config.yml` on every machine. Only `witness` differs between machines. `cluster.secret` takes the same forms as the other [secret values](@/docs/configuration.md#secret-values): `passbox:<name>`, `op://<vault>/<item>/<field>`, `${NAME}` or the secret as written. orch reads a reference once when the cluster starts. A reference it cannot read stops the cluster from starting with an error that names `cluster.secret` and the kind of reference, and orch never uses the reference text as the secret. With the secret written in the file, keep the file readable by your user only (`chmod 600 ~/.orch/config.yml`).
 
 ```yaml
 cluster:
-  secret: "<the value from openssl>"
+  secret: "passbox:orch/cluster-secret"   # or the value from openssl
   port: 7420
   voters: [node-a, node-b, node-c]
   witness: false   # true on the witness only
@@ -88,7 +88,7 @@ cluster:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `cluster.secret` | none | Turns the cluster on. Every machine must have the same value |
+| `cluster.secret` | none | Turns the cluster on. Every machine must resolve it to the same value. Takes a `passbox:`, `op://` or `${NAME}` reference |
 | `cluster.port` | `7420` | Port the cluster listens on, on the Tailscale address only |
 | `cluster.voters` | none | Node names of the voters, the same list on every machine. A machine not in the list is a learner |
 | `cluster.witness` | `false` | This machine votes but never leads and runs no agents. It must be in `voters` |
