@@ -235,7 +235,7 @@ fn parse_success_output(
 ) -> Result<agents::ParsedResponse, agents::AgentError> {
     // The last result envelope is the agent's final answer and carries the run's tokens and cost.
     // Claude writes terminal_reason:completed on every run, so this goes before that shortcut
-    let agent_result = agents::find_agent_result(agent_name, raw_stdout);
+    let agent_result = agent_runner.find_result(raw_stdout);
     if let Some(result) = &agent_result
         && !result.is_error
         && let Ok(response) = parser::parse(&result.result_text)
@@ -417,7 +417,7 @@ fn parse_success_output(
                 // Try to extract token metadata from the original raw NDJSON
                 // output (not the truncated/extracted text from the error), so
                 // cost tracking isn't lost for agents that return free-form text.
-                let agent_result = agents::find_agent_result(agent_name, raw_stdout);
+                let agent_result = agent_runner.find_result(raw_stdout);
                 let input_tokens = agent_result.as_ref().and_then(|r| r.input_tokens);
                 let output_tokens = agent_result.as_ref().and_then(|r| r.output_tokens);
                 let cost_usd = agent_result.as_ref().and_then(|r| r.cost_usd);

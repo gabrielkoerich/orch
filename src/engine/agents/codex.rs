@@ -202,6 +202,10 @@ impl CodexRunner {
 }
 
 impl AgentRunner for CodexRunner {
+    fn find_result(&self, ndjson: &str) -> Option<super::AgentResult> {
+        find_codex_result(ndjson)
+    }
+
     #[cfg(test)]
     fn name(&self) -> &'static str {
         "codex"

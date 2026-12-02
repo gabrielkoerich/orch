@@ -429,6 +429,10 @@ fn opencode_error_text(event: &serde_json::Value) -> String {
 }
 
 impl AgentRunner for OpenCodeRunner {
+    fn find_result(&self, ndjson: &str) -> Option<super::AgentResult> {
+        find_opencode_result(ndjson)
+    }
+
     #[cfg(test)]
     fn name(&self) -> &'static str {
         "opencode"

@@ -2,6 +2,7 @@
 
 use crate::config::projects_yaml;
 use crate::engine::agents::login_env_vars;
+use crate::engine::agents::registry;
 use crate::engine::router::config::DEFAULT_AGENTS;
 use crate::sys::cmd::SyncCommandErrorContext;
 use crate::sys::cmd_cache;
@@ -330,11 +331,7 @@ fn agent_label(status: AgentPresence) -> &'static str {
 
 /// Status commands that exit without opening a session. Grok and OpenCode have none
 fn login_args(agent: &str) -> Option<&'static [&'static str]> {
-    match agent {
-        "claude" => Some(&["auth", "status", "--text"]),
-        "codex" => Some(&["login", "status"]),
-        _ => None,
-    }
+    registry::spec(agent)?.login_status
 }
 
 fn env_logged_in(agent: &str) -> bool {
@@ -356,34 +353,22 @@ fn credential_paths(agent: &str) -> Vec<PathBuf> {
         return Vec::new();
     };
     let mut paths = credential_paths_in(&home, agent);
-    if agent == "opencode" {
-        push_xdg_opencode_auth(&mut paths, "XDG_DATA_HOME");
-        push_xdg_opencode_auth(&mut paths, "XDG_CONFIG_HOME");
+    if let Some(dir) = registry::spec(agent).and_then(|spec| spec.xdg_auth_dir) {
+        push_xdg_auth(&mut paths, "XDG_DATA_HOME", dir);
+        push_xdg_auth(&mut paths, "XDG_CONFIG_HOME", dir);
     }
     paths
 }
 
 fn credential_paths_in(home: &Path, agent: &str) -> Vec<PathBuf> {
-    match agent {
-        "claude" => vec![home.join(".claude").join(".credentials.json")],
-        "codex" => vec![home.join(".codex").join("auth.json")],
-        "opencode" => vec![
-            home.join(".local")
-                .join("share")
-                .join("opencode")
-                .join("auth.json"),
-            home.join(".config").join("opencode").join("auth.json"),
-        ],
-        "grok" => vec![home.join(".grok").join("auth.json")],
-        _ => Vec::new(),
-    }
+    registry::spec(agent).map_or_else(Vec::new, |spec| spec.credential_paths(home))
 }
 
-fn push_xdg_opencode_auth(paths: &mut Vec<PathBuf>, var: &str) {
+fn push_xdg_auth(paths: &mut Vec<PathBuf>, var: &str, dir: &str) {
     if let Ok(xdg) = env::var(var)
         && !xdg.is_empty()
     {
-        paths.push(PathBuf::from(xdg).join("opencode").join("auth.json"));
+        paths.push(PathBuf::from(xdg).join(dir).join("auth.json"));
     }
 }
 
