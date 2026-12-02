@@ -460,23 +460,23 @@ impl AgentRunner for ClaudeRunner {
             "acceptEdits"
         };
 
-        // Build tool restriction flags.
-        // If allowed_tools is set (whitelist), use --allowedTools and ignore disallowed_tools.
-        // Otherwise fall back to --disallowedTools (deny list).
-        let tool_flag = if !permissions.allowed_tools.is_empty() {
+        // An allow list does not express the rm and git push bans, so the deny list always goes
+        // with it. Claude Code applies a deny rule before an allow rule
+        let mut tool_flags = Vec::new();
+        if !permissions.allowed_tools.is_empty() {
             let tools = translate_allowed_tools(
                 &permissions.allowed_tools,
                 &permissions.allowed_edit_paths,
             );
-            format!("--allowedTools '{}'", tools.join(","))
-        } else if !permissions.disallowed_tools.is_empty() {
-            format!(
+            tool_flags.push(format!("--allowedTools '{}'", tools.join(",")));
+        }
+        if !permissions.disallowed_tools.is_empty() {
+            tool_flags.push(format!(
                 "--disallowedTools '{}'",
                 permissions.disallowed_tools.join(",")
-            )
-        } else {
-            String::new()
-        };
+            ));
+        }
+        let tool_flag = tool_flags.join(" \\\n  ");
 
         // A read-only chat ignores the operator's own settings files, whose allow rules would widen
         // its allowlist, loads no MCP server, and has only the tool kinds its allowlist names
