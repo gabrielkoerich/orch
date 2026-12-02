@@ -119,7 +119,7 @@ The outbox is built in `src/backends/outbox/`:
 | Row | A replicated kv row `outbox:<nanos>-<id>` holding `{repo, op}`. The proposer makes the key, so apply stays deterministic. A sent row is deleted, so the snapshot holds only pending rows. No migration |
 | Ops | `status`, `add_labels`, `remove_label`, `comment`, `merge` |
 | Live write | `outbox::wrap` wraps the engine's `ExternalBackend` when a node is attached. On the leader: claim the key in memory, record the row (5 s timeout, a leader with no majority never commits), `ensure_majority` (`ensure_linearizable`, 5 s timeout), send, delete. On failure it returns `outbox::Fenced` and the row stays |
-| Follower | Records the row, forwarded to the leader, and returns. A merge returns `Fenced` |
+| Follower | Records the row, forwarded to the leader, and returns. A merge, or a row no leader committed within 5 s, returns `Fenced` |
 | Retry | `retry_pending` once per sync pass on the leader, before the per-project syncs, so a retried merge never runs next to `auto_merge_pr`. It skips keys this process holds, sends the newest status per issue and drops older ones, and drops a failed retry with a warning. `auto_merge_pr` takes "already merged" as success |
 | Newer status | Recording a status deletes the older pending status rows for the same issue, so a retry never sends a label older than one already sent |
 | Comment | The body is redacted, then ends with `<!-- orch-outbox:<id> -->`. A retry lists every comment on the issue, from any author, and skips a posted one |
