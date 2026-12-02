@@ -216,7 +216,11 @@ pub async fn send(
             return Err(Fenced("only the leader merges".into()).into());
         }
 
-        record(store, key, &entry).await?;
+        // A leader that just stepped down lands here too, and its write was not sent
+        if let Err(e) = record(store, key, &entry).await {
+            return Err(Fenced(format!("{e:#}")).into());
+        }
+
         supersede(store, key, &entry).await;
         return Ok(());
     }
