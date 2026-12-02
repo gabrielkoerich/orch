@@ -3,6 +3,8 @@
 use super::classify_failure_from_run;
 use crate::backends::ExternalId;
 use crate::backends::Status;
+use crate::backends::outbox;
+use crate::backends::outbox::Fenced;
 use crate::config;
 use crate::engine::ci::{CI_FAILURE_AUTO_MERGE_STAGE, required_checks_state};
 use crate::engine::git::cleanup::cleanup_task_worktree;
@@ -269,7 +271,15 @@ pub(super) async fn try_unblock_ci_failure_task(
             in_flight_clone.remove(&task_id_str);
         });
 
-        match poll_and_merge_recovered_pr(&gh_clone, &repo_string, pr_number, task_clone.id).await {
+        match poll_and_merge_recovered_pr(
+            &gh_clone,
+            &store_clone,
+            &repo_string,
+            pr_number,
+            task_clone.id,
+        )
+        .await
+        {
             Ok(true) => {
                 tracing::info!(
                     task_id = task_clone.id,
@@ -348,6 +358,7 @@ pub(super) async fn try_unblock_ci_failure_task(
 /// PR is closed unmerged or needs to wait for a future tick.
 async fn poll_and_merge_recovered_pr(
     gh: &GhHttp,
+    store: &TaskStore,
     repo: &str,
     pr_number: u64,
     task_id: i64,
@@ -482,7 +493,7 @@ async fn poll_and_merge_recovered_pr(
                     pr_number,
                     "CI green after recovery — attempting direct merge"
                 );
-                match gh.merge_pr(repo, pr_number, true, &head_sha).await {
+                match outbox::merge(store, gh, repo, pr_number, true, &head_sha).await {
                     Ok(()) => {
                         tracing::info!(
                             task_id = task_id,
@@ -490,6 +501,10 @@ async fn poll_and_merge_recovered_pr(
                             "direct merge succeeded after recovery"
                         );
                         return Ok(true);
+                    }
+                    Err(e) if e.downcast_ref::<Fenced>().is_some() => {
+                        tracing::info!(task_id, pr_number, err = %e, "merge left for the leader");
+                        return Ok(false);
                     }
                     Err(e) => {
                         let err = e.to_string().to_ascii_lowercase();

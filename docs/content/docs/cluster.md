@@ -19,7 +19,7 @@ The design and its trade-offs are in `docs/specs/2026-10-26-multi-machine-cluste
 ## Not built yet
 
 - Assigning tasks to machines. In a cluster today only the leader dispatches agents. A learner or a follower tends its own sessions and nothing else. Keep the machine that runs your agents as a voter that can lead, and do not make it a learner yet.
-- Sending GitHub writes from a non-leader to the leader.
+- Sending pull request writes from a non-leader to the leader: opening a pull request, reviews, check runs and pull request comments. A follower still sends them itself. Label changes and issue comments already reach the leader through the outbox, see [GitHub writes](#github-writes).
 - Recovery and shutdown limited to the tasks a machine owns.
 - Channels on the leader only. Every machine with a `channels` section polls its bots, and Telegram lets one client poll a bot at a time, so two machines would split the messages between them. Keep `channels` in the config of one machine.
 
@@ -145,6 +145,32 @@ A witness shows as a voter. `VERSION` is `-` for a machine that did not answer. 
 | One voter stops | The others keep the majority. If it was the leader, another voter that can lead takes over |
 | The voters are split by the network | Only the side with a majority decides |
 | No majority | No new decisions. Running agents continue, and decisions resume when a majority is back |
+
+## GitHub writes
+
+Only the leader writes to GitHub, and it first checks that it still leads a majority of the voters. A leader cut off from the others gets an error, or no answer within 5 seconds, and sends nothing.
+
+Label changes, issue comments and merges go through an outbox in the replicated state:
+
+1. The leader stores the write as a pending row through Raft.
+2. It confirms the majority with openraft's `ensure_linearizable`.
+3. It sends the write and removes the row.
+
+A row stays when the leader stops or loses the majority between steps 1 and 3. On every sync the leader sends the rows no write of its own holds, so a new leader sends what the old one left. A follower stores its label changes and issue comments as rows and the leader sends them. A merge is the leader's alone, a follower refuses it.
+
+A retry can follow a write that reached GitHub, so each one is safe to send twice:
+
+| Write | Retry |
+|---|---|
+| Status label, added label, removed label | The same label set again |
+| Issue comment | The body ends with a hidden `<!-- orch-outbox:<id> -->` marker. A retry lists the issue's comments and skips one that has it |
+| Merge | Sends the head SHA the leader approved. GitHub refuses it when the head moved |
+
+A failed retry is logged and dropped, and a later status for the same issue replaces an earlier pending one. Comments are redacted before the row is stored, so the log holds no secret. A sent row is deleted, so the snapshot holds only what is pending.
+
+Other writes check the majority on the leader and go straight to GitHub: new issues and sub-issues, issue dependencies, reactions, status label creation and the project board. A new issue skips the outbox because the caller needs its number, and a retry with no caller would open a second issue. Pull request writes (opening, reviews, check runs, pull request comments, branch updates) do not check yet.
+
+Without a `cluster` section the backend is not wrapped: writes go straight to GitHub with no row and no check.
 
 ## Upgrades
 

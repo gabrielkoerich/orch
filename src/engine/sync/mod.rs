@@ -15,6 +15,7 @@ use crate::store::UpsertExternal;
 
 use super::EngineConfig;
 use crate::backends::ExternalTask;
+use crate::backends::outbox;
 use crate::backends::{ExternalBackend, Status};
 use crate::cooldown;
 use crate::cooldown::{
@@ -556,6 +557,11 @@ pub(crate) async fn sync_tick(
     }
 
     tracing::debug!("sync tick");
+
+    // GitHub writes a leader that stopped left pending, sent before this leader decides anything new
+    if let Err(e) = outbox::retry_pending(store, &outbox::GitHub).await {
+        tracing::warn!(err = %e, "outbox: pending GitHub writes not sent");
+    }
 
     let mut phases: Vec<(&str, u128)> = Vec::new();
     let mut at = Instant::now();

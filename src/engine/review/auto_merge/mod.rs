@@ -13,6 +13,8 @@ mod rebase;
 use crate::engine::review::approval;
 
 use crate::backends::ExternalId;
+use crate::backends::outbox;
+use crate::backends::outbox::Fenced;
 use crate::backends::{ExternalBackend, ExternalTask, Status};
 use crate::config;
 use crate::engine;
@@ -1057,7 +1059,13 @@ pub(crate) async fn auto_merge_pr(
     );
 
     // 6. Merge via gh CLI
-    if let Err(e) = gh.merge_pr(repo, pr_number, true, &head_sha).await {
+    if let Err(e) = outbox::merge(store, &gh, repo, pr_number, true, &head_sha).await {
+        // The decision stays in the replicated state, the next leader merges
+        if e.downcast_ref::<Fenced>().is_some() {
+            tracing::warn!(task_id = task.id.0, pr_number, err = %e, "merge not sent");
+            return Ok(());
+        }
+
         let merge_error = e.to_string();
         match classify_merge_failure(&merge_error) {
             MergeFailureClass::Transient => {

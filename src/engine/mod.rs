@@ -43,6 +43,7 @@ use runner::WeightSignal;
 // AtomicBool/Ordering removed — shutdown is now immediate (reset tasks + break)
 use crate::backends::Status;
 use crate::backends::github::GitHubBackend;
+use crate::backends::outbox;
 use crate::engine::review as engine_review;
 use crate::engine::tasks as engine_tasks;
 use crate::security::secret_ref;
@@ -668,6 +669,7 @@ async fn connect_project_engine(
     event_tx: Option<Sender<events::TaskEvent>>,
 ) -> anyhow::Result<ProjectEngine> {
     let backend: Arc<dyn ExternalBackend> = Arc::new(GitHubBackend::new(repo.clone())?);
+    let backend = outbox::wrap(backend, &store, &repo);
 
     // A failed health check (rate limit, network, auth) must not drop the project: it would have
     // no review subscriber until the next restart. Later ticks hit the API again and retry on

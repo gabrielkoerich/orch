@@ -224,6 +224,9 @@ pub fn members(node: &Node) -> Vec<Member> {
 /// Id of the node when orch runs alone
 pub const SINGLE_NODE_ID: NodeId = 1;
 
+/// How long a leader waits for the majority before it gives up on a GitHub write
+pub const MAJORITY_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn config() -> anyhow::Result<openraft::Config> {
     Ok(openraft::Config {
         cluster_name: "orch".into(),
@@ -301,6 +304,20 @@ impl Node {
     /// The node that runs the leader's phases. A node that stopped applying never does
     pub fn is_leader(&self) -> bool {
         self.raft_leader() && self.needs_upgrade().is_none()
+    }
+
+    /// Confirm with a heartbeat to the voters that this node still leads a majority. A leader cut
+    /// off from the others gets an error here, so it sends nothing to GitHub
+    pub async fn ensure_majority(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.is_leader(), "this node is not the leader");
+        match time::timeout(MAJORITY_TIMEOUT, self.raft.ensure_linearizable()).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(anyhow::anyhow!("no majority: {e}")),
+            Err(_) => anyhow::bail!(
+                "no majority answered within {}s",
+                MAJORITY_TIMEOUT.as_secs()
+            ),
+        }
     }
 
     fn raft_leader(&self) -> bool {

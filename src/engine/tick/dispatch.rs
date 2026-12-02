@@ -2,6 +2,7 @@
 
 use super::display_status_for;
 use crate::backends::github::GitHubBackend;
+use crate::backends::outbox;
 use crate::backends::{ExternalBackend, ExternalId, ExternalTask, Status};
 use crate::channels::capture::CaptureService;
 use crate::config;
@@ -669,7 +670,7 @@ pub(crate) async fn dispatch_routed_tasks_global(
 
     for (repo, tasks) in by_repo {
         let backend: Arc<dyn ExternalBackend> = match GitHubBackend::new(repo.clone()) {
-            Ok(b) => Arc::new(b),
+            Ok(b) => outbox::wrap(Arc::new(b), store, &repo),
             Err(e) => {
                 tracing::warn!(repo = %repo, err = %e, "global sweep: failed to construct backend, skipping repo");
                 continue;

@@ -4,6 +4,7 @@
 //! Linear, Jira, GitLab, or any issue tracker can be swapped in later.
 
 pub mod github;
+pub mod outbox;
 
 pub use crate::github::types::{BlockedByFetch, BlockedByIssue};
 use crate::store::UpsertExternal;
