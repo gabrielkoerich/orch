@@ -69,7 +69,7 @@ orch task close <id> [-n "note"]                       # mark done without runni
 orch task watch <id>                                   # follow the agent's output live, with its review
 orch task inspect <id>                                 # unified diagnostic view
 orch task move <id> [node]                             # cluster: hand the task to another node. Without a node, the assignment rules pick one. A done task is refused
-orch stream [id]                                       # stream live output (all sessions if no id)
+orch stream [id]                                       # stream live output (all sessions if no id). In a cluster it also shows sessions on other nodes, and ends when the owner node is offline
 orch log -f --task <id>                                # stream one task through log
 ```
 

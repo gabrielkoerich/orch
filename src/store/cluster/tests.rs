@@ -569,11 +569,10 @@ async fn start_member_on(
 }
 
 async fn leader_of(members: &BTreeMap<NodeId, Member>) -> NodeId {
+    let nodes: Vec<&Node> = members.values().map(|m| &m.node).collect();
     for _ in 0..200 {
-        for (id, m) in members {
-            if m.node.raft.metrics().borrow().current_leader == Some(*id) {
-                return *id;
-            }
+        if let Some(id) = settled_leader(&nodes).await {
+            return id;
         }
 
         time::sleep(Duration::from_millis(50)).await;
@@ -716,6 +715,8 @@ async fn a_node_with_the_wrong_secret_gets_nothing() {
         members.insert(id, m);
     }
 
+    // The outsider never learns the leader, so only the two others settle on one
+    let outsider = members.remove(&3).unwrap();
     let leader = leader_of(&members).await;
     let id = members[&leader]
         .store
@@ -725,7 +726,8 @@ async fn a_node_with_the_wrong_secret_gets_nothing() {
     let other = if leader == 1 { 2 } else { 1 };
     wait_for_task(&members[&other].store, id).await;
     time::sleep(Duration::from_millis(500)).await;
-    assert!(members[&3].store.get(id).await.is_err());
+    assert!(outsider.store.get(id).await.is_err());
+    outsider.node.stop().await;
     for (_, m) in members {
         m.node.stop().await;
     }

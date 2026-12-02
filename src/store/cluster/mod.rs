@@ -7,6 +7,7 @@ pub mod discovery;
 pub mod lease;
 pub mod local;
 pub mod network;
+pub mod output;
 pub mod progress;
 pub mod registry;
 mod storage;
@@ -499,7 +500,8 @@ pub async fn start_node_on(
         me,
         cfg.addr.clone(),
         Arc::clone(&versions),
-    );
+    )
+    .merge(output::router(store.clone(), Arc::clone(&secret)));
     let stop = Arc::new(Notify::new());
     let stopped = Arc::clone(&stop);
     tokio::spawn(async move {
@@ -598,6 +600,25 @@ impl RaftNetwork<TypeConfig> for NoNetwork {
     ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
         Err(unreachable())
     }
+}
+
+/// The leader every node in `nodes` follows, once it passed the majority check. A node that just
+/// won can still lose to a voter that timed out before it heard the result and started a later
+/// election, so a test that needs one stable leader waits for all of them to agree
+#[cfg(test)]
+pub(crate) async fn settled_leader(nodes: &[&Node]) -> Option<NodeId> {
+    let seen: Vec<Option<NodeId>> = nodes
+        .iter()
+        .map(|n| n.raft.metrics().borrow().current_leader)
+        .collect();
+    let leader = (*seen.first()?)?;
+    if seen.iter().any(|l| *l != Some(leader)) {
+        return None;
+    }
+
+    let node = nodes.iter().find(|n| n.id() == leader)?;
+    node.ensure_majority().await.ok()?;
+    Some(leader)
 }
 
 #[cfg(test)]

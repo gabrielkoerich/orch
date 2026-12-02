@@ -118,6 +118,24 @@ export interface Day {
   blocked: Landed[];
 }
 
+export interface ClusterNode {
+  name: string;
+  addr: string | null;
+  role: "voter" | "learner" | "witness" | null;
+  state: "leader" | "online" | "offline" | "needs_upgrade";
+  me: boolean;
+  version: string | null;
+  needs_upgrade: string | null;
+  upgrade_error: string | null;
+  projects: string[];
+  running: Card[];
+}
+
+export interface ClusterView {
+  enabled: boolean;
+  nodes: ClusterNode[];
+}
+
 export interface Inbox {
   blocked: Card[];
   human: Card[];
@@ -259,6 +277,7 @@ export const api = {
     return (await res.json()) as PrState;
   },
   usage: (): Promise<Usage> => get<Usage>("/api/usage"),
+  nodes: (): Promise<ClusterView> => get<ClusterView>("/api/nodes"),
   agents: (): Promise<string[]> => get<string[]>("/api/agents"),
   plan: (repo: string): Promise<PlanState> => get<PlanState>(`/api/plan?repo=${q(repo)}`),
   planSay: (repo: string, message: string): Promise<{ reply: string; draft: string }> =>

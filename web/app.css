@@ -1225,6 +1225,13 @@ a.tile:hover {
   color: var(--faint);
 }
 
+.node-projects {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
 .block-note {
   margin: 0 0 8px;
   font-size: 12px;

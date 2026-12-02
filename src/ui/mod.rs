@@ -3,6 +3,7 @@
 
 mod chat;
 mod compose;
+mod nodes;
 mod open;
 mod plan;
 mod setup;
@@ -474,6 +475,7 @@ fn router(app: App) -> Router {
         .route("/api/projects/add", post(setup::add))
         .route("/api/pr", get(pr_state))
         .route("/api/usage", get(usage))
+        .route("/api/nodes", get(nodes::nodes))
         .route("/api/stats", get(stats))
         .route("/api/day", get(day))
         .route("/api/task", get(task_detail))
