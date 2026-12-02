@@ -1011,6 +1011,17 @@ impl TaskRunner {
         // Silence detection now sets Routed (with fallback agent) or NeedsReview (no fallback).
         // Check for both, plus New for backward compatibility.
         if let Some(stored) = store::opt_store_get_task(&self.store, &self.repo, task_id).await {
+            // `orch task move` gave the task to another node, which now owns its status and agent
+            if self.store.as_ref().is_some_and(|s| s.moved_away(&stored)) {
+                tracing::info!(
+                    task_id,
+                    node = stored.owner_node.as_deref().unwrap_or("-"),
+                    "the task moved to another node, dropping this run"
+                );
+                session::cleanup_session(task_id, &tmux, &tmux_session).await;
+                return Ok(None);
+            }
+
             let silence_reset = matches!(
                 stored.status,
                 TaskStatus::New | TaskStatus::Routed | TaskStatus::NeedsReview

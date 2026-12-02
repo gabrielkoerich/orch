@@ -435,6 +435,12 @@ pub enum Command {
         node: String,
         secs: i64,
     },
+    /// `orch task move` gives the task to `node`, see `tasks::apply::move_to`
+    TaskMove {
+        id: i64,
+        node: String,
+        from: Option<String>,
+    },
     MoveRepo {
         old: String,
         new: String,

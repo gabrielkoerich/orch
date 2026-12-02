@@ -78,23 +78,29 @@ pub(crate) fn choose(
         .map(|(_, e)| e.node.clone())
 }
 
-/// Place a run of `repo` that moves the task to `status` (`in_progress` or `in_review`)
+/// Place a run of `repo` that moves the task to `status` (`in_progress` or `in_review`). A task
+/// `orch task move` pinned to a node runs only there
 pub(crate) async fn place(
     store: &TaskStore,
     repo: &str,
     agent: Option<&str>,
     status: TaskStatus,
+    pinned: Option<&str>,
 ) -> Placement {
     let Some(node) = store.node() else {
         return Placement::Single;
     };
-    let entries = match registry::read(store).await {
+    let mut entries = match registry::read(store).await {
         Ok(entries) => entries,
         Err(e) => {
             tracing::warn!(repo, err = %e, "cannot read the node registry, the run waits");
             return Placement::Waiting;
         }
     };
+    if let Some(pinned) = pinned {
+        entries.retain(|e| e.node == pinned);
+    }
+
     let running = match store.running_per_node(status).await {
         Ok(running) => running,
         Err(e) => {
@@ -114,6 +120,16 @@ pub(crate) async fn place(
     } else {
         Placement::There(assignment)
     }
+}
+
+/// The node `orch task move` gave a routed task to, read from the store
+pub(crate) async fn pinned_node(store: &TaskStore, repo: &str, task_id: &str) -> Option<String> {
+    store.node()?;
+    let id = store.resolve_task_id(repo, task_id).await.ok()??;
+    let task = store.get(id).await.ok()?;
+    (task.status == TaskStatus::Routed)
+        .then_some(task.owner_node)
+        .flatten()
 }
 
 /// The agents an online host of `repo` can run, for the router. None on one machine, or when no

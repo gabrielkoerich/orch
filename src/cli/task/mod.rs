@@ -27,6 +27,7 @@ use crate::engine::router::get_route_result;
 use crate::engine::runner::TaskRunner;
 use crate::engine::tasks::dependencies;
 use crate::engine::tasks::dependencies::parse_depends_on_token;
+use crate::engine::tasks::handoff;
 use crate::engine::tasks::priority::Priority;
 use crate::engine::tasks::priority::is_priority_label;
 use crate::engine::tasks::store_task_to_external;
@@ -40,6 +41,7 @@ use crate::store::NewDependency;
 use crate::store::TaskStatus;
 use crate::store::TaskStore;
 use crate::store::UpsertExternal;
+use crate::store::cluster;
 use crate::sys::cmd::SyncCommandErrorContext;
 use crate::sys::tmux::TmuxManager;
 use anyhow::Context;
@@ -1196,6 +1198,56 @@ pub async fn close(id: &str, note: Option<&str>) -> anyhow::Result<()> {
     update_status_store_first(store.as_ref(), &backend, &repo, &ext_id, Status::Done).await?;
     println!("Closed {shown} (marked done)");
     cleanup_sessions_and_worktree(&resolved.external_id, &repo, store.as_ref(), &tmux).await;
+    Ok(())
+}
+
+/// Hand a task to another node of the cluster, see `handoff::move_task`
+pub async fn move_task(id: &str, node: Option<&str>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        cluster::enabled(),
+        "no cluster: every task runs on this machine"
+    );
+    let s = cli::init_store().await?;
+    let resolved = reference::resolve(&s, id).await?;
+    refuse_if_done(&resolved, "move")?;
+    let task = s.get(resolved.require_store_id()?).await?;
+    let moved = handoff::move_task(&s, &task, node, Utc::now()).await?;
+    let shown = resolved.display_spec();
+
+    if !resolved.is_internal() {
+        let backend: Arc<dyn ExternalBackend> =
+            Arc::new(GitHubBackend::new(resolved.repo.clone())?);
+        let ext_id = ExternalId(resolved.external_id.clone());
+        if let Err(e) = backend.update_status(&ext_id, Status::Routed).await {
+            eprintln!("warning: the status label on GitHub was not updated: {e:#}");
+        }
+    }
+
+    println!(
+        "Moved {shown} to {}. It is routed and starts there from the task branch as last pushed.",
+        moved.to
+    );
+    if !moved.to_online {
+        println!("{} is offline, the task waits for it.", moved.to);
+    }
+
+    let Some(from) = moved.from else {
+        return Ok(());
+    };
+    if moved.from_online {
+        println!("{from} kills its session for the task.");
+    } else {
+        println!("{from} is offline and kills its session for the task when it is back.");
+    }
+
+    let branch = if moved.branch.is_empty() {
+        "the task branch".to_string()
+    } else {
+        format!("the branch {}", moved.branch)
+    };
+    println!(
+        "Its worktree and its local copy of {branch} stay on {from}. Commits made there since the last push are only on {from}."
+    );
     Ok(())
 }
 

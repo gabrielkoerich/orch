@@ -268,7 +268,16 @@ async fn dispatch_tasks_for_repo(
 
         // In a cluster the leader picks the node that runs it
         let agent = route_result.as_ref().map(|r| r.agent.as_str());
-        let assignment = match assign::place(store, repo, agent, TaskStatus::InProgress).await {
+        let pinned = assign::pinned_node(store, repo, &task_id).await;
+        let placement = assign::place(
+            store,
+            repo,
+            agent,
+            TaskStatus::InProgress,
+            pinned.as_deref(),
+        )
+        .await;
+        let assignment = match placement {
             Placement::Single => None,
             Placement::Here(a) => Some(a),
             Placement::There(a) => {
@@ -384,10 +393,20 @@ pub(super) async fn start_run(
     tokio::spawn(REPO_CONTEXT.scope(repo_ctx, async move {
         let _dispatch_guard = dispatch_guard; // released on drop (normal or panic)
         let dispatch_start = Instant::now();
-        match runner
+        let outcome = runner
             .run_with_context(&task_owned, &backend, &tmux, route_result.as_ref())
-            .await
-        {
+            .await;
+        let moved = match store_for_spawn.resolve_task_id(&repo_owned, &task_id).await {
+            Ok(Some(id)) => store_for_spawn
+                .get(id)
+                .await
+                .is_ok_and(|t| store_for_spawn.moved_away(&t)),
+            _ => false,
+        };
+        match outcome {
+            _ if moved => {
+                tracing::info!(task_id, "the task moved to another node, its status stays as is");
+            }
             Ok(signal) => {
                 tracing::info!(task_id, "task runner completed");
 

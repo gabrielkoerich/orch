@@ -151,7 +151,7 @@ pub(super) async fn routed(store: &TaskStore, repo: &str, ext_id: &str, agent: &
 }
 
 /// Run the leader's dispatch for `repo`, and return its dispatch keys still held afterwards
-async fn dispatch(store: &Arc<TaskStore>, repo: &str) -> usize {
+pub(super) async fn dispatch(store: &Arc<TaskStore>, repo: &str) -> usize {
     let backend: Arc<dyn ExternalBackend> = Arc::new(MockBackend::new());
     let task_manager = Arc::new(TaskManager::with_store(
         Arc::clone(&backend),
@@ -184,7 +184,7 @@ async fn dispatch(store: &Arc<TaskStore>, repo: &str) -> usize {
 }
 
 /// Wait until `store` holds the task with `owner_node` set as expected
-async fn wait_for_owner(store: &TaskStore, id: i64, owner: Option<&str>) -> Task {
+pub(super) async fn wait_for_owner(store: &TaskStore, id: i64, owner: Option<&str>) -> Task {
     for _ in 0..200 {
         if let Ok(t) = store.get(id).await
             && t.owner_node.as_deref() == owner
@@ -344,7 +344,7 @@ async fn a_witness_receives_nothing() {
     assert_eq!(task.status, TaskStatus::Routed);
     assert_eq!(task.owner_node, None);
     assert_eq!(
-        assign::place(&a.store, "o/r", None, TaskStatus::InReview).await,
+        assign::place(&a.store, "o/r", None, TaskStatus::InReview, None).await,
         Placement::Waiting
     );
     stop(members).await;
@@ -416,7 +416,7 @@ async fn a_worker_rejects_an_assignment_from_an_older_term() {
 async fn one_machine_assigns_nothing() {
     let store = Arc::new(TaskStore::open_memory().await.unwrap());
     assert_eq!(
-        assign::place(&store, "o/r", Some("claude"), TaskStatus::InProgress).await,
+        assign::place(&store, "o/r", Some("claude"), TaskStatus::InProgress, None).await,
         Placement::Single
     );
     assert_eq!(assign::host_agents(&store, "o/r").await, None);

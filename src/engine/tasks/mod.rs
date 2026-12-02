@@ -2,6 +2,7 @@ pub mod commands;
 pub mod dependencies;
 pub mod dispatch_guard;
 pub mod events;
+pub mod handoff;
 pub mod jobs;
 pub mod priority;
 pub mod unblock;

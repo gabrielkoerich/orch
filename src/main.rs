@@ -904,6 +904,13 @@ enum TaskAction {
         /// Task ID (`58`, `owner/repo#58`, or `internal:58`)
         id: String,
     },
+    /// Hand a task to another node of the cluster. It starts there from its branch as last pushed
+    Move {
+        /// Task ID (`58`, `owner/repo#58`, or `internal:58`)
+        id: String,
+        /// The node to move it to. Without one, the leader's assignment rules pick it
+        node: Option<String>,
+    },
     /// Set a task's dispatch priority (high tasks dispatch first and may use an extra slot)
     Priority {
         /// Task ID (`58`, `owner/repo#58`, or `internal:58`)
@@ -1394,6 +1401,9 @@ async fn async_main() -> anyhow::Result<()> {
             }
             TaskAction::Inspect { id } => {
                 cli::task::inspect(&id).await?;
+            }
+            TaskAction::Move { id, node } => {
+                cli::task::move_task(&id, node.as_deref()).await?;
             }
             TaskAction::Priority { id, level } => {
                 cli::task::priority(&id, &level).await?;
