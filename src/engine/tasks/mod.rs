@@ -4,6 +4,7 @@ pub mod dispatch_guard;
 pub mod events;
 pub mod jobs;
 pub mod priority;
+pub mod unblock;
 
 use crate::backends::{ExternalBackend, ExternalId, ExternalTask, Status};
 use crate::engine::tasks::events::TaskEvent;

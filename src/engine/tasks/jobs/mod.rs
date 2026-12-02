@@ -20,6 +20,8 @@ use crate::channels::notification::TaskNotification;
 use crate::channels::transport::Transport;
 use crate::config;
 use crate::engine::tasks::jobs::cron as crate_cron;
+use crate::engine::tasks::unblock;
+use crate::engine::tasks::unblock::Unblocked;
 use crate::github::http::has_status;
 use crate::store::TaskStore;
 use crate::store::{JobState, TaskStatus};
@@ -567,6 +569,8 @@ pub async fn tick(
         // Check if previous task is still active
         let mut should_clear_task_id = false;
         let mut should_skip = false;
+        let mut blocked = false;
+        let mut blocked_store_id = None;
 
         if let Some(ref task_id) = state.active_task_id
             && task_id.is_empty()
@@ -592,7 +596,11 @@ pub async fn tick(
                                 | "status:waiting",
                             )
                             | None => true, // no status label is treated as active
-                            Some(_) => false, // Terminal state
+                            Some("status:blocked") => {
+                                blocked = true;
+                                false
+                            }
+                            Some(_) => false, // Done
                         }
                     }
                     Err(e) => {
@@ -629,7 +637,12 @@ pub async fn tick(
                                 | TaskStatus::InReview
                                 | TaskStatus::Approved
                                 | TaskStatus::Waiting => true,
-                                _ => false, // Terminal state (Done, Blocked, Cancelled)
+                                TaskStatus::Blocked => {
+                                    blocked = true;
+                                    blocked_store_id = Some(store_id);
+                                    false
+                                }
+                                TaskStatus::Done => false,
                             },
                             Err(e) => {
                                 tracing::warn!(
@@ -688,6 +701,21 @@ pub async fn tick(
             continue;
         }
 
+        if blocked
+            && job.r#type == "task"
+            && let Some(s) = store
+            && let Some(task_id) = state.active_task_id.clone()
+        {
+            let target = BlockedTask {
+                task_id: &task_id,
+                store_id: blocked_store_id,
+            };
+            match retry_blocked_task(job, &mut state, backend, s, repo, &target, now).await {
+                BlockedRetry::Retried | BlockedRetry::Skip => continue,
+                BlockedRetry::CreateNew => {}
+            }
+        }
+
         // Claim the slot before last_run so a still-running bash job is skipped
         // without bumping last_run, and a failed last_run write drops the guard
         let bash_guard = if job.r#type == "bash" {
@@ -736,6 +764,123 @@ pub async fn tick(
     }
 
     Ok(())
+}
+
+/// What a due job does with its blocked task
+enum BlockedRetry {
+    Retried,
+    Skip,
+    CreateNew,
+}
+
+/// The job's active task, found blocked
+struct BlockedTask<'a> {
+    task_id: &'a str,
+    store_id: Option<i64>,
+}
+
+/// Unblock the job's blocked task instead of creating another. A PR closed unmerged means a
+/// person rejected the work, so that task stays blocked and the job creates a new one
+async fn retry_blocked_task(
+    job: &Job,
+    state: &mut JobState,
+    backend: &Arc<dyn ExternalBackend>,
+    store: &Arc<TaskStore>,
+    repo: &str,
+    blocked: &BlockedTask<'_>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> BlockedRetry {
+    let task_id = blocked.task_id;
+    let store_id = match blocked.store_id {
+        Some(id) => Some(id),
+        None => match store.resolve_task_id(repo, task_id).await {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(
+                    job_id = job.id,
+                    task_id,
+                    ?e,
+                    "store error resolving blocked task, skipping tick"
+                );
+                return BlockedRetry::Skip;
+            }
+        },
+    };
+
+    let pr_number = match store_id {
+        Some(id) => match store.get(id).await {
+            Ok(task) => task.pr_number,
+            Err(e) => {
+                tracing::warn!(
+                    job_id = job.id,
+                    task_id,
+                    ?e,
+                    "store error reading blocked task, skipping tick"
+                );
+                return BlockedRetry::Skip;
+            }
+        },
+        None => None,
+    };
+    if let Some(pr) = pr_number {
+        match backend.pull_request_completion(repo, i64::from(pr)).await {
+            Ok(Some(pr_state)) if pr_state.closed && !pr_state.merged => {
+                tracing::info!(
+                    job_id = job.id,
+                    task_id,
+                    pr_number = pr,
+                    "PR closed unmerged, leaving task blocked and creating a new one"
+                );
+                return BlockedRetry::CreateNew;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    job_id = job.id,
+                    task_id,
+                    pr_number = pr,
+                    ?e,
+                    "failed to read PR state of blocked task, skipping tick"
+                );
+                return BlockedRetry::Skip;
+            }
+        }
+    }
+
+    // last_run first, so a failed unblock still waits for the next schedule slot
+    state.last_run = Some(now.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+    if let Err(e) = store.upsert_job_state(state).await {
+        tracing::error!(
+            job_id = job.id,
+            ?e,
+            "failed to persist job state before retrying blocked task"
+        );
+        return BlockedRetry::Skip;
+    }
+
+    let task_backend = job.external.then_some(backend);
+    let status = match unblock::unblock_task(store, task_backend, repo, task_id, store_id).await {
+        Ok(Unblocked::New) => "new",
+        Ok(Unblocked::Waiting) => "waiting",
+        Err(e) => {
+            tracing::error!(
+                job_id = job.id,
+                task_id,
+                ?e,
+                "failed to unblock the job's blocked task"
+            );
+            "error"
+        }
+    };
+    tracing::info!(
+        job_id = job.id,
+        task_id,
+        status,
+        "job due, retrying its blocked task"
+    );
+    state.last_task_status = Some(status.to_string());
+    persist_job_state(store, state).await.ok();
+    BlockedRetry::Retried
 }
 
 /// Bash jobs this process has spawned and not yet finished, keyed by repo and job id
@@ -1078,8 +1223,15 @@ fn notify_job_result(job: &Job, state: &JobState, repo: &str, transport: Option<
 mod tests {
     use super::*;
     use crate::backends::test_helpers::NoopBackend;
+    use crate::backends::{
+        Conversation, ExternalTask, MergeState, PullRequestCompletion, Status, TaskReader,
+        TaskWriter, Tracker,
+    };
+    use crate::store::{DepSource, NewDependency};
+    use async_trait::async_trait;
     use std::env;
     use std::fs;
+    use std::sync::Mutex;
     use tempfile::tempdir;
 
     fn write_config(dir: &Path, content: &str) -> PathBuf {
@@ -1769,6 +1921,282 @@ jobs:
             "next period must not create another task while persist is outstanding"
         );
         assert!(sandbox_off_for(&store, repo, tmp.path(), &task_id).await);
+    }
+
+    /// Backend whose task has fixed labels, recording status moves and creates
+    #[derive(Default)]
+    struct RecordingBackend {
+        labels: Vec<String>,
+        pull: Option<PullRequestCompletion>,
+        moves: Mutex<Vec<(String, Status)>>,
+        creates: Mutex<u32>,
+    }
+
+    #[async_trait]
+    impl TaskReader for RecordingBackend {
+        async fn get_task(&self, id: &ExternalId) -> anyhow::Result<ExternalTask> {
+            let mut task = NoopBackend.get_task(id).await?;
+            task.labels.clone_from(&self.labels);
+            Ok(task)
+        }
+
+        async fn list_by_status(&self, _s: Status) -> anyhow::Result<Vec<ExternalTask>> {
+            Ok(vec![])
+        }
+    }
+
+    #[async_trait]
+    impl TaskWriter for RecordingBackend {
+        async fn create_task(
+            &self,
+            _t: &str,
+            _b: &str,
+            _l: &[String],
+        ) -> anyhow::Result<ExternalId> {
+            *self.creates.lock().unwrap() += 1;
+            Ok(ExternalId("99".into()))
+        }
+
+        async fn set_labels(&self, _id: &ExternalId, _l: &[String]) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn remove_label(&self, _id: &ExternalId, _l: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn get_sub_issues(&self, _id: &ExternalId) -> anyhow::Result<Vec<ExternalId>> {
+            Ok(vec![])
+        }
+
+        async fn update_status(&self, id: &ExternalId, status: Status) -> anyhow::Result<()> {
+            self.moves.lock().unwrap().push((id.0.clone(), status));
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl Conversation for RecordingBackend {
+        async fn post_comment(&self, _id: &ExternalId, _b: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl MergeState for RecordingBackend {
+        async fn pull_request_completion(
+            &self,
+            _repo: &str,
+            _pr_number: i64,
+        ) -> anyhow::Result<Option<PullRequestCompletion>> {
+            Ok(self.pull.clone())
+        }
+    }
+
+    #[async_trait]
+    impl Tracker for RecordingBackend {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+
+        async fn health_check(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    const TASK_JOB: &str = r#"
+jobs:
+  - id: weekly
+    schedule: "* * * * *"
+    task:
+      title: Weekly
+      body: body
+"#;
+
+    const EXTERNAL_TASK_JOB: &str = r#"
+jobs:
+  - id: weekly
+    schedule: "* * * * *"
+    external: true
+    task:
+      title: Weekly
+      body: body
+"#;
+
+    /// An internal task of the job in `status`, recorded as its active task
+    async fn job_task(store: &TaskStore, repo: &str, status: TaskStatus) -> i64 {
+        let id = store
+            .create_internal(repo, "Weekly", "body", "cron", "weekly", None)
+            .await
+            .unwrap();
+        store.update_status(id, status).await.unwrap();
+        let mut state = JobState::new(repo, "weekly");
+        state.active_task_id = Some(format!("internal:{id}"));
+        store.upsert_job_state(&state).await.unwrap();
+        id
+    }
+
+    async fn job_state(store: &TaskStore, repo: &str) -> JobState {
+        store.get_job_state(repo, "weekly").await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn due_job_unblocks_its_blocked_internal_task() {
+        let tmp = tempdir().unwrap();
+        let cfg = write_config(tmp.path(), TASK_JOB);
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let repo = "owner/repo";
+        let id = job_task(&store, repo, TaskStatus::Blocked).await;
+        store.increment(id, "route_attempts").await.unwrap();
+        store.increment(id, "attempts").await.unwrap();
+
+        tick_with_store(&cfg, &store, repo).await;
+
+        let task = store.get(id).await.unwrap();
+        assert_eq!(task.status, TaskStatus::New);
+        assert_eq!(task.route_attempts, 0);
+        assert_eq!(task.attempts, 0);
+        let state = job_state(&store, repo).await;
+        assert_eq!(state.active_task_id, Some(format!("internal:{id}")));
+        assert!(state.last_run.is_some());
+        assert_eq!(state.last_task_status.as_deref(), Some("new"));
+        assert_eq!(store.list_all_internal(repo).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn due_job_moves_its_blocked_external_task_to_new() {
+        let tmp = tempdir().unwrap();
+        let cfg = write_config(tmp.path(), EXTERNAL_TASK_JOB);
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let repo = "owner/repo";
+        let mut state = JobState::new(repo, "weekly");
+        state.active_task_id = Some("42".to_string());
+        store.upsert_job_state(&state).await.unwrap();
+        let recording = Arc::new(RecordingBackend {
+            labels: vec!["status:blocked".to_string()],
+            ..RecordingBackend::default()
+        });
+        let backend: Arc<dyn ExternalBackend> = Arc::clone(&recording) as _;
+
+        tick(&cfg, &backend, Some(&store), repo, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *recording.moves.lock().unwrap(),
+            vec![("42".to_string(), Status::New)]
+        );
+        assert_eq!(*recording.creates.lock().unwrap(), 0);
+        let state = job_state(&store, repo).await;
+        assert_eq!(state.active_task_id.as_deref(), Some("42"));
+        assert!(state.last_run.is_some());
+    }
+
+    #[tokio::test]
+    async fn due_job_creates_a_task_when_the_blocked_task_pr_was_closed_unmerged() {
+        let tmp = tempdir().unwrap();
+        let cfg = write_config(tmp.path(), TASK_JOB);
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let repo = "owner/repo";
+        let id = job_task(&store, repo, TaskStatus::Blocked).await;
+        store
+            .set_fields_silent(id, &[("pr_number", serde_json::json!(7))])
+            .await
+            .unwrap();
+        let backend: Arc<dyn ExternalBackend> = Arc::new(RecordingBackend {
+            pull: Some(PullRequestCompletion {
+                merged: false,
+                base_ref: "main".into(),
+                default_branch: "main".into(),
+                approved: false,
+                closed: true,
+            }),
+            ..RecordingBackend::default()
+        });
+
+        tick(&cfg, &backend, Some(&store), repo, None)
+            .await
+            .unwrap();
+
+        assert_eq!(store.get(id).await.unwrap().status, TaskStatus::Blocked);
+        let tasks = store.list_all_internal(repo).await.unwrap();
+        assert_eq!(tasks.len(), 2);
+        let created = tasks.iter().find(|t| t.id != id).unwrap();
+        assert_eq!(
+            job_state(&store, repo).await.active_task_id,
+            Some(format!("internal:{}", created.id))
+        );
+    }
+
+    #[tokio::test]
+    async fn due_job_leaves_a_blocked_task_with_an_open_dependency_waiting() {
+        let tmp = tempdir().unwrap();
+        let cfg = write_config(tmp.path(), TASK_JOB);
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let repo = "owner/repo";
+        let id = job_task(&store, repo, TaskStatus::Blocked).await;
+        store
+            .replace_dependencies(
+                id,
+                &[NewDependency {
+                    repo: repo.to_string(),
+                    number: 9,
+                    source: DepSource::Cli,
+                }],
+            )
+            .await
+            .unwrap();
+
+        tick_with_store(&cfg, &store, repo).await;
+
+        assert_eq!(store.get(id).await.unwrap().status, TaskStatus::Waiting);
+        assert_eq!(store.list_all_internal(repo).await.unwrap().len(), 1);
+        let state = job_state(&store, repo).await;
+        assert_eq!(state.active_task_id, Some(format!("internal:{id}")));
+        assert_eq!(state.last_task_status.as_deref(), Some("waiting"));
+    }
+
+    #[tokio::test]
+    async fn job_not_due_leaves_its_blocked_task_alone() {
+        let tmp = tempdir().unwrap();
+        let cfg = write_config(tmp.path(), TASK_JOB);
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let repo = "owner/repo";
+        let id = job_task(&store, repo, TaskStatus::Blocked).await;
+        store.increment(id, "route_attempts").await.unwrap();
+        let mut state = job_state(&store, repo).await;
+        let ahead = chrono::Utc::now() + chrono::Duration::minutes(1);
+        let last_run = ahead.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        state.last_run = Some(last_run.clone());
+        store.upsert_job_state(&state).await.unwrap();
+
+        tick_with_store(&cfg, &store, repo).await;
+
+        let task = store.get(id).await.unwrap();
+        assert_eq!(task.status, TaskStatus::Blocked);
+        assert_eq!(task.route_attempts, 1);
+        assert_eq!(job_state(&store, repo).await.last_run, Some(last_run));
+        assert_eq!(store.list_all_internal(repo).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn due_job_creates_a_task_after_its_task_is_done() {
+        let tmp = tempdir().unwrap();
+        let cfg = write_config(tmp.path(), TASK_JOB);
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let repo = "owner/repo";
+        let id = job_task(&store, repo, TaskStatus::Done).await;
+
+        tick_with_store(&cfg, &store, repo).await;
+
+        let tasks = store.list_all_internal(repo).await.unwrap();
+        assert_eq!(tasks.len(), 2);
+        let created = tasks.iter().find(|t| t.id != id).unwrap();
+        assert_eq!(created.status, TaskStatus::New);
+        assert_eq!(
+            job_state(&store, repo).await.active_task_id,
+            Some(format!("internal:{}", created.id))
+        );
     }
 
     #[test]

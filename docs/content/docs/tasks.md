@@ -49,7 +49,7 @@ waiting
 - **done** — PR merged (or agent completed with no code changes)
 - **in_review** — review agent is actively running on the PR
 - **approved** — the review approved the PR, orch waits for CI and merges, no agent runs
-- **blocked** — requires human attention: the agent hit a blocker, the task ran out of `workflow.max_attempts`, it reached `workflow.max_review_cycles`, or an approved PR was closed unmerged. A task that runs out of attempts also loses its forced `agent:*` label, so `/retry` routes it freely
+- **blocked** — requires human attention: the agent hit a blocker, the task ran out of `workflow.max_attempts`, it reached `workflow.max_review_cycles`, or an approved PR was closed unmerged. A task that runs out of attempts also loses its forced `agent:*` label, so `/retry` routes it freely. A due scheduled job unblocks its own blocked task, unless the task's PR was closed unmerged (see [Jobs](@/docs/jobs.md))
 - **needs_review** — the agent finished and the PR waits for a review agent. A review that fails or times out also puts the task back here
 
 ## Dependencies

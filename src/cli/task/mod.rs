@@ -30,6 +30,8 @@ use crate::engine::tasks::dependencies::parse_depends_on_token;
 use crate::engine::tasks::priority::Priority;
 use crate::engine::tasks::priority::is_priority_label;
 use crate::engine::tasks::store_task_to_external;
+use crate::engine::tasks::unblock::update_status_store_first;
+use crate::engine::tasks::unblock::{Unblocked, unblock_task};
 use crate::engine::tasks::{CreateTaskRequest, Task, TaskFilter, TaskType, status_to_task_status};
 use crate::store;
 use crate::store::BlockerSnapshot;
@@ -133,31 +135,6 @@ fn format_run_text(text: &str, verbose: bool, max: usize) -> String {
     }
 }
 
-/// Store-first status update for CLI: updates SQLite first, then mirrors to backend.
-async fn update_status_store_first(
-    store: Option<&Arc<TaskStore>>,
-    backend: &Arc<dyn ExternalBackend>,
-    repo: &str,
-    id: &ExternalId,
-    status: Status,
-) -> anyhow::Result<()> {
-    let db_status = status_to_task_status(status);
-    if let Some(s) = store
-        && let Ok(Some(store_id)) = s.resolve_task_id(repo, &id.0).await
-    {
-        s.update_status(store_id, db_status).await?;
-    }
-    if let Err(e) = backend.update_status(id, status).await {
-        tracing::warn!(
-            task_id = id.0,
-            ?status,
-            err = %e,
-            "failed to mirror status to backend — store is authoritative"
-        );
-    }
-    Ok(())
-}
-
 fn matches_project_filter(repo: &str, project: &str) -> bool {
     let repo_name = repo.rsplit('/').next().unwrap_or(repo);
     repo == project || repo_name == project || repo.ends_with(&format!("/{project}"))
@@ -202,11 +179,6 @@ fn refuse_if_done(resolved: &store::CliTaskRef, action: &str) -> anyhow::Result<
         "{} is done — {action} does not revive done tasks; file a new issue or task for follow-up work",
         resolved.display_spec()
     )
-}
-
-/// True when the task still has an open dependency and must stay `waiting`.
-async fn release_or_keep_waiting(store: &TaskStore, task_id: i64) -> anyhow::Result<bool> {
-    Ok(store.status_after_unblock(task_id).await? == TaskStatus::Waiting)
 }
 
 /// List tasks with optional filters.
@@ -1118,34 +1090,26 @@ pub async fn unblock(id: &str) -> anyhow::Result<()> {
     let s = Arc::new(cli::init_store().await?);
     let resolved = reference::resolve(&s, id).await?;
     refuse_if_done(&resolved, "unblock")?;
-    let store = Some(Arc::clone(&s));
     let repo = resolved.repo.clone();
     let shown = resolved.display_spec();
 
-    if resolved.is_internal() {
-        let store_id = resolved.require_store_id()?;
-        store::store_reset_counters(&store, &repo, &resolved.external_id).await;
-        if release_or_keep_waiting(&s, store_id).await? {
-            println!("Task {shown} stays waiting on an open dependency");
-        } else {
-            s.update_status(store_id, TaskStatus::New).await?;
+    let backend: Option<Arc<dyn ExternalBackend>> = if resolved.is_internal() {
+        None
+    } else {
+        Some(Arc::new(GitHubBackend::new(repo.clone())?))
+    };
+    let store_id = if resolved.is_internal() {
+        Some(resolved.require_store_id()?)
+    } else {
+        resolved.store_id
+    };
+    match unblock_task(&s, backend.as_ref(), &repo, &resolved.external_id, store_id).await? {
+        Unblocked::Waiting => println!("Task {shown} stays waiting on an open dependency"),
+        Unblocked::New if resolved.is_internal() => {
             println!("Unblocked {shown} (attempts reset, will be re-routed)");
         }
-        return Ok(());
+        Unblocked::New => println!("Unblocked {shown} (attempts reset)"),
     }
-
-    let backend: Arc<dyn ExternalBackend> = Arc::new(GitHubBackend::new(repo.clone())?);
-    let ext_id = ExternalId(resolved.external_id.clone());
-    store::store_reset_counters(&store, &repo, &ext_id.0).await;
-    if let Some(store_id) = resolved.store_id
-        && release_or_keep_waiting(&s, store_id).await?
-    {
-        let _ = backend.update_status(&ext_id, Status::Waiting).await;
-        println!("Task {shown} stays waiting on an open dependency");
-        return Ok(());
-    }
-    update_status_store_first(store.as_ref(), &backend, &repo, &ext_id, Status::New).await?;
-    println!("Unblocked {shown} (attempts reset)");
 
     Ok(())
 }

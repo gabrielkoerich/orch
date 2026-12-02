@@ -45,6 +45,16 @@ A `task` job whose agent must script an app, such as Mail.app over AppleScript, 
 4. Jobs skip if a previous task from the same job is still in-flight (`active_task_id`)
 5. Job-created tasks get `scheduled` and `job:{id}` labels
 
+## A blocked job task
+
+When a job is due and its last task (`active_task_id`) is blocked, orch unblocks that task and creates no new one. It resets the task's counters and moves it to `new`, as `orch task unblock` does, or to `waiting` while a dependency is open. The task resumes from its own worktree, branch and PR. `last_run` is written, so the retry happens once per schedule slot, and the cron schedule is the only pacing. A block that needs a person, such as a GitHub Actions billing failure, blocks again on each due run.
+
+When the task's PR was closed unmerged, a person rejected the work, so the task stays blocked and the job creates a new task. A done task also gets a new task. Bash jobs create no task and are not affected.
+
+A retry runs the body the task was created with, on the old branch. For a job whose prompt depends on the date, such as "review the last 7 days", a retry one slot later puts two periods in one PR.
+
+Skipping the job while its task is blocked was rejected: only a person clears a block, so the schedule would stop with no sign. Creating a new task on each run was rejected too: cleanup keeps blocked tasks, so their worktrees and branches pile up, and unblocking an old run later duplicates the newer one.
+
 ## Cron Expressions
 
 Standard cron syntax with aliases:
