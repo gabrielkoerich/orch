@@ -8,6 +8,7 @@ pub mod local;
 pub mod network;
 pub mod progress;
 mod storage;
+pub mod version;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -32,13 +33,16 @@ use openraft::{BasicNode, SnapshotPolicy};
 
 use crate::config as crate_config;
 use crate::store::TaskStore;
+use futures::future::join_all;
 
 pub use crate::store::{Command, Reply, Request};
 pub use storage::RaftStore;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::time;
 use tokio::time::Instant;
+use version::{Version, Versions};
 
 pub type NodeId = u64;
 
@@ -79,6 +83,7 @@ pub async fn start(store: &TaskStore, raft_db: &Path) -> anyhow::Result<Node> {
             secret: cfg.secret.clone(),
             voters: plan.voters.clone(),
             elect: plan.elect,
+            version: Version::current(),
         },
     )
     .await?;
@@ -106,11 +111,11 @@ async fn join_loop(node: Node, plan: config::Plan, cfg: config::ClusterConfig) {
         if let Ok(tailnet) = discovery::status().await {
             for peer in tailnet.peers.iter().filter(|p| p.online) {
                 let addr = format!("{}:{}", peer.ip, cfg.port);
-                if network::probe(&addr, &cfg.secret, Some(&peer.name))
-                    .await
-                    .is_none()
-                {
+                let Some(hello) = network::probe(&addr, &cfg.secret, Some(&peer.name)).await else {
                     continue;
+                };
+                if let Some(v) = hello.version {
+                    node.versions.saw_peer(v);
                 }
 
                 let join = network::Join {
@@ -138,6 +143,41 @@ pub struct Member {
     pub voter: bool,
     pub leader: bool,
     pub me: bool,
+    /// None when the node did not answer, or runs an orch from before versions were reported
+    #[serde(default)]
+    pub version: Option<Version>,
+    /// The version the node needs before it applies again
+    #[serde(default)]
+    pub needs_upgrade: Option<Version>,
+}
+
+/// The members with the version each one reports. Peers are asked over `hello`, which proves the secret
+pub async fn describe(node: &Node) -> Vec<Member> {
+    let mut members = members(node);
+    let Some(secret) = node.secret.clone() else {
+        return members;
+    };
+    let asks = members.iter().filter(|m| !m.me).map(|m| {
+        let secret = Arc::clone(&secret);
+        let addr = m.addr.clone();
+        async move { (addr.clone(), network::probe(&addr, &secret, None).await) }
+    });
+    let answers: BTreeMap<String, network::Hello> = join_all(asks)
+        .await
+        .into_iter()
+        .filter_map(|(addr, hello)| hello.map(|h| (addr, h)))
+        .collect();
+    for m in members.iter_mut().filter(|m| !m.me) {
+        if let Some(hello) = answers.get(&m.addr) {
+            m.version = hello.version;
+            m.needs_upgrade = hello.needs_upgrade;
+            if let Some(v) = hello.version {
+                node.versions.saw_peer(v);
+            }
+        }
+    }
+
+    members
 }
 
 pub fn members(node: &Node) -> Vec<Member> {
@@ -152,6 +192,10 @@ pub fn members(node: &Node) -> Vec<Member> {
             voter: voters.contains(id),
             leader: m.current_leader == Some(*id),
             me: *id == m.id,
+            version: (*id == m.id).then(|| node.versions.mine()).flatten(),
+            needs_upgrade: (*id == m.id)
+                .then(|| node.versions.needs_upgrade())
+                .flatten(),
         })
         .collect()
 }
@@ -178,6 +222,7 @@ pub struct Node {
     /// None on a single node, which has no peers to forward to
     secret: Option<Arc<str>>,
     server: Option<Arc<Notify>>,
+    versions: Arc<Versions>,
 }
 
 impl Debug for Node {
@@ -194,6 +239,17 @@ impl Node {
     /// certainly not applied is sent again
     pub async fn write(&self, req: Request) -> anyhow::Result<Reply> {
         let deadline = Instant::now() + Duration::from_secs(10);
+        // A held node is stepping aside as leader, so the write waits for the next one
+        while let Some(needed) = self.needs_upgrade()
+            && self.raft_leader()
+        {
+            if Instant::now() >= deadline {
+                anyhow::bail!("this node needs orch {needed} and no other node took the lead");
+            }
+
+            time::sleep(Duration::from_millis(200)).await;
+        }
+
         loop {
             let err = match self.raft.client_write(req.clone()).await {
                 Ok(r) => return Ok(r.data),
@@ -221,10 +277,30 @@ impl Node {
         }
     }
 
+    /// The node that runs the leader's phases. A node that stopped applying never does
     pub fn is_leader(&self) -> bool {
+        self.raft_leader() && self.needs_upgrade().is_none()
+    }
+
+    fn raft_leader(&self) -> bool {
         let m = self.raft.metrics();
         let m = m.borrow();
         m.current_leader == Some(m.id)
+    }
+
+    /// The version this node stamps on its writes. None on a single node
+    pub fn version(&self) -> Option<Version> {
+        self.versions.mine()
+    }
+
+    /// The version this node needs before it applies again, or None while it applies
+    pub fn needs_upgrade(&self) -> Option<Version> {
+        self.versions.needs_upgrade()
+    }
+
+    /// The highest version a peer that proved the secret reported
+    pub fn highest_peer_version(&self) -> Option<Version> {
+        self.versions.highest_peer()
     }
 
     pub async fn stop(self) {
@@ -245,6 +321,8 @@ pub struct NodeConfig {
     pub secret: String,
     pub voters: BTreeMap<NodeId, String>,
     pub elect: bool,
+    /// `Version::current()` outside tests, which start nodes of different versions in one process
+    pub version: Version,
 }
 
 impl Debug for NodeConfig {
@@ -255,6 +333,7 @@ impl Debug for NodeConfig {
             .field("addr", &self.addr)
             .field("voters", &self.voters)
             .field("elect", &self.elect)
+            .field("version", &self.version)
             .finish_non_exhaustive()
     }
 }
@@ -278,6 +357,7 @@ pub async fn start_single(store: &TaskStore, raft_db: &Path) -> anyhow::Result<N
         raft,
         secret: None,
         server: None,
+        versions: Arc::new(Versions::new(None)),
     };
     store.attach_node(node.clone());
     Ok(node)
@@ -302,7 +382,8 @@ pub async fn start_node_on(
     listener: TcpListener,
 ) -> anyhow::Result<Node> {
     let secret: Arc<str> = Arc::from(cfg.secret);
-    let raft_store = RaftStore::open(raft_db, store.clone()).await?;
+    let versions = Arc::new(Versions::new(Some(cfg.version)));
+    let raft_store = RaftStore::open_with(raft_db, store.clone(), Arc::clone(&versions)).await?;
     let (log, sm) = Adaptor::new(raft_store);
     let config = openraft::Config {
         enable_elect: cfg.elect,
@@ -311,8 +392,10 @@ pub async fn start_node_on(
     .validate()?;
     let network = network::HttpNetwork {
         secret: Arc::clone(&secret),
+        version: cfg.version,
     };
     let raft = Raft::new(cfg.id, Arc::new(config), network, log, sm).await?;
+    tokio::spawn(step_aside(raft.clone(), versions.subscribe()));
     let me = network::Hello {
         name: cfg.name,
         id: cfg.id,
@@ -320,8 +403,16 @@ pub async fn start_node_on(
         leader: None,
         term: 0,
         proof: String::new(),
+        version: Some(cfg.version),
+        needs_upgrade: None,
     };
-    let app = network::router(raft.clone(), Arc::clone(&secret), me, cfg.addr.clone());
+    let app = network::router(
+        raft.clone(),
+        Arc::clone(&secret),
+        me,
+        cfg.addr.clone(),
+        Arc::clone(&versions),
+    );
     let stop = Arc::new(Notify::new());
     let stopped = Arc::clone(&stop);
     tokio::spawn(async move {
@@ -334,7 +425,7 @@ pub async fn start_node_on(
         }
     });
     // initialize starts an election whatever enable_elect says, so a witness waits for the leader
-    if cfg.elect && !cfg.voters.is_empty() {
+    if cfg.elect && versions.needs_upgrade().is_none() && !cfg.voters.is_empty() {
         let members: BTreeMap<NodeId, BasicNode> = cfg
             .voters
             .into_iter()
@@ -349,9 +440,29 @@ pub async fn start_node_on(
         raft,
         secret: Some(secret),
         server: Some(stop),
+        versions,
     };
     store.attach_node(node.clone());
     Ok(node)
+}
+
+/**
+ * A node that stopped applying must not lead. openraft 0.9 has no call to hand the lead over, so
+ * the node stops electing and stops sending heartbeats, and the other voters elect a leader once
+ * its lease runs out. It keeps voting and receiving the log
+ **/
+async fn step_aside(raft: Raft, mut needs: watch::Receiver<Option<Version>>) {
+    loop {
+        if needs.borrow_and_update().is_some() {
+            raft.runtime_config().elect(false);
+            raft.runtime_config().heartbeat(false);
+            return;
+        }
+
+        if needs.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// A single node never sends an RPC. The tailnet transport replaces this

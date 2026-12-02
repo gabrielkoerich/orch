@@ -20,6 +20,7 @@ use axum::http::HeaderMap;
 use axum::http::header;
 use axum::routing;
 use openraft::{RaftSnapshotBuilder, RaftStorage};
+use version::{Version, Versions};
 
 async fn open(dir: &Path) -> TaskStore {
     TaskStore::open_single(&dir.join("orch.db")).await.unwrap()
@@ -533,6 +534,18 @@ async fn start_member(
     elect: bool,
     listener: TcpListener,
 ) -> Member {
+    start_member_on(dir, id, voters, secret, elect, listener, Version::current()).await
+}
+
+async fn start_member_on(
+    dir: &Path,
+    id: NodeId,
+    voters: &BTreeMap<NodeId, String>,
+    secret: &str,
+    elect: bool,
+    listener: TcpListener,
+    version: Version,
+) -> Member {
     let store = open(dir).await;
     let node = start_node_on(
         &store,
@@ -544,6 +557,7 @@ async fn start_member(
             secret: secret.into(),
             voters: voters.clone(),
             elect,
+            version,
         },
         listener,
     )
@@ -754,6 +768,7 @@ async fn a_learner_joins_through_any_node_and_catches_up() {
             secret: "s3cret".into(),
             voters: BTreeMap::new(),
             elect: true,
+            version: Version::current(),
         },
         learner_listener,
     )
@@ -837,6 +852,8 @@ async fn probe_never_sends_the_secret_and_rejects_a_peer_without_proof() {
                     leader: None,
                     term: 0,
                     proof: "00".into(),
+                    version: None,
+                    needs_upgrade: None,
                 })
             }
         }),
@@ -1154,4 +1171,243 @@ async fn a_snapshot_never_brings_in_local_keys() {
         store.kv_get("cooldown:claude").await.unwrap().as_deref(),
         Some("1")
     );
+}
+
+const OLD: Version = Version(1, 0, 0);
+const NEW: Version = Version(1, 1, 0);
+
+/// Node 1 leads, node 2 never elects, so the test knows which node proposes every entry
+async fn leader_and_follower(
+    dirs: &[tempfile::TempDir],
+    leader: Version,
+    follower: Version,
+) -> (BTreeMap<NodeId, String>, Member, Member) {
+    let (voters, mut listeners) = voters(2).await;
+    let a = start_member_on(
+        dirs[0].path(),
+        1,
+        &voters,
+        "s3cret",
+        true,
+        listeners.remove(&1).unwrap(),
+        leader,
+    )
+    .await;
+    let b = start_member_on(
+        dirs[1].path(),
+        2,
+        &voters,
+        "s3cret",
+        false,
+        listeners.remove(&2).unwrap(),
+        follower,
+    )
+    .await;
+    for _ in 0..200 {
+        if a.node.is_leader() {
+            break;
+        }
+
+        time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(a.node.is_leader(), "node 1 never led");
+    (voters, a, b)
+}
+
+async fn wait_for_kv(store: &TaskStore, key: &str) -> Option<String> {
+    for _ in 0..200 {
+        if let Some(v) = store.kv_get(key).await.unwrap() {
+            return Some(v);
+        }
+
+        time::sleep(Duration::from_millis(50)).await;
+    }
+    None
+}
+
+#[test]
+fn versions_compare_as_three_numbers() {
+    assert_eq!("0.110.0".parse::<Version>().unwrap(), Version(0, 110, 0));
+    assert!("0.110.0".parse::<Version>().unwrap() > "0.99.9".parse().unwrap());
+    assert_eq!("1.2.3-rc1".parse::<Version>().unwrap(), Version(1, 2, 3));
+    assert!("1.2".parse::<Version>().is_err());
+    assert!(
+        version::may_apply(OLD, None),
+        "no stamp is older than any version"
+    );
+    assert!(version::may_apply(NEW, Some(OLD)));
+    assert!(!version::may_apply(OLD, Some(NEW)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_of_the_same_version_replicate() {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (_, a, b) = leader_and_follower(&dirs, NEW, NEW).await;
+    a.store.kv_set("cooldown:claude", "1").await.unwrap();
+    assert_eq!(
+        wait_for_kv(&b.store, "cooldown:claude").await.as_deref(),
+        Some("1")
+    );
+    assert_eq!(b.node.needs_upgrade(), None);
+    assert_eq!(b.node.highest_peer_version(), Some(NEW));
+    a.node.stop().await;
+    b.node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_node_stops_at_a_newer_entry_and_catches_up_once_upgraded() {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (voters, a, b) = leader_and_follower(&dirs, NEW, OLD).await;
+    a.store.kv_set("cooldown:claude", "1").await.unwrap();
+    let id = a.store.create(&new_task("new", "")).await.unwrap();
+
+    for _ in 0..200 {
+        if b.node.needs_upgrade().is_some() {
+            break;
+        }
+
+        time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(b.node.needs_upgrade(), Some(NEW));
+    assert!(!b.node.is_leader());
+    assert_eq!(b.node.highest_peer_version(), Some(NEW));
+    time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(b.store.kv_get("cooldown:claude").await.unwrap(), None);
+    assert!(b.store.get(id).await.is_err());
+    let me = members(&b.node).into_iter().find(|m| m.me).unwrap();
+    assert_eq!((me.version, me.needs_upgrade), (Some(OLD), Some(NEW)));
+
+    b.node.stop().await;
+    // A restart on the same version stays stopped
+    let b = start_member_on(
+        dirs[1].path(),
+        2,
+        &voters,
+        "s3cret",
+        false,
+        TcpListener::bind(&voters[&2]).await.unwrap(),
+        OLD,
+    )
+    .await;
+    assert_eq!(b.node.needs_upgrade(), Some(NEW));
+    time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(b.store.kv_get("cooldown:claude").await.unwrap(), None);
+    b.node.stop().await;
+
+    let b = start_member_on(
+        dirs[1].path(),
+        2,
+        &voters,
+        "s3cret",
+        false,
+        TcpListener::bind(&voters[&2]).await.unwrap(),
+        NEW,
+    )
+    .await;
+    assert_eq!(b.node.needs_upgrade(), None);
+    assert_eq!(wait_for_task(&b.store, id).await.title, "new");
+    assert_eq!(
+        b.store.kv_get("cooldown:claude").await.unwrap().as_deref(),
+        Some("1")
+    );
+    a.node.stop().await;
+    b.node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_node_applies_older_entries() {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (_, a, b) = leader_and_follower(&dirs, OLD, NEW).await;
+    a.store.kv_set("cooldown:claude", "1").await.unwrap();
+    assert_eq!(
+        wait_for_kv(&b.store, "cooldown:claude").await.as_deref(),
+        Some("1")
+    );
+    assert_eq!(b.node.needs_upgrade(), None);
+    a.node.stop().await;
+    b.node.stop().await;
+}
+
+#[tokio::test]
+async fn an_older_node_refuses_a_snapshot_from_a_newer_one() {
+    let a_dir = tempfile::tempdir().unwrap();
+    let a = open(a_dir.path()).await;
+    a.kv_set("cooldown:claude", "1").await.unwrap();
+    let mut a_raft = RaftStore::open_with(
+        &a_dir.path().join("raft.db"),
+        a.clone(),
+        Arc::new(Versions::new(Some(NEW))),
+    )
+    .await
+    .unwrap();
+    let snap = a_raft.build_snapshot().await.unwrap();
+
+    let b_dir = tempfile::tempdir().unwrap();
+    let b = open(b_dir.path()).await;
+    b.kv_set("cooldown:stale", "x").await.unwrap();
+    let old = Arc::new(Versions::new(Some(OLD)));
+    let mut b_raft =
+        RaftStore::open_with(&b_dir.path().join("raft.db"), b.clone(), Arc::clone(&old))
+            .await
+            .unwrap();
+    b_raft
+        .install_snapshot(&snap.meta, snap.snapshot)
+        .await
+        .unwrap();
+    assert_eq!(old.needs_upgrade(), Some(NEW));
+    assert_eq!(b.kv_get("cooldown:claude").await.unwrap(), None);
+    assert_eq!(
+        b.kv_get("cooldown:stale").await.unwrap().as_deref(),
+        Some("x")
+    );
+
+    // The stop outlives a restart on the old version and clears on the new one
+    let again = Arc::new(Versions::new(Some(OLD)));
+    RaftStore::open_with(&b_dir.path().join("raft.db"), b.clone(), Arc::clone(&again))
+        .await
+        .unwrap();
+    assert_eq!(again.needs_upgrade(), Some(NEW));
+    let upgraded = Arc::new(Versions::new(Some(NEW)));
+    RaftStore::open_with(&b_dir.path().join("raft.db"), b, Arc::clone(&upgraded))
+        .await
+        .unwrap();
+    assert_eq!(upgraded.needs_upgrade(), None);
+}
+
+#[test]
+fn a_hello_or_request_from_an_older_peer_parses() {
+    let hello: network::Hello =
+        serde_json::from_str(r#"{"name":"m1","id":1,"witness":false,"proof":"ab"}"#).unwrap();
+    assert_eq!((hello.version, hello.needs_upgrade), (None, None));
+
+    let req: Request = serde_json::from_str(
+        r#"{"now":"2026-01-02T03:04:05Z","cmd":{"op":"kv_delete","key":"cooldown:x"}}"#,
+    )
+    .unwrap();
+    assert_eq!(req.version, None);
+    let stamped = Request {
+        version: Some(NEW),
+        ..req
+    };
+    let json = serde_json::to_string(&stamped).unwrap();
+    assert!(json.contains(r#""version":"1.1.0""#), "{json}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_leader_steps_aside_for_a_write_from_a_newer_node() {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (_, a, b) = leader_and_follower(&dirs, OLD, NEW).await;
+    b.node.raft.runtime_config().elect(true);
+
+    b.store.kv_set("cooldown:claude", "1").await.unwrap();
+    assert_eq!(a.node.needs_upgrade(), Some(NEW));
+    assert!(b.node.is_leader(), "the newer node took the lead");
+    assert_eq!(
+        b.store.kv_get("cooldown:claude").await.unwrap().as_deref(),
+        Some("1")
+    );
+    time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(a.store.kv_get("cooldown:claude").await.unwrap(), None);
+    a.node.stop().await;
+    b.node.stop().await;
 }
