@@ -49,7 +49,6 @@ use chrono::{DateTime, Utc};
 use futures::future::join_all;
 pub use history::{activity_log, history, inspect, logs, runs};
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::Arc;
 
 /// Format a timestamp as a human-readable age (e.g. "5m", "2h", "3d").
@@ -1289,9 +1288,7 @@ pub async fn attach(id: &str) -> anyhow::Result<()> {
     let task = reference::resolve(&store, id).await?;
     let tmux = TmuxManager::new();
     let session = tmux.session_name(&task.repo, &task.external_id);
-    let status = Command::new("tmux")
-        .args(["attach-session", "-t", &session])
-        .status_with_context()?;
+    let status = tmux.attach_command(&session).status_with_context()?;
 
     if !status.success() {
         anyhow::bail!("no active session for task {}", task.display_spec());

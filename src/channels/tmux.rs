@@ -11,12 +11,12 @@
 use super::{Channel, IncomingMessage, OutgoingMessage};
 use crate::channels::transport::Transport;
 use crate::sys::cmd::CommandErrorContext;
+use crate::sys::tmux;
 use async_trait::async_trait;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::sync::Arc;
-use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::Receiver;
 
@@ -68,7 +68,8 @@ impl Channel for TmuxChannel {
 
     async fn health_check(&self) -> anyhow::Result<()> {
         // Check if tmux server is running
-        let output = Command::new("tmux")
+        let output = tmux::default_server()
+            .command()
             .args(["list-sessions"])
             .output_with_context()
             .await?;
@@ -81,20 +82,14 @@ impl Channel for TmuxChannel {
 
 /// Send keystrokes to a tmux session.
 pub async fn send_keys(session: &str, text: &str) -> anyhow::Result<()> {
-    let output = Command::new("tmux")
-        .args(["send-keys", "-t", session, text, "Enter"])
-        .output_with_context()
-        .await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("tmux send-keys failed: {stderr}");
-    }
-    Ok(())
+    Ok(tmux::default_server().send_keys(session, text).await?)
 }
 
-/// Capture the current content of a tmux pane.
+/// Capture the whole history of a tmux pane. A session that is gone is an error here, which
+/// is how the capture service learns that a session ended
 pub async fn capture_pane(session: &str) -> anyhow::Result<String> {
-    let output = Command::new("tmux")
+    let output = tmux::default_server()
+        .command()
         .args(["capture-pane", "-t", session, "-p", "-S", "-"])
         .output_with_context()
         .await?;
@@ -107,35 +102,16 @@ pub async fn capture_pane(session: &str) -> anyhow::Result<String> {
 
 /// List active tmux sessions matching the orch- prefix.
 pub async fn list_orch_sessions() -> anyhow::Result<Vec<String>> {
-    let output = Command::new("tmux")
-        .args(["list-sessions", "-F", "#{session_name}"])
-        .output_with_context()
-        .await?;
-    if !output.status.success() {
-        return Ok(vec![]);
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|s| s.starts_with("orch-"))
-        .map(String::from)
-        .collect())
+    let sessions = tmux::default_server().list().await?;
+    Ok(sessions.into_iter().map(|session| session.name).collect())
 }
 
 /// Check if a tmux session is dead (no longer exists).
 ///
-/// Best-effort check — spawns `tmux has-session` to verify.
 /// Used by the capture service to detect ended sessions and send
 /// final output chunks.
 pub async fn is_session_dead(session: &str) -> bool {
-    let output = Command::new("tmux")
-        .args(["has-session", "-t", session])
-        .output_with_context()
-        .await;
-
-    match output {
-        Ok(output) => !output.status.success(),
-        Err(_) => true,
-    }
+    !tmux::default_server().exists(session).await
 }
 
 // Capture loop removed — output streaming handled by CaptureService.

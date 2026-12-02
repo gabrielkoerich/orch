@@ -111,6 +111,7 @@ scopeguard = "1"
 openraft = { version = "0.9.25", features = ["serde"] }
 sandbox-jail = "0.4"
 jsonwebtoken = "9"
+tmux-sessions = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

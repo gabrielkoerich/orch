@@ -15,6 +15,7 @@ use crate::store::TaskStatus;
 use crate::store::TaskStore;
 use crate::store::store_log_activity;
 use crate::sys::cmd::CommandErrorContext;
+use crate::sys::tmux;
 use dashmap::{DashMap, DashSet};
 use futures::future;
 use std::collections::HashMap;
@@ -1512,30 +1513,13 @@ pub(crate) async fn delete_branches(task_id: &str, br: &str, repo_root: &Path) {
     }
 }
 
-/// Returns `true` if any active tmux pane has its cwd inside `worktree`.
-///
-/// Uses `tmux list-panes -a -F '#{pane_current_path}'` to enumerate all
-/// pane working directories across every session. If tmux is not running
-/// (command fails), we conservatively return `false` so cleanup can proceed.
+/// Returns `true` if any active tmux pane has its cwd inside `worktree`, across every session.
+/// When tmux is not installed the answer is `false`, so cleanup can proceed
 async fn is_worktree_in_active_session(worktree: &Path) -> bool {
-    let output = Command::new("tmux")
-        .args(["list-panes", "-a", "-F", "#{pane_current_path}"])
-        .output()
-        .await;
-
-    match output {
-        Ok(o) if o.status.success() => {
-            let worktree_str = worktree.to_string_lossy();
-            String::from_utf8_lossy(&o.stdout).lines().any(|line| {
-                let pane_path = line.trim();
-                // Match exact path or any path that starts with worktree + separator.
-                pane_path == worktree_str.as_ref()
-                    || pane_path.starts_with(&format!("{worktree_str}/"))
-            })
-        }
-        // tmux not running or no sessions — treat as safe to clean.
-        _ => false,
-    }
+    let Ok(panes) = tmux::default_server().pane_paths().await else {
+        return false;
+    };
+    panes.iter().any(|pane| pane.starts_with(worktree))
 }
 
 /// Returns how many hours old the worktree directory is, based on its mtime.
