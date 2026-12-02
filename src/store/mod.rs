@@ -430,6 +430,11 @@ pub enum Command {
         term: i64,
         status: TaskStatus,
     },
+    /// The owner renews its lease on every run it holds, see `tasks::apply::renew_leases`
+    TaskRenewLeases {
+        node: String,
+        secs: i64,
+    },
     MoveRepo {
         old: String,
         new: String,

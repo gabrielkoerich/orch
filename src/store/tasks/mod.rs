@@ -36,10 +36,10 @@ pub(crate) const TASK_COLS: &str = "id, external_id, repo, origin, title, body, 
     memory, delegations, created_at, updated_at, \
      review_invocations, needs_review_refires, push_failures, auto_unblock_count, auto_unblock_last_at, \
      ci_recovery_count, auto_unblock_last_reason, no_code_reroutes, network_retries, no_code_last_agent, \
-     owner_node, timeout_retries, owner_term";
+     owner_node, timeout_retries, owner_term, lease_until";
 
 /// Number of columns in TASK_COLS (used for diagnostic verification).
-pub(crate) const TASK_COLS_COUNT: usize = 62;
+pub(crate) const TASK_COLS_COUNT: usize = 63;
 
 /// Explicit column list for `SELECT` queries on the `task_runs` table.
 const TASK_RUN_COLS: &str = "id, task_id, attempt, run_type, agent, model, command, prompt, env_vars, \
@@ -64,6 +64,7 @@ const ALLOWED_FIELDS: &[&str] = &[
     "worktree_cleaned",
     "owner_node",
     "owner_term",
+    "lease_until",
     "summary",
     "last_error",
     "parent_id",
@@ -248,6 +249,9 @@ pub struct Task {
     /// The leader's term when it assigned the task to `owner_node`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_term: Option<i64>,
+    /// When the owner's lease runs out, RFC 3339. The owner renews it while it runs the task
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_until: Option<String>,
     pub summary: String,
     pub last_error: String,
     pub parent_id: Option<i64>,
@@ -1025,6 +1029,7 @@ impl TaskStore {
             worktree_cleaned: row.try_get::<i32, _>("worktree_cleaned").unwrap_or(0) != 0,
             owner_node: row.try_get("owner_node").unwrap_or(None),
             owner_term: row.try_get("owner_term").unwrap_or(None),
+            lease_until: row.try_get("lease_until").unwrap_or(None),
             summary: row.try_get("summary").unwrap_or_default(),
             last_error: row.try_get("last_error").unwrap_or_default(),
             parent_id: row.try_get("parent_id").unwrap_or(None),

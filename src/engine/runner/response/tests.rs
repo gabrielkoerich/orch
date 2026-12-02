@@ -72,6 +72,7 @@ fn fallback_retry_count_uses_larger_network_retry_streak() {
         worktree_cleaned: false,
         owner_node: None,
         owner_term: None,
+        lease_until: None,
         summary: String::new(),
         last_error: String::new(),
         parent_id: None,

@@ -5,5 +5,6 @@ pub mod control;
 pub(super) mod registry;
 pub mod relay;
 pub(super) mod serve;
+pub(crate) mod shutdown;
 pub(super) mod startup;
 pub(crate) mod upgrade;

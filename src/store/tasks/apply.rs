@@ -3,6 +3,7 @@ use super::{
     UpsertExternalCmd, sanitize_activity_details, sql_value_for_task_field,
 };
 use crate::store::{Command, Reply};
+use chrono::{DateTime, Duration, Utc};
 use sqlx::SqliteConnection;
 
 async fn previous(
@@ -163,7 +164,7 @@ pub(crate) async fn upsert_external(
 }
 
 /// A status change ends the run that `owner_node` held, unless the change assigns a new one
-const CLEAR_OWNER: &str = "owner_node = NULL, owner_term = NULL";
+const CLEAR_OWNER: &str = "owner_node = NULL, owner_term = NULL, lease_until = NULL";
 
 /// Give an assigned run back: move the task to `status` and clear its owner, only while `node`
 /// still holds it under `term`. False when a newer assignment or a status change came first
@@ -177,7 +178,7 @@ pub(crate) async fn release(
 ) -> anyhow::Result<bool> {
     let prev = previous(conn, id).await?;
     let done = sqlx::query(
-        "UPDATE tasks SET status = ?, owner_node = NULL, owner_term = NULL, updated_at = ?
+        "UPDATE tasks SET status = ?, owner_node = NULL, owner_term = NULL, lease_until = NULL, updated_at = ?
          WHERE id = ? AND owner_node = ? AND owner_term = ? AND status IN ('in_progress', 'in_review')",
     )
     .bind(status.as_str())
@@ -195,6 +196,33 @@ pub(crate) async fn release(
     }
 
     Ok(done)
+}
+
+/**
+ * Set `lease_until` to `now` plus `secs` on every run `node` holds. It leaves `updated_at` alone,
+ * so a renewal never makes a task look fresh to the stuck checks. A `secs` of 0 ends the lease at
+ * once, as a node that shuts down does
+ **/
+pub(crate) async fn renew_leases(
+    conn: &mut SqliteConnection,
+    now: &str,
+    node: &str,
+    secs: i64,
+) -> anyhow::Result<u64> {
+    let until = DateTime::parse_from_rfc3339(now)?
+        .with_timezone(&Utc)
+        .checked_add_signed(Duration::seconds(secs))
+        .ok_or_else(|| anyhow::anyhow!("lease of {secs}s overflows"))?;
+    let renewed = sqlx::query(
+        "UPDATE tasks SET lease_until = ?
+         WHERE owner_node = ? AND status IN ('in_progress', 'in_review')",
+    )
+    .bind(until.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+    .bind(node)
+    .execute(conn)
+    .await?
+    .rows_affected();
+    Ok(renewed)
 }
 
 fn ensure_allowed(updates: &[(String, serde_json::Value)]) -> anyhow::Result<()> {
@@ -328,7 +356,7 @@ pub(crate) async fn reset_to_new(
     let prev = previous(conn, id).await?;
     if keep_branch {
         sqlx::query(
-            "UPDATE tasks SET status = 'new', worktree = '', worktree_cleaned = 0, block_reason = NULL, owner_node = NULL, owner_term = NULL, updated_at = ? WHERE id = ?",
+            "UPDATE tasks SET status = 'new', worktree = '', worktree_cleaned = 0, block_reason = NULL, owner_node = NULL, owner_term = NULL, lease_until = NULL, updated_at = ? WHERE id = ?",
         )
         .bind(now)
         .bind(id)
@@ -336,7 +364,7 @@ pub(crate) async fn reset_to_new(
         .await?;
     } else {
         sqlx::query(
-            "UPDATE tasks SET status = 'new', branch = '', worktree = '', worktree_cleaned = 0, block_reason = NULL, owner_node = NULL, owner_term = NULL, updated_at = ? WHERE id = ?",
+            "UPDATE tasks SET status = 'new', branch = '', worktree = '', worktree_cleaned = 0, block_reason = NULL, owner_node = NULL, owner_term = NULL, lease_until = NULL, updated_at = ? WHERE id = ?",
         )
         .bind(now)
         .bind(id)
@@ -627,6 +655,9 @@ pub(crate) async fn run(
             term,
             status,
         } => Reply::Bool(release(conn, now, id, &node, term, status).await?),
+        Command::TaskRenewLeases { node, secs } => {
+            Reply::Count(renew_leases(conn, now, &node, secs).await?)
+        }
         Command::TaskMarkCleaned { id } => {
             mark_cleaned(conn, now, id).await?;
             Reply::Done
@@ -649,7 +680,7 @@ pub(crate) async fn set_waiting(
     let to = if waiting { "waiting" } else { "new" };
     sqlx::query(
         "UPDATE tasks
-         SET status = ?, block_reason = NULL, branch = '', worktree = '', owner_node = NULL, owner_term = NULL,
+         SET status = ?, block_reason = NULL, branch = '', worktree = '', owner_node = NULL, owner_term = NULL, lease_until = NULL,
              updated_at = ?
          WHERE id = ?",
     )

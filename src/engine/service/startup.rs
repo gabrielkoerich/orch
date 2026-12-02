@@ -156,6 +156,13 @@ pub(crate) async fn reconcile_startup_worktrees(
             };
 
             let task = engine.store.get(store_id).await?;
+            // A worktree here for a task another node holds is left alone, see `reconciles_here`
+            if !engine.store.reconciles_here(&task) {
+                tracing::info!(repo = %engine.repo, task_id = %task_id, owner = task.owner_node.as_deref().unwrap_or("-"), "worktree of a task this node does not hold, leaving it");
+                valid_kept += 1;
+                continue;
+            }
+
             let branch_name = if task.branch.is_empty() {
                 name
             } else {
