@@ -90,6 +90,7 @@ cluster:
 | `cluster.port` | `7420` | Port the cluster listens on, on the Tailscale address only |
 | `cluster.voters` | none | Node names of the voters, the same list on every machine. A machine not in the list is a learner |
 | `cluster.witness` | `false` | This machine votes but never leads and runs no agents. It must be in `voters` |
+| `cluster.auto_upgrade` | `false` | This machine upgrades itself to the highest orch version in the cluster. See [Automatic upgrades](#automatic-upgrades) |
 
 You list no IP addresses. Each machine reads its own address and the voters' addresses from `tailscale status`, including voters that are offline.
 
@@ -154,6 +155,33 @@ Upgrade one machine at a time. Once a newer machine writes, each older machine s
 After `orch service restart` on the new version, the machine applies the changes it missed and catches up. A restart on the old version stays stopped.
 
 A newer machine applies changes from older ones. Upgrade a voter that can lead first. A write from a newer learner or witness makes an older leader step aside, and the next older leader does the same, so until a voter that can lead runs the new version the cluster has no leader. A stopped machine still stores the log and counts toward the majority.
+
+### Automatic upgrades
+
+With `cluster.auto_upgrade: true`, a machine below the highest version in the cluster upgrades itself. It learns the versions from members that proved the secret. Without the setting, the machine only shows `needs upgrade` and waits for you.
+
+Every minute the machine checks its peers, and it upgrades when all of these hold:
+
+- A peer runs a higher version. A machine never downgrades.
+- It is its turn. Of the members that answer, run a lower version and have the setting on, the one with the lowest node id goes first.
+- It is a learner, or every other voter answers.
+- It has no task or review session running.
+
+It then upgrades the way orch was installed, read from the path of the running binary, and restarts the service with the same command as `orch service restart`, so graceful shutdown runs.
+
+| Install | Command |
+|---|---|
+| Homebrew | `brew upgrade orch`. Brew installs the latest release, which can be newer than the cluster's version. The other machines then follow it |
+| cargo | `cargo binstall --no-confirm orch-cli@<version>`, the exact version, into the directory orch runs from. `cargo-binstall` must be next to orch or in the cargo bin directory, since the service has no shell `PATH` |
+| Other | None. The machine logs a warning once and stays in `needs upgrade` |
+
+A failed upgrade, for example a version that crates.io does not have yet, is retried after 5 minutes, then 10, up to 2 hours. `orch nodes` shows the last error as `upgrade failed: <error>` in `STATE`.
+
+Costs:
+
+- The service runs `brew` or `cargo binstall` on its own.
+- A bad release reaches every machine with the setting on within minutes.
+- While versions differ, older machines apply nothing. If they are a majority of the voters, decisions pause until they finish.
 
 ## Security
 

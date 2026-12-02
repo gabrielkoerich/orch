@@ -255,6 +255,35 @@ Rejected:
 - Following the leader's version. A node that sleeps is often not the leader, and a node cannot go back to an older version once its migrations ran.
 - Blocking inside apply until an upgrade. It holds `Adaptor`'s lock and stops the Raft core.
 
+### Automatic upgrade
+
+`cluster.auto_upgrade` (default `false`) lets a node upgrade itself to the highest version in the cluster. The owner approved it as the one exception to the operator-only upgrade rule in `AGENTS.md`. The code is `src/engine/service/upgrade.rs`.
+
+| Piece | How |
+|---|---|
+| Target | `Versions::target()`: the highest of the peer versions and the held version, when above the node's own. Peer versions come only from nodes that proved the secret, and parse as three numbers |
+| Turn | `turn()`: among the members that answered `hello`, run a lower version and report `auto_upgrade`, the lowest node id goes first. A node with the setting off holds no one. A voter waits until every other voter answers |
+| Sessions | The node waits until it has no live tmux task or review session |
+| Install | Read from the running binary's path: a `/Cellar/orch/` keg is Homebrew, a cargo bin directory is cargo. Tools are found by full path |
+| Upgrade | `brew upgrade orch`, or `cargo-binstall binstall --no-confirm --disable-strategies compile --install-path <bin dir> orch-cli@<target>`. The version is an argument, never a shell string. The new binary's `--version` must be above the running one |
+| Restart | The command `orch service restart` runs, spawned in its own process group so stopping the service does not stop it |
+| Failure | Retries after 5 minutes, doubling to 2 hours, kept in memory. `hello` and `orch nodes` carry the last error |
+
+`hello` gains `auto_upgrade` and `upgrade_error`, both `#[serde(default)]`. `Member.answered` is set for a node that answered.
+
+Rejected:
+
+- Downloading release binaries directly. It would replace a binary that Homebrew or cargo owns.
+- Upgrading while sessions run. A restart resets the node's running tasks.
+
+Costs:
+
+- The service runs `brew` or `cargo binstall` on its own when the setting is on.
+- A bad release reaches every node with the setting on within minutes.
+- While versions differ, older nodes apply nothing. If they are a majority of voters, decisions pause until they finish.
+- A node checks, then restarts. A session the leader dispatches in between is reset by graceful shutdown.
+- Two learners can overlap when the first restarts between the second's checks, since a restarting node does not answer.
+
 ## Deployment on the current tailnet
 
 | Node | OS | Role | Projects | Why |
