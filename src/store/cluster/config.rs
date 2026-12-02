@@ -15,6 +15,8 @@ pub struct ClusterConfig {
     pub voters: Vec<String>,
     /// Votes but never leads, runs no agents
     pub witness: bool,
+    /// Upgrade this machine to the highest orch version in the cluster
+    pub auto_upgrade: bool,
 }
 
 impl ClusterConfig {
@@ -36,11 +38,13 @@ impl ClusterConfig {
             .map(|v| v.to_ascii_lowercase())
             .collect();
         let witness = config::get("cluster.witness").is_ok_and(|w| w == "true");
+        let auto_upgrade = config::get("cluster.auto_upgrade").is_ok_and(|w| w == "true");
         Ok(Some(Self {
             secret,
             port,
             voters,
             witness,
+            auto_upgrade,
         }))
     }
 }
@@ -132,6 +136,7 @@ mod tests {
             port: 7420,
             voters: vec!["m1-max".into(), "legion".into(), "vpsbr".into()],
             witness,
+            auto_upgrade: false,
         }
     }
 

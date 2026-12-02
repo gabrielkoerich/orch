@@ -49,6 +49,13 @@ pub async fn run() -> anyhow::Result<()> {
         if !online {
             state.push("offline");
         }
+        let failed = m
+            .answered
+            .and_then(|a| a.upgrade_error)
+            .map(|e| format!("upgrade failed: {e}"));
+        if let Some(failed) = &failed {
+            state.push(failed.as_str());
+        }
         println!(
             "{name:<20} {:<22} {role:<8} {version:<10} {}",
             m.addr,

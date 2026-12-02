@@ -73,6 +73,12 @@ pub struct Hello {
     /// The version the node needs before it applies again
     #[serde(default)]
     pub needs_upgrade: Option<Version>,
+    /// The node upgrades itself, so a lower node waits its turn behind it
+    #[serde(default)]
+    pub auto_upgrade: bool,
+    /// Why the node's last upgrade failed
+    #[serde(default)]
+    pub upgrade_error: Option<String>,
 }
 
 /// HMAC-SHA256 under the cluster secret, in hex. Proves the secret without sending it
@@ -165,6 +171,7 @@ async fn hello(State(a): State<App>, headers: HeaderMap) -> Response {
         term: m.current_term,
         proof: mac(&a.secret, &["hello", &nonce, &a.me.name, &a.addr]),
         needs_upgrade: a.versions.needs_upgrade(),
+        upgrade_error: a.versions.upgrade_error(),
         ..(*a.me).clone()
     })
     .into_response()

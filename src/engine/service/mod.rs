@@ -5,3 +5,4 @@ pub mod control;
 pub mod relay;
 pub(super) mod serve;
 pub(super) mod startup;
+pub(crate) mod upgrade;
