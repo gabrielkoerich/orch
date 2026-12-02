@@ -112,6 +112,33 @@ Fencing:
 
 GitHub writes go through an outbox in the Raft state. The leader records a label, comment or merge as pending, runs it, and marks it done. A new leader retries what is pending, so every outbox operation must be idempotent. The rate limit state is shared, so a 429 pauses every node.
 
+The outbox is built in `src/backends/outbox/`:
+
+| Piece | How |
+|---|---|
+| Row | A replicated kv row `outbox:<nanos>-<id>` holding `{repo, op}`. The proposer makes the key, so apply stays deterministic. A sent row is deleted, so the snapshot holds only pending rows. No migration |
+| Ops | `status`, `add_labels`, `remove_label`, `comment`, `merge` |
+| Live write | `outbox::wrap` wraps the engine's `ExternalBackend` when a node is attached. On the leader: claim the key in memory, record the row (5 s timeout, a leader with no majority never commits), `ensure_majority` (`ensure_linearizable`, 5 s timeout), send, delete. On failure it returns `outbox::Fenced` and the row stays |
+| Follower | Records the row, forwarded to the leader, and returns. A merge returns `Fenced` |
+| Retry | `retry_pending` once per sync pass on the leader, before the per-project syncs, so a retried merge never runs next to `auto_merge_pr`. It skips keys this process holds, sends the newest status per issue and drops older ones, and drops a failed retry with a warning. `auto_merge_pr` takes "already merged" as success |
+| Newer status | Recording a status deletes the older pending status rows for the same issue, so a retry never sends a label older than one already sent |
+| Comment | The body is redacted, then ends with `<!-- orch-outbox:<id> -->`. A retry lists every comment on the issue, from any author, and skips a posted one |
+| Merge | `outbox::merge` in `auto_merge_pr` and the CI recovery merge. It carries the head SHA, so GitHub refuses a stale head. A `Fenced` merge leaves the task approved |
+| Fence only | `create_task`, `create_sub_task`, `add_dependency`, reactions, `ensure_status_label`, project board writes. Checked on the leader, sent directly on a follower that knows a leader, refused on a node that knows none |
+| One machine | No node, so `wrap` returns the backend itself and `outbox::merge` calls `merge_pr` |
+
+Rejected:
+
+- Retrying from the engine's in-memory state. A new leader does not have it.
+- Reading back from GitHub to find what was written. It costs rate limit and has no compare-and-swap. A comment lists the issue's comments on a retry only.
+- Keeping a failed write for another retry. A status label could then land after a newer one the engine sent.
+
+Costs:
+
+- Each label change or comment on the leader adds two Raft commits and one heartbeat round.
+- A leader that lost the majority waits up to 10 s per write before it gives up.
+- Pull request writes (opening, reviews, check runs, pull request comments, branch updates) are not fenced yet.
+
 Recovery checks the owner node's lease in place of the local tmux check. A task on an offline node waits for it (see Progress records). A worker shutdown touches only that worker's sessions and never labels.
 
 ## Leading and hosting are separate

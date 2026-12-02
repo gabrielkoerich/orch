@@ -43,6 +43,7 @@ use runner::WeightSignal;
 // AtomicBool/Ordering removed — shutdown is now immediate (reset tasks + break)
 use crate::backends::Status;
 use crate::backends::github::GitHubBackend;
+use crate::backends::outbox;
 use crate::engine::review as engine_review;
 use crate::engine::tasks as engine_tasks;
 use crate::security::secret_ref;
@@ -221,7 +222,7 @@ fn start_relay_client(store: &Arc<TaskStore>, notify: &Arc<Notify>) {
 }
 
 /**
- * Runs `sync_tick` for every project at once, then the tail that is the same for all of them,
+ * Sends the pending outbox rows, runs `sync_tick` for every project at once, then the tail that is the same for all of them,
  * in a spawned task. Sync time is the slowest project instead of the sum of all of them
  * (#3864). The caller must already hold `sync_in_progress`; this releases it when done
  **/
@@ -249,6 +250,7 @@ fn spawn_sync_pass(
 
     tokio::spawn(async move {
         let started = Instant::now();
+        sync::sync_shared_head(engines.first().map(|e| &e.store)).await;
         let mut passes = Vec::with_capacity(engines.len());
         for engine in &engines {
             passes.push(REPO_CONTEXT.scope(
@@ -668,6 +670,7 @@ async fn connect_project_engine(
     event_tx: Option<Sender<events::TaskEvent>>,
 ) -> anyhow::Result<ProjectEngine> {
     let backend: Arc<dyn ExternalBackend> = Arc::new(GitHubBackend::new(repo.clone())?);
+    let backend = outbox::wrap(backend, &store, &repo);
 
     // A failed health check (rate limit, network, auth) must not drop the project: it would have
     // no review subscriber until the next restart. Later ticks hit the API again and retry on
