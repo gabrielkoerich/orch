@@ -264,8 +264,14 @@ pub fn spawn(
                     }
 
                     // In a cluster the leader picks the node that runs the review
-                    let assignment = match assign::place(&store, &repo, None, TaskStatus::InReview)
-                        .await
+                    let assignment = match assign::place(
+                        &store,
+                        &repo,
+                        None,
+                        TaskStatus::InReview,
+                        None,
+                    )
+                    .await
                     {
                         Placement::Single => None,
                         Placement::Here(a) => Some(a),

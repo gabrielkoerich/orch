@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use super::*;
 use crate::store::cluster::version::Version;
-use crate::store::cluster::{Node, NodeConfig, NodeId, start_node_on, start_single};
+use crate::store::cluster::{
+    Node, NodeConfig, NodeId, settled_leader, start_node_on, start_single,
+};
 use tokio::net::TcpListener;
 
 /// Records every call that reaches GitHub
@@ -201,29 +203,16 @@ async fn three_voters(dirs: &[tempfile::TempDir]) -> BTreeMap<NodeId, Member> {
 }
 
 async fn leader_of(members: &BTreeMap<NodeId, Member>) -> NodeId {
+    let nodes: Vec<&Node> = members.values().map(|m| &m.node).collect();
     for _ in 0..200 {
-        if let Some((id, _)) = members.iter().find(|(_, m)| m.node.is_leader()) {
-            return *id;
-        }
-
-        time::sleep(Duration::from_millis(50)).await;
-    }
-
-    panic!("no leader elected");
-}
-
-// A new leader can win its vote before the other voter answers its first heartbeat
-async fn majority_leader_of(members: &BTreeMap<NodeId, Member>) -> NodeId {
-    for _ in 0..100 {
-        let id = leader_of(members).await;
-        if members[&id].node.ensure_majority().await.is_ok() {
+        if let Some(id) = settled_leader(&nodes).await {
             return id;
         }
 
         time::sleep(Duration::from_millis(50)).await;
     }
 
-    panic!("no leader with a majority");
+    panic!("no leader elected");
 }
 
 #[tokio::test]
@@ -320,6 +309,37 @@ async fn a_leader_that_lost_the_majority_writes_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_follower_that_cannot_record_the_row_reports_it_fenced() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut members = three_voters(&dirs).await;
+    let leader = leader_of(&members).await;
+    let follower = *members.keys().find(|id| **id != leader).unwrap();
+    let others: Vec<NodeId> = members
+        .keys()
+        .filter(|id| **id != follower)
+        .copied()
+        .collect();
+    for id in others {
+        members.remove(&id).unwrap().node.stop().await;
+    }
+
+    let m = members.remove(&follower).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let backend = wrap(
+        Arc::clone(&recorder) as Arc<dyn ExternalBackend>,
+        &m.store,
+        "o/r",
+    );
+    let err = backend
+        .update_status(&ExternalId("7".into()), Status::Done)
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<Fenced>().is_some(), "{err:#}");
+    assert!(recorder.calls().is_empty());
+    m.node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_pending_row_survives_a_leader_change_and_runs_once() {
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let mut members = three_voters(&dirs).await;
@@ -338,7 +358,7 @@ async fn a_pending_row_survives_a_leader_change_and_runs_once() {
     }
 
     members.remove(&first).unwrap().node.stop().await;
-    let second = majority_leader_of(&members).await;
+    let second = leader_of(&members).await;
     assert_ne!(first, second);
     let recorder = Arc::new(Recorder::default());
     let targets = Fake(Arc::clone(&recorder));

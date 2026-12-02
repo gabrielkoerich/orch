@@ -5,7 +5,11 @@ use crate::channels::tmux;
 use crate::cli;
 use crate::cli::task::reference;
 use crate::engine::runner::ndjson::{self, Formatter};
-use crate::store::TaskStatus;
+use crate::store::cluster;
+use crate::store::cluster::discovery;
+use crate::store::cluster::local::{self, Endpoint};
+use crate::store::cluster::output::{Cursor, Output};
+use crate::store::{Task, TaskStatus, TaskStore};
 use crate::sys::home;
 use crate::sys::tmux::TmuxManager;
 use std::collections::HashMap;
@@ -116,17 +120,38 @@ pub async fn run(task_id: Option<&str>, formatted: bool) -> anyhow::Result<()> {
         println!("Watching all running agents. Ctrl+C to stop");
         None
     };
+    // In a cluster the task may run on another node, and the service relays its output
+    let daemon = if cluster::enabled() {
+        local::daemon_endpoint().await
+    } else {
+        None
+    };
+    if let (Some(task), Some(endpoint)) = (&watched, &daemon) {
+        return follow_remote(task, endpoint, formatted, color).await;
+    }
 
+    let others = match daemon {
+        Some(endpoint) => Some(Others::new(endpoint).await?),
+        None => None,
+    };
+    follow_local(watched.as_ref(), others, formatted, color).await
+}
+
+async fn follow_local(
+    watched: Option<&Watched>,
+    mut others: Option<Others>,
+    formatted: bool,
+    color: bool,
+) -> anyhow::Result<()> {
     let mut tails: HashMap<String, Tail> = HashMap::new();
-    let mut colors: HashMap<String, &str> = HashMap::new();
-    let mut tag_width = 0;
+    let mut printer = Printer::new(formatted, color);
     let mut said_waiting = false;
     loop {
-        let found = match &watched {
+        let found = match watched {
             Some(task) => task.sources(),
             None => session_sources().await,
         };
-        if let (Some(task), true, false) = (&watched, found.is_empty(), said_waiting) {
+        if let (Some(task), true, false) = (watched, found.is_empty(), said_waiting) {
             println!("{}", task.nothing_yet());
             said_waiting = true;
         }
@@ -144,38 +169,232 @@ pub async fn run(task_id: Option<&str>, formatted: bool) -> anyhow::Result<()> {
         // A session that just ended gets this last read, its final message lands after the work
         for tail in tails.values_mut() {
             let entries = tail.read_entries(formatted);
-            if entries.is_empty() {
-                continue;
-            }
-
-            // Output scrolls fast, so every entry carries its task and attempt
-            let tag = tag(&tail.path);
-            tag_width = tag_width.max(tag.chars().count());
-            let next = TAG_COLORS[colors.len() % TAG_COLORS.len()];
-            let code = *colors.entry(key_of(&tail.path)).or_insert(next);
-            let gutter = |show: bool| {
-                let text = if show { tag.as_str() } else { "" };
-                let text = format!("{text:<tag_width$} │");
-                if color {
-                    format!("\x1b[{code}m{text}\x1b[0m")
-                } else {
-                    text
-                }
-            };
-            for line in tag_lines(&entries, formatted, gutter) {
-                println!("{line}");
-            }
+            printer.print(&tail.path, &entries);
         }
         tails.retain(|key, _| live.contains(key));
+        if let Some(others) = others.as_mut() {
+            others.poll(&mut printer).await;
+        }
 
         io::stdout().flush()?;
         time::sleep(Duration::from_secs(1)).await;
     }
 }
 
+/// Every entry carries its task and attempt in a coloured gutter, since output scrolls fast
+struct Printer {
+    formatted: bool,
+    color: bool,
+    colors: HashMap<String, &'static str>,
+    tag_width: usize,
+}
+
+impl Printer {
+    fn new(formatted: bool, color: bool) -> Self {
+        Self {
+            formatted,
+            color,
+            colors: HashMap::new(),
+            tag_width: 0,
+        }
+    }
+
+    fn print(&mut self, path: &Path, entries: &[String]) {
+        if entries.is_empty() {
+            return;
+        }
+
+        let tag = tag(path);
+        self.tag_width = self.tag_width.max(tag.chars().count());
+        let next = TAG_COLORS[self.colors.len() % TAG_COLORS.len()];
+        let code = *self.colors.entry(key_of(path)).or_insert(next);
+        let (width, color) = (self.tag_width, self.color);
+        let gutter = |show: bool| {
+            let text = if show { tag.as_str() } else { "" };
+            let text = format!("{text:<width$} │");
+            if color {
+                format!("\x1b[{code}m{text}\x1b[0m")
+            } else {
+                text
+            }
+        };
+        for line in tag_lines(entries, self.formatted, gutter) {
+            println!("{line}");
+        }
+    }
+}
+
+/// One task's output read through the service, which fetches it from the node that runs it
+struct Remote {
+    cursor: Cursor,
+    formatter: Formatter,
+}
+
+impl Remote {
+    fn new(task: i64, color: bool) -> Self {
+        Self {
+            cursor: Cursor {
+                task,
+                ..Cursor::default()
+            },
+            formatter: Formatter::new(color),
+        }
+    }
+
+    /// The entries since the last call, and the file they came from
+    async fn read(
+        &mut self,
+        endpoint: &Endpoint,
+        formatted: bool,
+        color: bool,
+    ) -> anyhow::Result<Fetched> {
+        let chunk = match local::fetch_output(endpoint, &self.cursor).await? {
+            Output::Lines(chunk) => chunk,
+            Output::Offline { node } => return Ok(Fetched::Offline(node)),
+        };
+        if chunk.file != self.cursor.file {
+            self.formatter = Formatter::new(color);
+        }
+
+        let mut entries = Vec::new();
+        for line in &chunk.lines {
+            if formatted {
+                entries.extend(self.formatter.format(line));
+            } else {
+                entries.push(line.clone());
+            }
+        }
+        self.cursor.offset = Some(chunk.offset);
+        self.cursor.file.clone_from(&chunk.file);
+        Ok(Fetched::Entries(chunk.file.map(PathBuf::from), entries))
+    }
+}
+
+enum Fetched {
+    Entries(Option<PathBuf>, Vec<String>),
+    Offline(String),
+}
+
+/// `orch stream <id>` in a cluster. The stream ends when the node that runs the task goes offline
+async fn follow_remote(
+    task: &Watched,
+    endpoint: &Endpoint,
+    formatted: bool,
+    color: bool,
+) -> anyhow::Result<()> {
+    let store_id = task
+        .store_id
+        .ok_or_else(|| anyhow::anyhow!("{} is not in the store", task.id))?;
+    let mut remote = Remote::new(store_id, color);
+    let mut printer = Printer::new(formatted, color);
+    let mut said_waiting = false;
+    loop {
+        match remote.read(endpoint, formatted, color).await? {
+            Fetched::Offline(node) => {
+                println!("{}", offline_message(&task.id, &node));
+                return Ok(());
+            }
+            Fetched::Entries(None, _) if !said_waiting => {
+                println!(
+                    "No output for task {} yet, waiting for it to start",
+                    task.id
+                );
+                said_waiting = true;
+            }
+            Fetched::Entries(Some(path), entries) => printer.print(&path, &entries),
+            Fetched::Entries(None, _) => {}
+        }
+
+        io::stdout().flush()?;
+        time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+fn offline_message(task: &str, node: &str) -> String {
+    format!("Task {task} runs on {node}, which is offline. The stream ends here")
+}
+
+/// Running tasks other nodes own, for `orch stream` with no id in a cluster
+struct Others {
+    endpoint: Endpoint,
+    store: TaskStore,
+    me: Option<String>,
+    remotes: HashMap<i64, Remote>,
+    /// Tasks whose node was offline, skipped until the task changes hands or ends
+    offline: HashMap<i64, String>,
+}
+
+impl Others {
+    async fn new(endpoint: Endpoint) -> anyhow::Result<Self> {
+        Ok(Self {
+            endpoint,
+            store: cli::init_store().await?,
+            me: discovery::status().await.ok().map(|t| t.me.name),
+            remotes: HashMap::new(),
+            offline: HashMap::new(),
+        })
+    }
+
+    async fn running(&self) -> Vec<Task> {
+        let mut running = Vec::new();
+        for status in [TaskStatus::InProgress, TaskStatus::InReview] {
+            running.extend(
+                self.store
+                    .list_all_by_status_global(status)
+                    .await
+                    .unwrap_or_default(),
+            );
+        }
+        running
+            .into_iter()
+            .filter(|t| t.owner_node.is_some() && t.owner_node != self.me)
+            .collect()
+    }
+
+    async fn poll(&mut self, printer: &mut Printer) {
+        let running = self.running().await;
+        self.remotes
+            .retain(|id, _| running.iter().any(|t| t.id == *id));
+        self.offline.retain(|id, node| {
+            running
+                .iter()
+                .any(|t| t.id == *id && t.owner_node.as_deref() == Some(node.as_str()))
+        });
+        for task in running {
+            if self.offline.contains_key(&task.id) {
+                continue;
+            }
+
+            let remote = self
+                .remotes
+                .entry(task.id)
+                .or_insert_with(|| Remote::new(task.id, printer.color));
+            match remote
+                .read(&self.endpoint, printer.formatted, printer.color)
+                .await
+            {
+                Ok(Fetched::Entries(Some(path), entries)) => printer.print(&path, &entries),
+                Ok(Fetched::Entries(None, _)) => {}
+                Ok(Fetched::Offline(node)) => {
+                    let id = format!(
+                        "{}#{}",
+                        task.repo,
+                        task.external_id.as_deref().unwrap_or_default()
+                    );
+                    println!("{}", offline_message(&id, &node));
+                    self.offline.insert(task.id, node);
+                    self.remotes.remove(&task.id);
+                }
+                Err(e) => tracing::debug!(task = task.id, err = %e, "could not read remote output"),
+            }
+        }
+    }
+}
+
 /// The task `orch task watch <id>` follows, resolved once through the shared CLI helper
 struct Watched {
     id: String,
+    store_id: Option<i64>,
     status: String,
     /// The task's review dir and its own
     dirs: Vec<PathBuf>,
@@ -189,6 +408,7 @@ impl Watched {
         let task = reference::resolve(&store, id).await?;
         Ok(Self {
             id: task.display_spec(),
+            store_id: task.store_id,
             status: task.status.clone(),
             dirs: reference::state_dirs(&task)?,
         })
@@ -383,6 +603,7 @@ mod tests {
     fn in_progress_without_output_names_the_path() {
         let watched = Watched {
             id: "owner/repo#5".to_string(),
+            store_id: Some(5),
             status: TaskStatus::InProgress.as_str().to_string(),
             dirs: vec![
                 PathBuf::from("/state/owner/repo/tasks/5-review"),

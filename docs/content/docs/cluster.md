@@ -19,9 +19,7 @@ The design and its trade-offs are in `docs/specs/2026-10-26-multi-machine-cluste
 ## Not built yet
 
 - Silence detection and the stuck timeout of a live session on another machine. The leader checks only its own sessions, and a run with a valid lease counts as alive.
-- Moving a task to another machine (`orch task move`).
 - Sending pull request writes from a non-leader to the leader: opening a pull request, reviews, check runs and pull request comments. A worker still sends them itself. Label changes and issue comments already reach the leader through the outbox, see [GitHub writes](#github-writes).
-- Live streaming to a channel of a session on another machine. Only the leader runs the channels, so `orch stream` output reaches Telegram or Discord for the leader's own sessions only.
 
 ## Requirements
 
@@ -76,11 +74,11 @@ Find each machine's node name. It is the first label of its MagicDNS name, in lo
 tailscale status --json | jq -r '.Self.DNSName' | cut -d. -f1
 ```
 
-Add the same section to `~/.orch/config.yml` on every machine. Only `witness` differs between machines. Orch reads the secret as written and does not expand environment variables, so the file now holds a secret: keep it readable by your user only (`chmod 600 ~/.orch/config.yml`).
+Add the same section to `~/.orch/config.yml` on every machine. Only `witness` differs between machines. `cluster.secret` takes the same forms as the other [secret values](@/docs/configuration.md#secret-values): `passbox:<name>`, `op://<vault>/<item>/<field>`, `${NAME}` or the secret as written. orch reads a reference once when the cluster starts. A reference it cannot read stops the cluster from starting with an error that names `cluster.secret` and the kind of reference, and orch never uses the reference text as the secret. With the secret written in the file, keep the file readable by your user only (`chmod 600 ~/.orch/config.yml`).
 
 ```yaml
 cluster:
-  secret: "<the value from openssl>"
+  secret: "passbox:orch/cluster-secret"   # or the value from openssl
   port: 7420
   voters: [node-a, node-b, node-c]
   witness: false   # true on the witness only
@@ -88,7 +86,7 @@ cluster:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `cluster.secret` | none | Turns the cluster on. Every machine must have the same value |
+| `cluster.secret` | none | Turns the cluster on. Every machine must resolve it to the same value. Takes a `passbox:`, `op://` or `${NAME}` reference |
 | `cluster.port` | `7420` | Port the cluster listens on, on the Tailscale address only |
 | `cluster.voters` | none | Node names of the voters, the same list on every machine. A machine not in the list is a learner |
 | `cluster.witness` | `false` | This machine votes but never leads and runs no agents. It must be in `voters` |
@@ -140,6 +138,8 @@ node-c               100.64.0.3:7420        voter    0.110.0    needs upgrade to
 ```
 
 A witness shows as a voter. `VERSION` is `-` for a machine that did not answer. `orch nodes` prints the members of the cluster as this machine's service sees them, so the service must be running.
+
+The web UI has the same view on its Nodes page: each machine's name, role, state (leader, online, offline, needs upgrade), version, projects and running tasks. It reads from the local service only. Without a `cluster` section the page says that the cluster is off.
 
 ## Where tasks run
 
@@ -200,7 +200,7 @@ The leader never hands a task with an expired lease to another machine. Work the
 
 Rejected: renewing the lease through `updated_at`, which many writes already touch.
 
-Cost: a machine that never comes back holds its tasks until you move them by hand.
+Cost: a machine that never comes back holds its tasks until you move them with [`orch task move`](#moving-a-task).
 
 `orch nodes` also lists each machine's state, the number of task and review runs it has, its projects and those runs. A project only one machine hosts has no failover and is marked `*`:
 
@@ -212,6 +212,32 @@ node-b               online   0        owner/app
 node-c               witness  0
 * hosted on one node only, no failover
 ```
+
+## Moving a task
+
+`orch task move <id> [node]` hands a task to another machine. It goes through the local service like the other CLI writes, so it works from any machine.
+
+1. With a node, the command checks that the machine hosts the project and has the task's agent, and refuses otherwise. Without one, it picks a machine other than the current owner with the assignment rules of [Where tasks run](#where-tasks-run), and fails when none is online with a free slot.
+2. One Raft command sets the owner, clears the lease and the term, and returns the task to `routed`. The leader dispatches it only on that machine. A task moved to an offline machine waits for it.
+3. The new machine creates its worktree from the task branch as last pushed to origin. The agent's prompt carries the task's `orch progress` records.
+4. The old machine kills its session for the task now, or when it is back if it is offline, and applies nothing from that run. Its worktree and local branch stay, and nothing deletes them. The command prints this: commits made there since the last push exist only on that machine.
+
+A done task is refused, like every other task command. A waiting task and a task with no agent yet are refused too, they have no run to move.
+
+Rejected: moving a task when its lease expires, see [Leases](#leases). Rejected: copying the worktree between machines. The pushed branch is the hand-off point.
+
+## Session output
+
+Session output stays on the machine that runs the task. It never goes into the Raft log, since it is the heaviest data orch has.
+
+- `orch stream <id>` and `orch task watch <id>` ask the local service. When another machine owns the task, the service fetches the output from that machine over the cluster listener (`GET /cluster/output`) and relays it.
+- `orch stream` with no id shows the sessions of this machine and the running tasks of every other machine.
+- The leader streams a session on another machine to Telegram, Discord and Slack the same way.
+- When the owner is offline, the stream says so and ends. With no id, only that task's output stops.
+
+A machine serves output only for a task in its store, and only to a request that carries the secret. The viewer keeps the file and offset it read up to, so a machine keeps no state per viewer.
+
+Rejected: replicating the output through Raft. Cost: one HTTP request per second per remote session a viewer follows.
 
 ## When a machine goes down
 
@@ -295,7 +321,7 @@ Costs:
 
 ## Security
 
-- Every request between machines carries the secret, and the listener binds only to the Tailscale address.
+- Every request between machines carries the secret, and the listener binds only to the Tailscale address. This includes session output, which can hold anything an agent printed.
 - When a machine looks for members, it proves it knows the secret with an HMAC and checks the same proof in the answer, so it never sends the secret to a machine that has not proven it. Both proofs cover the address dialed, and the answer must carry the name Tailscale gives that address, so a host that relays a real member's answer is rejected.
 - Only machines of your own tailnet count. A device shared in from another tailnet is ignored, and a voter name that two machines share stops startup with an error.
 - The CLI reaches its local service on `127.0.0.1` with a token from `~/.orch/state/cluster.port`, a file only your user can read.

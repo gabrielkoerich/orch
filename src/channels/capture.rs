@@ -7,12 +7,14 @@
 //! - Pushes new content as OutputChunk to transport
 //!
 //! Sessions are registered when tasks are dispatched and unregistered
-//! when they complete.
+//! when they complete. In a cluster, a session on another node is read
+//! from that node over the cluster listener instead of tmux.
 
 use crate::channels::OutputChunk;
 use crate::channels::tmux;
 use crate::channels::transport::{Transport, session_key};
 use crate::sys::suspend;
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -72,6 +74,31 @@ pub struct CaptureService {
     transport: Arc<Transport>,
     /// Polling interval
     interval: Duration,
+    /// Set on a cluster node, to read sessions other nodes run
+    remote: Option<Arc<dyn RemoteSessions>>,
+}
+
+/// New output of a session another node runs
+#[derive(Debug, Clone, Default)]
+pub struct RemoteRead {
+    pub content: String,
+    /// The run is over or its node is offline
+    pub is_final: bool,
+}
+
+/// Sessions that run on another cluster node, read over the cluster listener instead of tmux
+#[async_trait]
+pub trait RemoteSessions: Send + Sync {
+    /// None when the session runs on this node, or no node took the task yet
+    async fn read(
+        &self,
+        skey: &str,
+        repo: &str,
+        task_id: &str,
+        seen_alive: bool,
+    ) -> Option<RemoteRead>;
+
+    async fn forget(&self, skey: &str);
 }
 
 impl Debug for CaptureService {
@@ -89,7 +116,15 @@ impl CaptureService {
             buffers: Arc::new(RwLock::new(HashMap::new())),
             transport,
             interval: Duration::from_secs(2),
+            remote: None,
         }
+    }
+
+    /// Read sessions other cluster nodes run through `remote`
+    #[must_use]
+    pub fn with_remote(mut self, remote: Arc<dyn RemoteSessions>) -> Self {
+        self.remote = Some(remote);
+        self
     }
 
     /// Register a session to be tracked.
@@ -131,6 +166,9 @@ impl CaptureService {
     /// Unregister a session (stop tracking).
     pub async fn unregister_session(&self, repo: &str, task_id: &str) {
         let skey = session_key(repo, task_id);
+        if let Some(remote) = &self.remote {
+            remote.forget(&skey).await;
+        }
         if let Some(buffer) = self.buffers.write().await.remove(&skey) {
             tracing::debug!(
                 repo = buffer.repo,
@@ -276,6 +314,10 @@ impl CaptureService {
         drop(buffers);
 
         for (skey, buffer) in sessions {
+            if self.capture_remote(&skey, &buffer).await {
+                continue;
+            }
+
             // Capture pane content directly via tmux
             let current_content = match tmux::capture_pane(&buffer.session).await {
                 Ok(s) => s,
@@ -354,6 +396,42 @@ impl CaptureService {
                     .await;
             }
         }
+    }
+}
+
+impl CaptureService {
+    /// Push what a session on another node wrote. False when the session runs here
+    async fn capture_remote(&self, skey: &str, buffer: &OutputBuffer) -> bool {
+        let Some(remote) = &self.remote else {
+            return false;
+        };
+        let Some(read) = remote
+            .read(skey, &buffer.repo, &buffer.task_id, buffer.seen_alive)
+            .await
+        else {
+            return false;
+        };
+
+        if let Some(buf) = self.buffers.write().await.get_mut(skey) {
+            buf.seen_alive = true;
+            buf.has_output |= !read.content.is_empty();
+        }
+
+        if !read.content.is_empty() || read.is_final {
+            let chunk = OutputChunk {
+                content: read.content,
+                is_final: read.is_final,
+            };
+            self.transport
+                .push_output(&buffer.repo, &buffer.task_id, chunk)
+                .await;
+        }
+
+        if read.is_final {
+            self.unregister_session(&buffer.repo, &buffer.task_id).await;
+        }
+
+        true
     }
 }
 

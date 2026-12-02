@@ -16,6 +16,7 @@ pub mod discord_ws;
 pub mod github;
 pub mod leader;
 pub mod notification;
+pub mod remote;
 pub mod routing;
 pub mod slack;
 pub mod stream;

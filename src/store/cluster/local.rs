@@ -11,7 +11,7 @@ use std::process;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -21,6 +21,7 @@ use tokio::fs as tokio_fs;
 use tokio::net::TcpListener;
 use tokio::task;
 
+use super::output::{self, Cursor, Output};
 use super::progress::{Record, Report};
 use super::{Command, Reply};
 use crate::store::TaskStore;
@@ -77,6 +78,7 @@ pub async fn serve(store: TaskStore, on_progress: ProgressFn) -> anyhow::Result<
         .route("/write", post(write))
         .route("/progress", post(progress))
         .route("/nodes", get(nodes))
+        .route("/output", get(output))
         .with_state(App {
             store,
             on_progress,
@@ -172,6 +174,47 @@ async fn nodes(State(app): State<App>, headers: HeaderMap) -> Response {
         None => Vec::new(),
     };
     Json(members).into_response()
+}
+
+/// A task's session output, read here or relayed from the node that runs it
+async fn output(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(cursor): Query<Cursor>,
+) -> Response {
+    if !authorized(&app, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+
+    match output::relay(&app.store, cursor).await {
+        Ok(Some(out)) => Json(out).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response(),
+    }
+}
+
+/// Ask the daemon for a task's output after `cursor`
+pub async fn fetch_output(endpoint: &Endpoint, cursor: &Cursor) -> anyhow::Result<Output> {
+    let url = endpoint.url.replace("/write", "/output");
+    let res = CLIENT
+        .get(url)
+        .bearer_auth(&endpoint.token)
+        .query(cursor)
+        .send()
+        .await?;
+    let status = res.status();
+    if status == StatusCode::NOT_FOUND {
+        anyhow::bail!("task {} is not in the store", cursor.task);
+    }
+
+    if !status.is_success() {
+        anyhow::bail!(
+            "orch service could not read the output ({status}): {}",
+            res.text().await?
+        );
+    }
+
+    Ok(res.json().await?)
 }
 
 pub async fn fetch_nodes(endpoint: &Endpoint) -> anyhow::Result<Vec<super::Member>> {

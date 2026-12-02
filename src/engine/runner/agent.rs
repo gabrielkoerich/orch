@@ -556,6 +556,10 @@ pub fn build_agent_message(
         );
     }
 
+    if !context.progress.is_empty() {
+        vars.insert("PROGRESS".to_string(), context.progress.clone());
+    }
+
     if attempts > 0 && !context.git_diff.is_empty() {
         vars.insert("GIT_DIFF".to_string(), context.git_diff.clone());
     }

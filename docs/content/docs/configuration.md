@@ -66,7 +66,7 @@ All runtime configuration lives in `~/.orch/config.yml` (`ORCH_HOME`), unless ov
 | `webhook` | `enabled` | Start the local webhook receiver (HTTP). It needs a readable `webhook.secret`, without one the receiver stays off | `false` |
 | `webhook` | `port` | Webhook listener port | `8080` |
 | `webhook` | `secret` | HMAC secret for verifying GitHub webhook payloads | `""` |
-| `relay` | `url` | orch-relay base URL. orch connects out to `<url>/ws` and acts on the item each GitHub App event names. Without the App set up, each event wakes the full sync. Unset means off | `""` |
+| `relay` | `url` | orch-relay base URL. orch connects out to `<url>/ws` and acts on the item each GitHub App event names. With the App, the leader also asks GitHub to send again the webhooks the relay never answered, see [Lost webhooks](@/docs/github-app.md#lost-webhooks). Without the App set up, each event wakes the full sync. Unset means off | `""` |
 | `relay` | `token` | Bearer token for the relay, a secret value (see [Secret values](#secret-values)) | `""` |
 | `review` | `mode` | `comment` or `app`, see [Review mode](#review-mode). A project's `.orch.yml` overrides the global value | `comment` |
 | `gh.app` | `id` / `private_key` | GitHub App id and its key, `private_key` is a secret value, see [GitHub App](#github-app) | `""` |
@@ -134,7 +134,7 @@ A `skills:` list or `router.default_skills` left in a config file has no effect.
 
 ## Secret values
 
-These keys hold secrets: `channels.telegram.bot_token`, `channels.discord.bot_token`, `channels.slack.bot_token`, `webhook.secret`, `relay.token`, `gh.app.private_key` and `gh.auth.token`. Each takes one of four forms, so the config file need not hold the secret:
+These keys hold secrets: `channels.telegram.bot_token`, `channels.discord.bot_token`, `channels.slack.bot_token`, `webhook.secret`, `relay.token`, `gh.app.private_key`, `gh.auth.token` and `cluster.secret`. Each takes one of four forms, so the config file need not hold the secret:
 
 | Value | orch reads |
 |---|---|
@@ -143,7 +143,7 @@ These keys hold secrets: `channels.telegram.bot_token`, `channels.discord.bot_to
 | `${NAME}` | the environment variable `NAME` of the orch process. A service started by launchd or systemd does not see variables exported in a shell profile |
 | anything else | the value as written |
 
-A reference is the whole value: `${NAME}` or `op://vault/item/field` alone, not inside a longer string. An unset variable, a failed passbox read, or a failed `op read` logs a warning naming the key, and that feature stays off. A brew service finds `op` on PATH, including `/opt/homebrew/bin`. Approve the 1Password prompt after a restart.
+A reference is the whole value: `${NAME}` or `op://vault/item/field` alone, not inside a longer string. An unset variable, a failed passbox read, or a failed `op read` logs a warning naming the key, and that feature stays off. `cluster.secret` is the exception: a reference orch cannot read stops the cluster from starting, with an error naming the key. A brew service finds `op` on PATH, including `/opt/homebrew/bin`. Approve the 1Password prompt after a restart.
 
 ```yaml
 channels:
@@ -229,4 +229,5 @@ The `cluster` section runs orch on several machines. Without it orch runs on one
 
 | Key | Default | Meaning |
 |---|---|---|
+| `cluster.secret` | none | Turns the cluster on. Takes a [secret value](#secret-values) reference |
 | `cluster.auto_upgrade` | `false` | The machine upgrades itself to the highest orch version in the cluster and restarts. See [Automatic upgrades](@/docs/cluster.md#automatic-upgrades) |

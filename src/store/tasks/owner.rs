@@ -6,6 +6,9 @@ use super::{Task, TaskStatus};
 use crate::store::TaskStore;
 use crate::store::{Command, Reply};
 
+/// A `moved:<id>` row holds the node a task moved away from, until that node ends its session
+pub(crate) const MOVED_PREFIX: &str = "moved:";
+
 impl TaskStore {
     /**
      * True when another node runs the task, so this node's tmux sessions say nothing about it. A
@@ -104,5 +107,47 @@ impl TaskStore {
             status,
         })
         .await
+    }
+
+    /**
+     * True when another node holds the task, as after `orch task move`, while this node ran it. This
+     * node then applies nothing from its run. Always false on one machine
+     **/
+    pub fn moved_away(&self, task: &Task) -> bool {
+        let Some(node) = self.node() else {
+            return false;
+        };
+        task.owner_node.as_deref().is_some_and(|o| o != node.name())
+    }
+
+    /// Give the task to `node`, see `apply::move_to`. False when the task is done or waiting
+    pub async fn move_to_node(
+        &self,
+        id: i64,
+        node: &str,
+        from: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        self.write_bool(Command::TaskMove {
+            id,
+            node: node.to_string(),
+            from: from.map(str::to_string),
+        })
+        .await
+    }
+
+    /// The ids of the tasks that moved away from `node` and may still have a session there
+    pub async fn moved_from(&self, node: &str) -> anyhow::Result<Vec<i64>> {
+        Ok(self
+            .kv_list_prefix(MOVED_PREFIX)
+            .await?
+            .into_iter()
+            .filter(|(_, from)| from == node)
+            .filter_map(|(key, _)| key.strip_prefix(MOVED_PREFIX)?.parse().ok())
+            .collect())
+    }
+
+    /// Forget a move once the old node ended its session
+    pub async fn clear_moved(&self, id: i64) -> anyhow::Result<()> {
+        self.kv_delete(&format!("{MOVED_PREFIX}{id}")).await
     }
 }

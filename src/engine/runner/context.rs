@@ -13,6 +13,7 @@ use crate::backends::{ExternalBackend, ExternalId, ExternalTask};
 use crate::store;
 use crate::store::MemoryEntry;
 use crate::store::TaskStore;
+use crate::store::cluster::progress::{self, Record};
 use crate::sys::cmd::CommandErrorContext;
 use crate::sys::home;
 use futures::future::join_all;
@@ -42,6 +43,8 @@ pub struct TaskContext {
     pub pr_review_context: String,
     /// Memory from previous attempts (capped at last 3)
     pub memory: Vec<MemoryEntry>,
+    /// `orch progress` records, so a run on another node knows where the last one stopped
+    pub progress: String,
 }
 
 /// Load task-specific context from context file.
@@ -356,6 +359,42 @@ pub async fn build_memory_context(
     (context, memory)
 }
 
+/// The task's `orch progress` records, oldest first, as prompt text
+pub async fn build_progress_context(
+    task_id: &str,
+    store: &Option<Arc<TaskStore>>,
+    repo: &str,
+) -> String {
+    let Some(s) = store.as_ref() else {
+        return String::new();
+    };
+    let Ok(Some(id)) = s.resolve_task_id(repo, task_id).await else {
+        return String::new();
+    };
+    match progress::list(s, id).await {
+        Ok(records) => format_progress(&records),
+        Err(e) => {
+            tracing::warn!(task_id, error = %e, "failed to read the progress records");
+            String::new()
+        }
+    }
+}
+
+pub(crate) fn format_progress(records: &[Record]) -> String {
+    let mut out = String::new();
+    for r in records {
+        let commit: String = r.commit.chars().take(12).collect();
+        let _ = writeln!(out, "- {} on {}, commit {commit}", r.ts, r.node);
+        for (label, text) in [("Done", &r.done), ("Left", &r.left), ("State", &r.state)] {
+            if !text.is_empty() {
+                let _ = writeln!(out, "  - {label}: {text}");
+            }
+        }
+    }
+
+    out
+}
+
 /// Load PR review context from store.
 pub async fn load_pr_review_context(
     task_id: &str,
@@ -387,6 +426,7 @@ pub async fn build_full_context(
         issue_comments,
         pr_review_context,
         (_, memory),
+        progress,
     ) = tokio::join!(
         load_task_context(&task.id.0),
         async {
@@ -414,6 +454,7 @@ pub async fn build_full_context(
         },
         load_pr_review_context(&task.id.0, store, repo),
         build_memory_context(&task.id.0, store, repo),
+        build_progress_context(&task.id.0, store, repo),
     );
 
     TaskContext {
@@ -425,6 +466,7 @@ pub async fn build_full_context(
         issue_comments,
         pr_review_context,
         memory,
+        progress,
     }
 }
 
@@ -478,9 +520,69 @@ mod tests {
             issue_comments: String::new(),
             pr_review_context: String::new(),
             memory: vec![],
+            progress: String::new(),
         };
 
         assert_eq!(ctx.task_context, "");
         assert!(ctx.memory.is_empty(), "{:?}", ctx.memory);
+    }
+
+    #[tokio::test]
+    async fn the_agent_message_carries_the_progress_records() {
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let task = ExternalTask {
+            id: ExternalId("5".into()),
+            title: "Moved".into(),
+            body: "do it".into(),
+            state: "open".into(),
+            labels: vec![],
+            author: "u".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            url: String::new(),
+        };
+        let id = store
+            .upsert_external(&store::UpsertExternal::from((&task, "o/r")))
+            .await
+            .unwrap();
+        progress::append(
+            &store,
+            id,
+            &Record {
+                node: "m4".into(),
+                ts: "2026-12-01T10:00:00Z".into(),
+                branch: "gh-issue-5-moved".into(),
+                commit: "0123456789abcdef".into(),
+                committed_by: "agent".into(),
+                pushed_by: "orch".into(),
+                error: None,
+                done: "parser handles quoted args".into(),
+                left: "wire into CLI".into(),
+                state: "tests fail on empty input".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let progress = build_progress_context("5", &Some(Arc::clone(&store)), "o/r").await;
+        let ctx = TaskContext {
+            progress,
+            ..TaskContext::default()
+        };
+        let message = super::super::agent::build_agent_message(&task, &ctx, 0);
+        assert!(message.contains("## Progress So Far"), "{message}");
+        for text in [
+            "on m4, commit 0123456789ab",
+            "Done: parser handles quoted args",
+            "Left: wire into CLI",
+            "State: tests fail on empty input",
+        ] {
+            assert!(message.contains(text), "{text}: {message}");
+        }
+        assert!(
+            build_progress_context("6", &Some(store), "o/r")
+                .await
+                .is_empty()
+        );
     }
 }

@@ -10,6 +10,7 @@ use crate::channels::github::start_webhook_server;
 use crate::channels::leader;
 use crate::channels::leader::LEADER_CHECK_INTERVAL;
 use crate::channels::notification::NotificationLevel;
+use crate::channels::remote::ClusterSessions;
 use crate::channels::routing::{ChannelRouter, GlobalChannelConfig, ProjectChannelConfig};
 use crate::channels::slack::SlackChannel;
 use crate::channels::telegram::TelegramChannel;
@@ -43,6 +44,7 @@ use crate::channels::notification;
 use crate::channels::notification::TaskNotification;
 use crate::channels::transport;
 use crate::cooldown as engine_cooldown;
+use crate::engine::service::redeliver;
 use crate::engine::service::schedule::{Reaction, SyncSchedule};
 use crate::engine::tasks::events;
 use crate::engine::{
@@ -454,7 +456,10 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
     let transport = Arc::new(Transport::new());
 
     // Initialize capture service and start background loop
-    let capture = Arc::new(CaptureService::new(Arc::clone(&transport)));
+    let capture = Arc::new(
+        CaptureService::new(Arc::clone(&transport))
+            .with_remote(Arc::new(ClusterSessions::new(Arc::clone(&store)))),
+    );
     let capture_for_tick = Arc::clone(&capture);
     tokio::spawn(async move {
         capture.start().await;
@@ -1479,6 +1484,10 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                             &sync_in_progress,
                             if schedule.reconciling() { "reconcile" } else { "periodic" },
                         );
+                        // GitHub never retries a webhook the relay lost, so ask for it again
+                        if schedule.reconciling() && store.is_leader() {
+                            redeliver::spawn(&store);
+                        }
                         // Records sync *schedule* time (not completion). This prevents
                         // re-entering the sync branch every tick while one is in flight
                         schedule.ran(Instant::now());

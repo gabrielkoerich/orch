@@ -3,6 +3,7 @@
 pub mod channel_handler;
 pub(crate) mod cluster_projects;
 pub mod control;
+pub(crate) mod redeliver;
 pub(super) mod registry;
 pub mod relay;
 pub(crate) mod schedule;
