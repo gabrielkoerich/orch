@@ -28,6 +28,8 @@ A fact about a CLI's flags or output format is a method on the `AgentRunner` tra
 
 Agent sessions run inside tmux sessions. Orch spawns the agent CLI as the tmux session shell, so tmux provides the PTY. There is no external PTY process or `portable_pty` crate. Prompt files are written to per-attempt directories for auditability.
 
+orch runs tmux through the [`tmux-sessions`](https://crates.io/crates/tmux-sessions) crate, which was split out of orch. `src/sys/tmux.rs` keeps what is orch's own: the `orch-{project}-{task_id}` session names and the rule for which session blocks a dispatch. The rejected alternative was to keep building `tmux` commands by hand in each module, which left seven call sites outside the manager. The cost is that a change to how orch drives tmux needs a crate release first.
+
 ## Agent Output
 
 The agent writes a JSON file to `~/.orch/state/{repo}/tasks/{id}/attempts/{n}/output.json`. Task metadata (branch, worktree, agent, model, attempts, memory, etc.) is stored in the unified SQLite database at `~/.orch/orch.db`. The expected agent output format:

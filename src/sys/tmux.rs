@@ -1,33 +1,19 @@
-//! tmux session manager — create, monitor, and interact with agent sessions.
-//!
-//! Each task gets a tmux session named `orch-{issue_number}`.
-//! The engine creates sessions, monitors them, captures output for streaming,
-//! and cleans them up when tasks complete.
-//!
-//! This module is the foundation for live session streaming to any channel.
+//! orch's tmux sessions: the `orch-{project}-{task_id}` names, and which session blocks a dispatch.
+//! Running tmux itself is the `tmux-sessions` crate
 
-use crate::sys::cmd::CommandErrorContext;
-use anyhow::Context;
 use std::collections::HashMap;
-use std::collections::HashSet;
-use std::env;
-use std::fs;
-use std::fs::DirBuilder;
-use std::io::ErrorKind;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
 use std::process;
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 #[cfg(test)]
 use std::time as std_time;
 use std::time::Duration;
-use std::time::Instant;
 #[cfg(test)]
 use std::time::SystemTime;
+use tmux_sessions::{Error, Tmux};
+#[cfg(test)]
 use tokio::process::Command;
-use tokio::time;
+
+/// The prefix of every session orch creates
+const PREFIX: &str = "orch-";
 
 /// Info about an active orch tmux session.
 #[derive(Debug, Clone)]
@@ -40,58 +26,23 @@ pub struct Session {
     pub created_at: Option<u64>, // Unix timestamp from tmux #{session_created}
 }
 
-/// macOS `sockaddr_un.sun_path` is 104 bytes including the NUL
-const MAX_SOCK_PATH: usize = 103;
-
-static ISOLATED_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Test tmux server: socket in a temp dir, empty config, killed when the last clone drops
-#[derive(Debug)]
-struct IsolatedServer {
-    dir: PathBuf,
-    socket: String,
-}
-
-impl IsolatedServer {
-    fn new() -> Self {
-        loop {
-            let seq = ISOLATED_SEQ.fetch_add(1, Ordering::Relaxed);
-            let name = format!("ot-{}-{seq}", process::id());
-            let mut dir = env::temp_dir().join(&name);
-            if dir.join("tmux.sock").to_string_lossy().len() >= MAX_SOCK_PATH {
-                dir = PathBuf::from("/tmp").join(&name);
-            }
-            match DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => {
-                    let socket = dir.join("tmux.sock").to_string_lossy().into_owned();
-                    return Self { dir, socket };
-                }
-                Err(e) if e.kind() != ErrorKind::AlreadyExists => {
-                    panic!("isolated tmux socket dir: {e}");
-                }
-                Err(_) => {}
-            }
-        }
+/// An error with tmux's own stderr in its text, since callers print errors with `{}`
+fn tmux_failed(err: Error, what: impl FnOnce() -> String) -> anyhow::Error {
+    match err {
+        Error::Tmux { stderr, .. } => anyhow::anyhow!("{}: {stderr}", what()),
+        err => err.into(),
     }
 }
 
-impl Drop for IsolatedServer {
-    fn drop(&mut self) {
-        // kill-session leaves the server up when a config sets exit-empty off
-        let _ = process::Command::new("tmux")
-            .args(["-S", &self.socket, "-f", "/dev/null", "kill-server"])
-            .output();
-        let _ = fs::remove_dir_all(&self.dir);
-    }
+/// The user's default tmux server, also under test. For code that works on a session by name
+pub fn default_server() -> Tmux {
+    Tmux::new(PREFIX)
 }
 
 /// Manage tmux sessions for agent tasks.
 #[derive(Clone, Debug)]
 pub struct TmuxManager {
-    /// Prefix for session names (e.g. "orch-")
-    prefix: String,
-    /// Test-only server. None talks to the default tmux server
-    isolated: Option<Arc<IsolatedServer>>,
+    tmux: Tmux,
 }
 
 impl TmuxManager {
@@ -101,40 +52,33 @@ impl TmuxManager {
         }
 
         Self {
-            prefix: "orch-".to_string(),
-            isolated: None,
+            tmux: default_server(),
         }
     }
 
     /// A tmux server of its own with its own prefix, for tests. `cfg(test)` is unset when
-    /// tests/*.rs link the library, so those tests call this directly. The socket lives in a
-    /// temp dir, `-f /dev/null` skips the user's config, and Drop kills the server
+    /// tests/*.rs link the library, so those tests call this directly
     pub fn isolated() -> Self {
         Self {
-            prefix: "orch-test-".to_string(),
-            isolated: Some(Arc::new(IsolatedServer::new())),
+            tmux: Tmux::isolated("orch-test-").expect("isolated tmux socket dir"),
         }
     }
 
     /// Build a `tmux` command scoped to this manager's server
+    #[cfg(test)]
     pub(crate) fn command(&self) -> Command {
-        let mut cmd = Command::new("tmux");
-        cmd.args(self.server_args());
-        cmd
+        self.tmux.command()
     }
 
     /// A blocking `tmux` command scoped to this manager's server, for `Drop`
     #[cfg(test)]
     fn blocking_command(&self) -> process::Command {
-        let mut cmd = process::Command::new("tmux");
-        cmd.args(self.server_args());
-        cmd
+        self.tmux.blocking_command()
     }
 
-    fn server_args(&self) -> Vec<&str> {
-        self.isolated.as_ref().map_or_else(Vec::new, |i| {
-            vec!["-S", i.socket.as_str(), "-f", "/dev/null"]
-        })
+    /// `tmux attach-session` on this manager's server, for a CLI to run at a terminal
+    pub fn attach_command(&self, session: &str) -> process::Command {
+        self.tmux.attach_command(session)
     }
 
     /// Session name for a task: `orch-{project}-{task_id}`.
@@ -148,7 +92,7 @@ impl TmuxManager {
             .unwrap_or(project)
             .trim_end_matches(".git");
         let safe_task_id = task_id.replace(':', "-");
-        format!("{}{project_name}-{safe_task_id}", self.prefix)
+        format!("{}{project_name}-{safe_task_id}", self.tmux.prefix())
     }
 
     /// Create a new tmux session for a task and run a command in it.
@@ -175,30 +119,17 @@ impl TmuxManager {
     ) -> anyhow::Result<String> {
         let name = self.session_name(repo, task_id);
 
-        let mut cmd = self.command();
-        cmd.args(["new-session", "-d", "-s", &name, "-c", working_dir]);
-
         // Suppress oh-my-zsh update prompts that can intercept agent input.
-        cmd.arg("-e").arg("DISABLE_AUTO_UPDATE=true");
+        let mut env = vec![("DISABLE_AUTO_UPDATE", "true")];
+        env.extend_from_slice(env_vars);
 
-        // Inject non-secret environment variables into the new session if provided.
-        // For secrets like GH_TOKEN, callers should use `set_env()` after
-        // session creation to avoid exposing them in process arguments.
-        for (key, value) in env_vars {
-            // tmux accepts -e KEY=VALUE to inject environment into the session.
-            cmd.arg("-e").arg(format!("{key}={value}"));
-        }
-
-        cmd.arg(command);
-
-        let output = cmd
-            .output_with_context()
-            .await
-            .context("spawning tmux session")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("tmux new-session failed: {stderr}");
+        // Callers print the error with `{}`, so tmux's own message must be the outer text
+        match self.tmux.create(&name, working_dir, command, &env).await {
+            Ok(()) => {}
+            Err(err @ Error::Spawn(_)) => {
+                return Err(anyhow::Error::new(err).context("spawning tmux session"));
+            }
+            Err(err) => return Err(err.into()),
         }
 
         tracing::info!(session = %name, task_id, "created tmux session");
@@ -207,33 +138,19 @@ impl TmuxManager {
 
     /// Check if a session exists.
     pub async fn session_exists(&self, session: &str) -> bool {
-        self.command()
-            .args(["has-session", "-t", session])
-            .output_with_context()
-            .await
-            .is_ok_and(|o| o.status.success())
+        self.tmux.exists(session).await
     }
 
-    /// Kill a session.
+    /// Kill a session. One that is already gone is not an error
     pub async fn kill_session(&self, session: &str) -> anyhow::Result<()> {
-        let output = self
-            .command()
-            .args(["kill-session", "-t", session])
-            .output_with_context()
-            .await?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("can't find session")
-                || stderr.contains("no server running")
-                || stderr.contains("error connecting to")
-            {
-                tracing::debug!(session, %stderr, "kill-session: session already gone");
-            } else {
+        match self.tmux.kill(session).await {
+            Ok(()) => Ok(()),
+            Err(Error::Tmux { stderr, .. }) => {
                 tracing::warn!(session, %stderr, "kill-session failed unexpectedly");
+                Ok(())
             }
+            Err(err) => Err(err.into()),
         }
-        Ok(())
     }
 
     /// Capture the current pane content (last N lines).
@@ -241,53 +158,17 @@ impl TmuxManager {
     /// Returns `Ok(String::new())` if the session or pane is not found — this is
     /// an expected teardown race when the session was cleaned up between the caller's
     /// `is_session_active()` check and this capture.
-    pub async fn capture_pane(&self, session: &str, lines: i32) -> anyhow::Result<String> {
-        let start = format!("-{lines}");
-        let output = self
-            .command()
-            .args(["capture-pane", "-t", session, "-p", "-S", &start])
-            .output_with_context()
-            .await?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // "can't find pane" / "can't find session" / "no server running" are expected
-            // teardown races — the session was cleaned up between the caller's activity
-            // check and this call, or the tmux server exited entirely.
-            // "error connecting to" is the same race on a `tmux -S` socket that was never started
-            if stderr.contains("can't find pane")
-                || stderr.contains("can't find session")
-                || stderr.contains("no server running")
-                || stderr.contains("error connecting to")
-            {
-                tracing::debug!(
-                    session,
-                    "capture_pane: session/pane already gone (teardown race)"
-                );
-                return Ok(String::new());
-            }
-            anyhow::bail!("capture-pane failed for {session}: {stderr}");
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    pub async fn capture_pane(&self, session: &str, lines: u32) -> anyhow::Result<String> {
+        self.tmux
+            .capture(session, lines)
+            .await
+            .map_err(|err| tmux_failed(err, || format!("capture-pane failed for {session}")))
     }
 
     /// Check if the process in a session's pane is still running.
     /// Returns false if the session doesn't exist or the pane has no active process.
     pub async fn is_session_active(&self, session: &str) -> bool {
-        // Check pane_dead flag
-        let output = self
-            .command()
-            .args(["list-panes", "-t", session, "-F", "#{pane_dead}"])
-            .output_with_context()
-            .await;
-
-        match output {
-            Ok(o) if o.status.success() => {
-                let flag = String::from_utf8_lossy(&o.stdout);
-                flag.trim() == "0" // 0 = alive, 1 = dead
-            }
-            _ => false,
-        }
+        self.tmux.is_active(session).await
     }
 
     /// Check whether a session exists and still has a live pane process.
@@ -341,7 +222,7 @@ impl TmuxManager {
     /// Returns `None` if the name does not start with the orch prefix or
     /// cannot be parsed into a valid (project, task_id) pair.
     pub(crate) fn parse_session_name(&self, name: &str) -> Option<(String, String)> {
-        let after_prefix = name.strip_prefix(&self.prefix)?;
+        let after_prefix = name.strip_prefix(self.tmux.prefix())?;
 
         // Strip optional "-review" suffix, reattach to the task_id later.
         let (base, is_review) = match after_prefix.strip_suffix("-review") {
@@ -392,70 +273,27 @@ impl TmuxManager {
     /// Returns a map from session name → alive (true = alive, false = dead/missing).
     /// Uses `list-panes -a` to avoid one subprocess per session.
     pub async fn batch_session_active(&self) -> HashMap<String, bool> {
-        let mut map = HashMap::new();
-        let o = match self
-            .command()
-            .args(["list-panes", "-a", "-F", "#{session_name} #{pane_dead}"])
-            .output_with_context()
-            .await
-        {
-            Ok(o) => o,
-            Err(e) => {
-                tracing::warn!(error = %e, "batch_session_active: failed to spawn tmux");
-                return map;
-            }
-        };
-        if !o.status.success() {
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            tracing::warn!(
-                status = ?o.status,
-                stderr = %stderr.trim(),
-                "batch_session_active: tmux list-panes exited non-zero"
-            );
-            return map;
-        }
-        for line in String::from_utf8_lossy(&o.stdout).lines() {
-            let mut parts = line.trim().splitn(2, ' ');
-            if let (Some(session), Some(dead)) = (parts.next(), parts.next()) {
-                map.insert(session.to_string(), dead.trim() == "0");
-            }
-        }
-        map
+        self.tmux.active_map().await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "batch_session_active: failed to spawn tmux");
+            HashMap::new()
+        })
     }
 
     /// List all orch-prefixed sessions with metadata including creation time.
     pub async fn list_sessions(&self) -> anyhow::Result<Vec<Session>> {
-        // Get both name and creation timestamp in one call
-        let output = self
-            .command()
-            .args(["list-sessions", "-F", "#{session_name} #{session_created}"])
-            .output_with_context()
-            .await?;
-
-        if !output.status.success() {
-            return Ok(vec![]);
-        }
-
-        let mut sessions = Vec::new();
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let parts: Vec<&str> = line.trim().splitn(2, ' ').collect();
-            if parts.is_empty() {
-                continue;
-            }
-            let name = parts[0].to_string();
-            let created_at = parts.get(1).and_then(|s| s.parse::<u64>().ok());
-
-            if let Some((project, task_id)) = self.parse_session_name(&name) {
-                sessions.push(Session {
-                    name,
+        let sessions = self.tmux.list().await?;
+        Ok(sessions
+            .into_iter()
+            .filter_map(|session| {
+                let (project, task_id) = self.parse_session_name(&session.name)?;
+                Some(Session {
+                    name: session.name,
                     task_id,
                     project,
-                    created_at,
-                });
-            }
-        }
-
-        Ok(sessions)
+                    created_at: session.created_at,
+                })
+            })
+            .collect())
     }
 
     /// Kill all orch-prefixed sessions created before a given timestamp.
@@ -465,25 +303,24 @@ impl TmuxManager {
         let mut killed = 0;
 
         for session in sessions {
-            let should_kill = match session.created_at {
-                Some(created) => created < before_timestamp,
-                // If we can't determine creation time, be conservative and don't kill
-                None => false,
+            // If we can't determine creation time, be conservative and don't kill
+            let Some(created) = session.created_at else {
+                continue;
             };
-
-            if should_kill {
-                tracing::info!(
-                    session = %session.name,
-                    created_at = session.created_at,
-                    "killing stale tmux session from previous run"
-                );
-                match self.kill_session(&session.name).await {
-                    Err(e) => {
-                        tracing::warn!(session = %session.name, error = %e, "failed to kill stale session");
-                    }
-                    _ => {
-                        killed += 1;
-                    }
+            if created >= before_timestamp {
+                continue;
+            }
+            tracing::info!(
+                session = %session.name,
+                created_at = session.created_at,
+                "killing stale tmux session from previous run"
+            );
+            match self.kill_session(&session.name).await {
+                Err(e) => {
+                    tracing::warn!(session = %session.name, error = %e, "failed to kill stale session");
+                }
+                _ => {
+                    killed += 1;
                 }
             }
         }
@@ -504,33 +341,18 @@ impl TmuxManager {
         poll_interval: Duration,
         timeout: Duration,
     ) -> usize {
-        let start = Instant::now();
-        let mut remaining: HashSet<String> = sessions.iter().cloned().collect();
-
-        while !remaining.is_empty() && start.elapsed() < timeout {
-            let mut to_remove = Vec::new();
-            for session in &remaining {
-                if !self.session_exists(session).await {
-                    to_remove.push(session.clone());
-                }
-            }
-            for session in to_remove {
-                remaining.remove(&session);
-            }
-            if !remaining.is_empty() {
-                time::sleep(poll_interval).await;
-            }
-        }
-
-        let still_alive = remaining.len();
-        if still_alive > 0 {
+        let remaining = self
+            .tmux
+            .wait_until_gone(sessions, poll_interval, timeout)
+            .await;
+        if !remaining.is_empty() {
             tracing::warn!(
-                still_alive,
-                sessions = ?remaining.iter().collect::<Vec<_>>(),
+                still_alive = remaining.len(),
+                sessions = ?remaining,
                 "tmux sessions did not terminate within timeout"
             );
         }
-        still_alive
+        remaining.len()
     }
 
     /// Wait for a session to finish (pane process exits).
@@ -540,25 +362,12 @@ impl TmuxManager {
         session: &str,
         poll_interval: Duration,
     ) -> anyhow::Result<String> {
-        loop {
-            if !self.session_exists(session).await {
-                return Ok(String::new());
+        match self.tmux.wait_for_completion(session, poll_interval).await {
+            Ok(output) => Ok(output),
+            Err(err) => {
+                tracing::error!(session = %session, error = %err, "failed to capture final pane output");
+                Ok(String::new())
             }
-
-            if !self.is_session_active(session).await {
-                // Process finished — capture final output. `capture_pane` returns empty
-                // for "can't find pane/session" teardown races; only unexpected failures
-                // reach this error path and are logged at ERROR level.
-                match self.capture_pane(session, 500).await {
-                    Ok(output) => return Ok(output),
-                    Err(err) => {
-                        tracing::error!(session = %session, error = %err, "failed to capture final pane output");
-                        return Ok(String::new());
-                    }
-                }
-            }
-
-            time::sleep(poll_interval).await;
         }
     }
 
@@ -589,45 +398,27 @@ impl TmuxManager {
             .collect()
     }
 
-    // ── Environment variable helpers ───────────────────────────────────
-
-    /// Set an environment variable in a tmux session.
-    ///
-    /// This updates the tmux session environment, which will be inherited
-    /// by processes started in new windows/panes within the session.
-    /// Note: does NOT affect the initial pane — use `-e` in `create_session` for that.
+    /// Set an environment variable in a tmux session. It reaches new windows and panes, not the
+    /// initial pane, which takes its variables from `create_session`
     #[cfg(test)]
     pub async fn set_env(&self, session: &str, key: &str, value: &str) -> anyhow::Result<()> {
-        let output = self
-            .command()
-            .args(["set-environment", "-t", session, key, value])
-            .output_with_context()
-            .await?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("tmux set-environment failed for {session}: {stderr}");
-        }
-
+        self.tmux
+            .set_env(session, key, value)
+            .await
+            .map_err(|err| {
+                tmux_failed(err, || format!("tmux set-environment failed for {session}"))
+            })?;
         tracing::debug!(session, key, "set tmux environment variable");
         Ok(())
     }
 
     /// Unset (remove) an environment variable from the tmux **global** environment.
-    ///
-    /// Uses: `tmux set-environment -gu <key>`
     pub async fn unset_global_env(&self, key: &str) -> anyhow::Result<()> {
-        let output = self
-            .command()
-            .args(["set-environment", "-gu", key])
-            .output_with_context()
-            .await?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("tmux unset-global-environment failed for {key}: {stderr}");
-        }
-
+        self.tmux.unset_global_env(key).await.map_err(|err| {
+            tmux_failed(err, || {
+                format!("tmux unset-global-environment failed for {key}")
+            })
+        })?;
         tracing::debug!(key, "unset tmux global environment variable");
         Ok(())
     }
@@ -671,7 +462,56 @@ impl Drop for SessionGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+    use std::fs;
+    use std::path::PathBuf;
+
     use super::*;
+    use tokio::time;
+
+    /// macOS `sockaddr_un.sun_path` is 104 bytes including the NUL
+    const MAX_SOCK_PATH: usize = 103;
+
+    #[tokio::test]
+    async fn a_refused_session_reports_what_tmux_said() {
+        let tmux = TmuxManager::isolated();
+        let Ok(name) = tmux
+            .create_session("owner/repo", "dup", "/tmp", "sleep 30", &[])
+            .await
+        else {
+            eprintln!("Skipping test: tmux not available or failed to create test session");
+            return;
+        };
+        let _guard = SessionGuard::new(&tmux, name);
+
+        let err = tmux
+            .create_session("owner/repo", "dup", "/tmp", "sleep 30", &[])
+            .await
+            .expect_err("the name is taken");
+        let text = err.to_string();
+        assert!(
+            text.starts_with("tmux new-session failed: ") && text.contains("duplicate session"),
+            "the outer error text must be tmux's own: {text}"
+        );
+
+        let err = tmux
+            .unset_global_env("")
+            .await
+            .expect_err("an empty variable name is refused");
+        assert!(
+            err.to_string()
+                .starts_with("tmux unset-global-environment failed for : "),
+            "{err}"
+        );
+    }
+
+    /// The socket of an isolated manager, read from the `-S` argument of its commands
+    fn socket_of(tmux: &TmuxManager) -> PathBuf {
+        let cmd = tmux.blocking_command();
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args[0], "-S", "an isolated manager names its socket");
+        PathBuf::from(args[1])
+    }
 
     #[test]
     fn session_name_internal_task_id_is_sanitized() {
@@ -978,37 +818,37 @@ mod tests {
     #[test]
     fn isolated_socket_lives_in_a_temp_dir() {
         let tmux = TmuxManager::isolated();
-        let isolated = tmux.isolated.as_ref().expect("isolated server");
+        let socket = socket_of(&tmux);
+        let dir = socket.parent().expect("socket dir");
         assert!(
-            isolated.socket.ends_with("/tmux.sock"),
+            socket.ends_with("tmux.sock"),
             "socket path: {}",
-            isolated.socket
+            socket.display()
         );
         assert!(
-            isolated.dir.starts_with(env::temp_dir()) || isolated.dir.starts_with("/tmp"),
+            dir.starts_with(env::temp_dir()) || dir.starts_with("/tmp"),
             "dir {} must be under {} or /tmp",
-            isolated.dir.display(),
+            dir.display(),
             env::temp_dir().display()
         );
         assert!(
-            isolated.dir.is_dir(),
+            dir.is_dir(),
             "socket dir must exist while the manager is alive"
         );
+        let len = socket.to_string_lossy().len();
         assert!(
-            isolated.socket.len() < MAX_SOCK_PATH,
-            "unix socket path must fit sockaddr_un, got {} bytes: {}",
-            isolated.socket.len(),
-            isolated.socket
+            len < MAX_SOCK_PATH,
+            "unix socket path must fit sockaddr_un, got {len} bytes: {}",
+            socket.display()
         );
     }
 
     #[tokio::test]
     async fn isolated_manager_kills_server_and_removes_socket_dir_on_drop() {
         let tmux = TmuxManager::isolated();
-        let (socket, dir) = {
-            let isolated = tmux.isolated.as_ref().expect("isolated server");
-            (isolated.socket.clone(), isolated.dir.clone())
-        };
+        let socket = socket_of(&tmux);
+        let dir = socket.parent().expect("socket dir").to_path_buf();
+        let socket = socket.to_string_lossy().into_owned();
 
         let Ok(name) = tmux
             .create_session("owner/repo", "drop-server", "/tmp", "sleep 30", &[])
