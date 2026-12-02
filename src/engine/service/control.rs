@@ -8,18 +8,17 @@
 //! ## Session continuity
 //!
 //! Each named session (e.g., "default", "ops") gets a UUID stored in SQLite KV
-//! (`control:session_id:{name}`). Session agents (claude, kimi, minimax, grok)
+//! (`control:session_id:{name}`). Session agents (claude, grok, and `claude:<process>` wrappers)
 //! receive `--session-id <uuid>` so they resume prior conversation state.
 //! The UUID is regenerated when the agent or model changes.
 //!
 //! ## Model selection
 //!
 //! `/model <spec>` where spec is:
-//! - `agent:model` — explicit agent + model (e.g., `minimax:sonnet`, `opencode:minimax-m2.5-free`)
+//! - `agent:model` — explicit agent + model (e.g., `claude:sonnet`)
 //! - `model` — infer agent from model name (e.g., `sonnet` → claude, `gpt-4o` → codex)
 //!
-//! All agents: claude, codex, opencode, kimi, minimax, grok
-//! - kimi and minimax are claude-compatible wrappers (separate binaries in PATH)
+//! All agents: claude, codex, opencode, grok, and the wrappers the config lists
 //! - opencode supports `opencode models` for listing available models
 
 use std::collections::HashMap;
@@ -80,7 +79,7 @@ const MAX_CONTROL_MESSAGE_BYTES: usize = 32 * 1024;
 enum DeliveryMode {
     /// Single message delivery (under-limit messages)
     Single,
-    /// Chunked delivery with session continuity (claude, kimi, minimax) — uses --resume
+    /// Chunked delivery with session continuity (claude and its wrappers), uses --resume
     Chunked,
     /// Chunked delivery without session continuity (codex, opencode) — independent invocations
     ChunkedNonSession,
@@ -139,7 +138,7 @@ pub fn parse_control_command(message: &str) -> Option<ControlCommand> {
 /// Parse a model spec string into agent + model.
 ///
 /// Formats:
-/// - `agent:model` → explicit (e.g., `minimax:sonnet`, `opencode:minimax-m2.5-free`)
+/// - `agent:model` → explicit (e.g., `claude:sonnet`)
 /// - `model` → infer agent from model name
 pub fn parse_model_spec(spec: &str, current_agent: &str) -> ModelSpec {
     if let Some((agent, model)) = spec.split_once(':') {
@@ -852,7 +851,7 @@ pub async fn reset_session_uuid(store: &TaskStore, session_name: &str) -> Result
 
 /// Invoke an agent one-shot with `--session-id` or `--resume` for conversation continuity.
 ///
-/// For claude-compatible agents (claude, kimi, minimax), passes `--session-id <uuid>`
+/// For claude-compatible agents (claude and its wrappers), passes `--session-id <uuid>`
 /// when creating a new session, or `--resume <uuid>` when continuing an existing one.
 /// Other agents get a plain one-shot call.
 pub async fn invoke_agent_with_session(
@@ -952,7 +951,7 @@ pub async fn send_message(
 
     // When the combined payload exceeds the per-turn limit, split it across multiple
     // sequential turns so the user's question (trailing content) is never truncated.
-    // For session-supporting agents (claude, kimi, minimax), use --resume for continuity
+    // For session-supporting agents (claude, grok and claude wrappers), use --resume for continuity
     // and persist ALL intermediate assistant responses so local transcript matches provider.
     // For other agents (codex, opencode), split into chunks and send each as independent
     // invocation (no --resume), each getting its own persisted assistant response.
@@ -987,7 +986,7 @@ pub async fn send_message(
     // Deliver chunks based on mode
     let result = match delivery_mode {
         DeliveryMode::Chunked => {
-            // Session-based delivery (claude, kimi, minimax) — use --resume for continuity
+            // Session-based delivery (claude, grok and claude wrappers), use --resume for continuity
             // Persist ALL intermediate responses so local DB matches provider transcript.
             let mut active_uuid = session_uuid.clone();
             let mut is_first_chunk = !is_new;
@@ -1273,7 +1272,7 @@ fn chunk_text(text: &str, max_bytes: usize) -> Vec<String> {
 
 /// Build control session message chunks for agents with or without session support.
 ///
-/// For session-supporting agents (claude, kimi, minimax), chunks are raw text pieces
+/// For session-supporting agents (claude, grok and claude wrappers), chunks are raw text pieces
 /// that will be sent sequentially with `--resume` for conversation continuity.
 ///
 /// For non-session agents (codex, opencode), each chunk is prefixed with a header

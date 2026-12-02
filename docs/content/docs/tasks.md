@@ -21,7 +21,7 @@ Key fields:
 | `repo` | Repository slug (`owner/repo`) |
 | `title`, `body`, `labels` | Task description and metadata |
 | `status` | `new`, `routed`, `in_progress`, `done`, `in_review`, `approved`, `blocked`, `needs_review`, `waiting` |
-| `agent` | Executor (`codex`, `claude`, `opencode`, `kimi`, `minimax`, `grok`) |
+| `agent` | Executor (`codex`, `claude`, `opencode`, `grok`, or a wrapper's process name) |
 | `model` | Model chosen by the router |
 | `complexity` | Router-assigned complexity (`simple`, `medium`, `complex`) |
 | `summary`, `reason` | What was done / why blocked |

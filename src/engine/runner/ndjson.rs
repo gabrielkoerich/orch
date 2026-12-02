@@ -215,7 +215,7 @@ impl Formatter {
     }
 }
 
-/// Runner name for the output format a line belongs to. kimi and minimax emit Claude's format
+/// Runner name for the output format a line belongs to. A Claude Code wrapper emits Claude's format
 fn detect_agent(v: &Value) -> Option<&'static str> {
     let kind = json_str(v, "/type");
     if matches!(kind, "system" | "assistant" | "user" | "result") {

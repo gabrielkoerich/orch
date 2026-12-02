@@ -5,9 +5,6 @@
 //! so the runner can delegate parsing and error classification to the
 //! correct implementation.
 
-#[macro_use]
-mod delegate;
-
 #[cfg(test)]
 pub(crate) mod fixture;
 /// Shared error pattern detection utilities used by multiple agent runners.
@@ -17,8 +14,6 @@ pub mod claude;
 pub mod codex;
 pub mod direct;
 pub mod grok;
-pub mod kimi;
-pub mod minimax;
 pub mod opencode;
 pub mod parser;
 pub mod registry;
@@ -914,7 +909,7 @@ pub trait AgentRunner: Send + Sync {
     /// Use this in the review pipeline so that a `ReviewResponse` JSON can be
     /// recovered even when the text doesn't match the task `AgentResponse` schema.
     ///
-    /// - For Claude/Kimi/MiniMax: strips the `--output-format stream-json` NDJSON
+    /// - For Claude Code: strips the `--output-format stream-json` NDJSON
     ///   wrapper and returns the `"result"` field of the final `"type":"result"` line.
     /// - For Codex: returns the text of the last `agent_message` item.
     /// - For OpenCode: concatenates all `text` events.
@@ -927,7 +922,7 @@ pub trait AgentRunner: Send + Sync {
     }
 
     /// The final result envelope in this agent's NDJSON output, `None` when there is none.
-    /// The default reads Claude Code's format, which kimi, minimax and unknown agents also emit
+    /// The default reads Claude Code's format, which a wrapper around its CLI also emits
     fn find_result(&self, ndjson: &str) -> Option<AgentResult> {
         claude::find_claude_result(ndjson)
     }

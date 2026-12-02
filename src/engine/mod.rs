@@ -28,6 +28,7 @@ pub mod tick;
 use crate::backends::{ExternalBackend, ExternalId};
 use crate::channels::capture::CaptureService;
 use crate::config;
+use crate::engine::agents::registry;
 use crate::engine::router::{Router, RouterConfig};
 use crate::engine::service::cluster_projects;
 /// Standard Orch attribution footer for issue bodies, PR bodies, and comments.
@@ -425,18 +426,9 @@ pub(crate) fn log_phase_timings(group: &str, repo: &str, phases: &[(&str, u128)]
     }
 }
 
-/// Return the configured agent list from top-level `agents` in config.yml,
-/// falling back to [`router::config::DEFAULT_AGENTS`] when not set.
-///
-/// This is the canonical source of truth for "which agents does orch know
-/// about" — use it instead of `DEFAULT_AGENTS` directly so that
-/// Claude-compatible agents added via config (e.g. `olm`) are recognized
-/// without code changes.
-///
-/// The key is top-level (`agents:`) rather than nested (`engine.agents:`)
-/// because `config::get` serializes nested YAML arrays via `serde_norway::to_string`
-/// which produces YAML block format, not JSON — breaking downstream parsing.
-pub fn configured_agents() -> Vec<String> {
+/// The `agents:` entries of config.yml as written, or [`router::config::DEFAULT_AGENTS`] when
+/// the key is not set. An entry is a CLI name or `runner:process`, see [`registry::parse_entry`]
+pub fn configured_agent_entries() -> Vec<String> {
     if let Ok(agents_str) = config::get("agents")
         && !agents_str.is_empty()
         && agents_str != "[]"
@@ -458,6 +450,15 @@ pub fn configured_agents() -> Vec<String> {
     router::config::DEFAULT_AGENTS
         .iter()
         .map(ToString::to_string)
+        .collect()
+}
+
+/// The names of the configured agents. For a `runner:process` entry the name is the process,
+/// which is also its key in `model_map`, its `agent:` label and its binary on `PATH`
+pub fn configured_agents() -> Vec<String> {
+    configured_agent_entries()
+        .iter()
+        .map(|entry| registry::parse_entry(entry).1.to_string())
         .collect()
 }
 

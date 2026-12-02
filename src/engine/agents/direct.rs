@@ -103,7 +103,7 @@ pub struct SessionContinuation<'a> {
 
 /// Run an agent one-shot with an optional `--session-id` or `--resume` for conversation continuity.
 ///
-/// For agents that support sessions (claude, kimi, minimax, grok), appends
+/// For agents that support sessions (claude, grok, and a `claude:<process>` wrapper), appends
 /// `--session-id <uuid>` when starting a new session, or `--resume <uuid>` when
 /// continuing one. Other agents ignore the parameter.
 pub async fn run_direct_with_session(

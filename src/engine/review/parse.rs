@@ -245,8 +245,8 @@ pub(super) async fn parse_review_output(
                 // that would otherwise be misclassified as HTTP 429 errors.
                 let ndjson_completed = ndjson_completed_no_error;
 
-                // Missing type:result (kimi/minimax) or terminal_reason:completed: recover
-                // from assistant text. Never MiniMax parse_response, which synthesizes status=done
+                // Missing type:result or terminal_reason:completed: recover from assistant
+                // text, and never synthesize status=done from it
                 if ndjson_completed || !has_result_envelope {
                     let assistant_text =
                         agents::collect_assistant_messages_text(&ctx.review_agent, &raw_output);

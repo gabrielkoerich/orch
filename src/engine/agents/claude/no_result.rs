@@ -1,26 +1,9 @@
-//! MiniMax agent runner — extends the Claude-compatible runner.
-//!
-//! MiniMax uses the `claude` CLI via a shell wrapper that sets
-//! `ANTHROPIC_BASE_URL` to the MiniMax API. The underlying model
-//! (MiniMax-M2.7) has different output behavior from Claude:
-//!
-//! - **No `"type":"result"` event** — the stream-json output ends with
-//!   an `assistant` message, not a proper result envelope.
-//! - **`stop_reason: null`** — the model doesn't set stop_reason.
-//! - **Analysis-heavy** — tends to do many Read/Grep calls before editing.
-//!
-//! This runner overrides `parse_response` to handle these differences
-//! while delegating command building and routing to `ClaudeRunner`.
+//! A Claude Code stream that ends with no `type:result` line. For Claude itself that is a run
+//! that was killed. Some models behind a wrapper never write the line, and for an agent listed
+//! in `workflow.done_without_result` the stream is read as a finished run
 
-use tokio::process::Command;
-
-use std::fmt;
-use std::fmt::Debug;
-use std::fmt::Formatter;
-
-use super::claude::ClaudeRunner;
-use super::{AgentError, AgentRunner, ParsedResponse, PermissionRules, StreamEvent, truncate_str};
 use crate::engine::agents::parser::AgentResponse;
+use crate::engine::agents::{ParsedResponse, truncate_str};
 
 fn assistant_messages(raw: &str) -> impl Iterator<Item = serde_json::Value> + '_ {
     raw.lines().filter_map(|line| {
@@ -113,84 +96,27 @@ fn extract_stream_usage(raw: &str) -> (Option<u64>, Option<u64>) {
     }
 }
 
-/// Runner for MiniMax-via-Claude agents (delegates to ClaudeRunner for commands).
-/// Named `MiniMaxClaudeRunner` to distinguish from a future native MiniMax CLI runner.
-pub struct MiniMaxClaudeRunner {
-    inner: ClaudeRunner,
+/// The last assistant text of the stream, for the review pipeline
+pub(super) fn last_assistant_text(raw: &str) -> Option<String> {
+    extract_last_assistant_text(raw)
 }
 
-impl Debug for MiniMaxClaudeRunner {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MiniMaxClaudeRunner")
-            .finish_non_exhaustive()
-    }
-}
+/// A response built from the stream. The status is always `done`: the response handler checks
+/// the worktree for real changes and routes the task again when there are none
+pub(super) fn response_from_stream(raw: &str) -> ParsedResponse {
+    let edit_count = count_edit_tools(raw);
+    let summary = extract_last_assistant_text(raw).unwrap_or_default();
+    let (input_tokens, output_tokens) = extract_stream_usage(raw);
 
-impl MiniMaxClaudeRunner {
-    pub fn new(binary: &str) -> Self {
-        Self {
-            inner: ClaudeRunner::new(binary),
-        }
-    }
-}
+    tracing::info!(
+        edit_count,
+        summary_len = summary.len(),
+        "built a response from a stream with no result event"
+    );
 
-impl AgentRunner for MiniMaxClaudeRunner {
-    #[cfg(test)]
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn stream_events(&self, event: &serde_json::Value) -> Vec<StreamEvent> {
-        self.inner.stream_events(event)
-    }
-
-    fn router_transcript(&self) -> super::RouterTranscript {
-        self.inner.router_transcript()
-    }
-
-    fn build_command(
-        &self,
-        model: Option<&str>,
-        timeout_cmd: &str,
-        sys_file: &str,
-        msg_file: &str,
-        permissions: &PermissionRules,
-    ) -> String {
-        self.inner
-            .build_command(model, timeout_cmd, sys_file, msg_file, permissions)
-    }
-
-    fn parse_response(&self, raw: &str) -> Result<ParsedResponse, AgentError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(AgentError::InvalidResponse { raw: String::new() });
-        }
-
-        // First try the standard Claude parsing (works if the model emits result events)
-        if let Ok(parsed) = self.inner.parse_response(raw) {
-            return Ok(parsed);
-        }
-
-        // MiniMax models often don't emit "type":"result" events.
-        // Build a response from the stream content instead.
-        let edit_count = count_edit_tools(trimmed);
-        let last_text = extract_last_assistant_text(trimmed);
-        let (input_tokens, output_tokens) = extract_stream_usage(trimmed);
-
-        let summary = last_text.unwrap_or_default();
-
-        // Status is always "done" — the response handler checks the worktree
-        // for actual code changes and re-routes if needed.
-        let status = "done".to_string();
-
-        tracing::info!(
-            edit_count,
-            summary_len = summary.len(),
-            "minimax: built response from stream (no result event)"
-        );
-
-        let response = AgentResponse {
-            status,
+    ParsedResponse {
+        response: AgentResponse {
+            status: "done".to_string(),
             summary: truncate_str(&summary, 500).to_string(),
             accomplished: vec![],
             remaining: vec![],
@@ -202,43 +128,19 @@ impl AgentRunner for MiniMaxClaudeRunner {
             delegations: vec![],
             screenshots: vec![],
             screenshot_note: None,
-        };
-
-        Ok(ParsedResponse {
-            response,
-            input_tokens,
-            output_tokens,
-            cost_usd: None,
-            duration_ms: None,
-        })
-    }
-
-    fn extract_text(&self, raw: &str) -> Result<String, AgentError> {
-        // Try standard Claude extraction first
-        if let Ok(text) = self.inner.extract_text(raw)
-            && !text.is_empty()
-        {
-            return Ok(text);
-        }
-
-        // Fall back to extracting last assistant text from stream
-        extract_last_assistant_text(raw).ok_or_else(|| AgentError::InvalidResponse {
-            raw: raw.chars().take(300).collect(),
-        })
-    }
-
-    fn classify_error(&self, exit_code: i32, stdout: &str, stderr: &str) -> AgentError {
-        self.inner.classify_error(exit_code, stdout, stderr)
-    }
-
-    fn router_command(&self, prompt: &str, model: Option<&str>) -> anyhow::Result<Command> {
-        self.inner.router_command(prompt, model)
+        },
+        input_tokens,
+        output_tokens,
+        cost_usd: None,
+        duration_ms: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::agents::AgentRunner;
+    use crate::engine::agents::claude::ClaudeRunner;
 
     #[test]
     fn count_edit_tools_finds_edits() {
@@ -268,11 +170,11 @@ mod tests {
     }
 
     #[test]
-    fn minimax_parse_falls_back_to_stream() {
-        let runner = MiniMaxClaudeRunner::new("minimax");
+    fn a_stream_with_no_result_is_done() {
+        let runner = ClaudeRunner::new("wrapper").done_without_result(true);
         // No result event, just assistant messages
         let raw = r#"{"type":"system","subtype":"init","model":"claude-opus-4-6"}
-{"type":"assistant","message":{"content":[{"type":"text","text":"analyzing code"}],"model":"MiniMax-M2.7","usage":{"input_tokens":1000,"output_tokens":200}}}"#;
+{"type":"assistant","message":{"content":[{"type":"text","text":"analyzing code"}],"usage":{"input_tokens":1000,"output_tokens":200}}}"#;
         let result = runner.parse_response(raw);
         assert!(result.is_ok());
         let parsed = result.unwrap();
@@ -281,8 +183,8 @@ mod tests {
     }
 
     #[test]
-    fn minimax_delegates_to_claude_when_result_exists() {
-        let runner = MiniMaxClaudeRunner::new("minimax");
+    fn a_stream_with_a_result_is_parsed_as_usual() {
+        let runner = ClaudeRunner::new("wrapper").done_without_result(true);
         let raw = r#"{"type":"result","subtype":"success","is_error":false,"result":"{\"status\":\"done\",\"summary\":\"fixed it\"}","duration_ms":5000}"#;
         let result = runner.parse_response(raw);
         assert!(result.is_ok());
@@ -323,13 +225,31 @@ not json"#;
     }
 
     #[test]
-    fn minimax_stream_fallback_cuts_the_summary_at_500_bytes() {
-        let runner = MiniMaxClaudeRunner::new("minimax");
+    fn the_summary_is_cut_at_500_bytes() {
+        let runner = ClaudeRunner::new("wrapper").done_without_result(true);
         let text = "é".repeat(400);
         let raw = format!(
             r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{text}"}}]}}}}"#
         );
         let parsed = runner.parse_response(&raw).unwrap();
         assert_eq!(parsed.response.summary, "é".repeat(250));
+    }
+
+    const NO_RESULT: &str = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"looked at the code"}]}}"#;
+
+    #[test]
+    fn without_the_setting_a_stream_with_no_result_is_an_error() {
+        let runner = ClaudeRunner::new("claude");
+        assert!(runner.parse_response(NO_RESULT).is_err());
+    }
+
+    #[test]
+    fn extract_text_falls_back_to_the_last_assistant_text() {
+        let lenient = ClaudeRunner::new("wrapper").done_without_result(true);
+        assert_eq!(
+            lenient.extract_text(NO_RESULT).unwrap(),
+            "looked at the code"
+        );
+        assert!(lenient.parse_response("  ").is_err());
     }
 }

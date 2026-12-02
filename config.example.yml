@@ -2,17 +2,19 @@ projects:
   - /path/to/your/project
 
 # Agents to discover in PATH (checked at startup).
-# Any Claude-compatible CLI (e.g. olm for Ollama) can be added here
-# without code changes — unknown agents use the Claude runner automatically.
+# A wrapper script around Claude Code is listed as claude:<process>, with no
+# code change. Everywhere else in this file its name is the process.
 agents:
   - claude
   - codex
   - opencode
-  - kimi
-  - minimax
-  # - olm  # Ollama via Claude-compatible CLI
+  # - claude:kimi  # the `kimi` script, driven as Claude Code
 
 workflow:
+  # Agents whose stream may end with no result line, read as a finished run.
+  # For a model behind a Claude Code wrapper that never writes the line.
+  # done_without_result:
+  #   - kimi
   # Task timeout in seconds (default and minimum: 1800).
   # timeout_seconds: 1800
   # Per-complexity overrides, floored at timeout_seconds. Simple tasks use timeout_seconds.
@@ -74,9 +76,7 @@ models:
   opencode:
     - opencode:free
     - github-copilot/gpt-5-mini
-  kimi: sonnet
-  minimax: sonnet
-  # olm: qwen3.5
+  # kimi: sonnet  # a wrapper's key is its process name
 
 # Advanced model config. Use this only when an agent needs different model
 # candidates for different complexity tiers. Entries here override `models:`

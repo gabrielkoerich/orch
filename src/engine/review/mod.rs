@@ -817,7 +817,7 @@ async fn invoke_review_agent(
             let _ = tmux.kill_session(&session).await;
 
             // Before recording failure, check if this is a "successful exit with non-zero
-            // code" agent like kimi/minimax. Read the output file and check for a valid
+            // code" agent, as some wrapped models are. Read the output file and check for a valid
             // result with is_error=false — if found, treat as success and proceed to
             // parse_review_output where the real result will be extracted.
             let exit_code: i32 = task::spawn_blocking({
@@ -834,7 +834,7 @@ async fn invoke_review_agent(
 
             if exit_code != 0 {
                 // Try reading output via read_output_file which checks both the primary path
-                // and all prior attempt dirs as a fallback. This handles agents like kimi/minimax
+                // and all prior attempt dirs as a fallback. This handles agents
                 // that exit non-zero even on success, as well as cases where the current attempt's
                 // output.json was not written but a prior attempt's output contains a valid result.
                 let raw_output =

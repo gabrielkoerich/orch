@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/gabrielkoerich/orch/actions/workflows/release.yml/badge.svg)](https://github.com/gabrielkoerich/orch/actions/workflows/release.yml) [![Release](https://img.shields.io/github/v/release/gabrielkoerich/orch)](https://github.com/gabrielkoerich/orch/releases/latest) [![Homebrew](https://img.shields.io/badge/homebrew-gabrielkoerich%2Ftap-orange)](https://github.com/gabrielkoerich/homebrew-tap) [![crates.io](https://img.shields.io/crates/v/orch-cli)](https://crates.io/crates/orch-cli) [![Docs](https://img.shields.io/badge/docs-orch.gabrielkoerich.com-blue)](https://orch.gabrielkoerich.com/docs/) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-An autonomous task orchestration engine that delegates work to AI coding agents (Claude, Codex, OpenCode, Kimi, MiniMax, Grok). Runs as a background service, manages isolated worktrees, syncs with GitHub Issues, and handles the full task lifecycle from routing to PR creation.
+An autonomous task orchestration engine that delegates work to AI coding agents (Claude, Codex, OpenCode, Grok). Runs as a background service, manages isolated worktrees, syncs with GitHub Issues, and handles the full task lifecycle from routing to PR creation.
 
 ## Features
 
-- **Multi-agent support** — Route tasks to Claude, Codex, OpenCode, Kimi, MiniMax, or Grok based on task complexity
+- **Multi-agent support** — Route tasks to Claude, Codex, OpenCode or Grok based on task complexity
 - **Multi-project** — Manage multiple repositories from a single service
 - **GitHub Issues integration** — Two-way sync with GitHub Issues as the source of truth
 - **Issue dependencies** — a task with open blockers stays `waiting` until each blocking pull request is merged into the default branch. `orch task add --depends-on` writes the GitHub link. `orch task unblock all` does not start a waiting task
@@ -262,8 +262,7 @@ orch chat history --search "bean"   # Search past conversations
 In the REPL, use `/model` and `/agent` to manage the sticky agent:model selection:
 ```
 orch> /model sonnet                 # Infer agent (claude)
-orch> /model minimax:sonnet         # Explicit agent:model
-orch> /model opencode:minimax-m2.5-free  # OpenCode with specific model
+orch> /model claude:sonnet          # Explicit agent:model
 orch> /agent codex                  # Switch agent and its default model
 orch> /agent grok                   # Switch to Grok (CLI default model)
 orch> /agent                        # Show current agent:model
@@ -319,9 +318,8 @@ agents:
   - claude
   - codex
   - opencode
-  - kimi
-  - minimax
   - grok
+  # - claude:kimi   # a wrapper script, driven as Claude Code
 
 git:
   name: "orch[bot]"
@@ -387,8 +385,6 @@ Override the router by adding labels to GitHub issues:
 | `agent:claude` | Force Claude executor |
 | `agent:codex` | Force Codex executor |
 | `agent:opencode` | Force OpenCode executor |
-| `agent:kimi` | Force Kimi executor |
-| `agent:minimax` | Force MiniMax executor |
 | `agent:grok` | Force Grok executor |
 | `complexity:simple` | Use simple model tier |
 | `complexity:medium` | Use medium model tier |
@@ -467,7 +463,7 @@ src/
         ├── context.rs   # Prompt context building
         ├── worktree.rs  # Git worktree management
         ├── agent.rs     # Agent invocation + prompt building
-        ├── agents/      # Per-agent runners (Claude, Codex, OpenCode, Kimi, MiniMax, Grok)
+        ├── agents/      # Per-agent runners (Claude, Codex, OpenCode, Grok)
         ├── response.rs  # Response parsing, weight signals
         ├── response_handler.rs # Success path: commit, push, PR
         ├── fallback.rs  # Error classification and recovery strategies

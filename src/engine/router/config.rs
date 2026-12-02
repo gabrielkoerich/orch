@@ -103,15 +103,9 @@ pub fn max_tasks_per_routing_tick() -> usize {
         .unwrap_or(1)
 }
 
-/// Default agents to check in PATH.
-///
-/// All 7 agents are listed, but availability is checked at runtime via
-/// `which::which()`. Agents not installed (e.g. kimi, minimax, glm) are
-/// automatically skipped during routing. Users can customize this list
-/// in their `config.yml` under `agents:`.
-pub const DEFAULT_AGENTS: &[&str] = &[
-    "claude", "codex", "opencode", "kimi", "minimax", "glm", "grok",
-];
+/// Default agents to check in PATH. An agent that is not installed is skipped during routing,
+/// and `agents:` in `config.yml` replaces this list
+pub const DEFAULT_AGENTS: &[&str] = &["claude", "codex", "opencode", "grok"];
 
 /// Router configuration.
 #[derive(Debug, Clone)]
@@ -166,7 +160,7 @@ pub struct RouterConfig {
     ///
     /// Higher weight = more tasks routed to this agent. Agents without an explicit
     /// weight default to 1.0. The weighted selection normalizes these into
-    /// probabilities, so `{claude: 0.6, minimax: 0.03}` means claude gets ~95%
+    /// probabilities, so `{claude: 0.6, grok: 0.03}` means claude gets ~95%
     /// of tasks when both are available.
     ///
     /// Set in `config.yml` under `router.weights`:
@@ -176,8 +170,7 @@ pub struct RouterConfig {
     ///     claude: 0.6
     ///     codex: 0.2
     ///     opencode: 0.15
-    ///     minimax: 0.03
-    ///     kimi: 0.02
+    ///     grok: 0.05
     /// ```
     pub weights: HashMap<String, f64>,
     /// Per-agent base backoff overrides (seconds). Agents not listed use the
@@ -402,7 +395,7 @@ impl RouterConfig {
         // config files. Controlled by ORCH_EXCLUDE_AGENTS env var (comma-separated
         // list of agent names to exclude from routing). This keeps changes reversible
         // (unset the env var to restore behavior) and avoids editing user config files.
-        // Example: ORCH_EXCLUDE_AGENTS=glm,some-other-agent
+        // Example: ORCH_EXCLUDE_AGENTS=codex,some-other-agent
         let exclude_agents = env::var("ORCH_EXCLUDE_AGENTS")
             .map(|v| {
                 v.split(',')

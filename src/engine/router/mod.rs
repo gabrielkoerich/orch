@@ -1,7 +1,7 @@
 //! Agent router — selects the best agent and model for each task.
 //!
 //! The router uses LLM-based classification to route tasks to the best agent
-//! (claude, codex, opencode, kimi, or minimax) based on task content, labels,
+//! (claude, codex, opencode or grok) based on task content, labels,
 //! and configured routing rules. It also generates a specialized agent profile.
 //!
 //! Routing logic (in priority order):
