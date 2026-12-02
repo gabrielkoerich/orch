@@ -95,6 +95,9 @@ pub trait Targets: Send + Sync {
         delete_branch: bool,
         head_sha: &str,
     ) -> anyhow::Result<()>;
+
+    /// Bodies of every comment on the issue, from any author
+    async fn comment_bodies(&self, repo: &str, issue: u64) -> anyhow::Result<Vec<String>>;
 }
 
 #[derive(Debug)]
@@ -116,6 +119,11 @@ impl Targets for GitHub {
         GhHttp::new()?
             .merge_pr(repo, pr, delete_branch, head_sha)
             .await
+    }
+
+    async fn comment_bodies(&self, repo: &str, issue: u64) -> anyhow::Result<Vec<String>> {
+        let comments = GhHttp::new()?.get_issue_comments(repo, issue).await?;
+        Ok(comments.into_iter().map(|c| c.body).collect())
     }
 }
 
@@ -157,6 +165,33 @@ async fn record(store: &TaskStore, key: &str, entry: &Entry) -> anyhow::Result<(
         .map_err(|_| anyhow::anyhow!("no majority committed the outbox row"))?
 }
 
+/// A new status makes the pending older ones for the same issue stale, so a retry never sends them
+/// after the new one
+async fn supersede(store: &TaskStore, key: &str, entry: &Entry) {
+    let Op::Status { issue, .. } = &entry.op else {
+        return;
+    };
+    let rows = match store.kv_list_prefix(PREFIX).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(key, err = %e, "outbox: failed to list older status rows");
+            return;
+        }
+    };
+    for (older, value) in rows {
+        if older.as_str() >= key {
+            continue;
+        }
+
+        let Ok(row) = serde_json::from_str::<Entry>(&value) else {
+            continue;
+        };
+        if row.repo == entry.repo && matches!(&row.op, Op::Status { issue: i, .. } if i == issue) {
+            remove(store, &older).await;
+        }
+    }
+}
+
 async fn remove(store: &TaskStore, key: &str) {
     match time::timeout(MAJORITY_TIMEOUT, store.kv_delete(key)).await {
         Ok(Ok(())) => {}
@@ -181,13 +216,17 @@ pub async fn send(
             return Err(Fenced("only the leader merges".into()).into());
         }
 
-        return record(store, key, &entry).await;
+        record(store, key, &entry).await?;
+        supersede(store, key, &entry).await;
+        return Ok(());
     }
 
     let _claim = Claim::take(key);
     if let Err(e) = record(store, key, &entry).await {
         return Err(Fenced(format!("{e:#}")).into());
     }
+
+    supersede(store, key, &entry).await;
 
     if let Err(e) = node.ensure_majority().await {
         tracing::warn!(key, err = %e, "outbox: leaving the write for the next leader");
@@ -319,13 +358,16 @@ async fn retry(entry: &Entry, targets: &dyn Targets) -> anyhow::Result<()> {
             body,
             marker,
         } => {
-            let backend = targets.backend(&entry.repo)?;
-            let posted = backend.list_issue_comments(&id(issue)).await?;
-            if posted.iter().any(|c| c.body.contains(marker.as_str())) {
+            let number: u64 = issue.parse()?;
+            let posted = targets.comment_bodies(&entry.repo, number).await?;
+            if posted.iter().any(|b| b.contains(marker.as_str())) {
                 return Ok(());
             }
 
-            backend.post_comment(&id(issue), body).await
+            targets
+                .backend(&entry.repo)?
+                .post_comment(&id(issue), body)
+                .await
         }
         Op::Merge {
             pr,

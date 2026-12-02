@@ -1059,7 +1059,19 @@ pub(crate) async fn auto_merge_pr(
     );
 
     // 6. Merge via gh CLI
-    if let Err(e) = outbox::merge(store, &gh, repo, pr_number, true, &head_sha).await {
+    let merged = match outbox::merge(store, &gh, repo, pr_number, true, &head_sha).await {
+        // An outbox retry can merge the PR first, which is the outcome this call wanted
+        Err(e)
+            if e.to_string()
+                .to_ascii_lowercase()
+                .contains("already merged") =>
+        {
+            tracing::info!(task_id = task.id.0, pr_number, "PR already merged");
+            Ok(())
+        }
+        result => result,
+    };
+    if let Err(e) = merged {
         // The decision stays in the replicated state, the next leader merges
         if e.downcast_ref::<Fenced>().is_some() {
             tracing::warn!(task_id = task.id.0, pr_number, err = %e, "merge not sent");

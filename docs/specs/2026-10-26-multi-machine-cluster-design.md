@@ -120,8 +120,9 @@ The outbox is built in `src/backends/outbox/`:
 | Ops | `status`, `add_labels`, `remove_label`, `comment`, `merge` |
 | Live write | `outbox::wrap` wraps the engine's `ExternalBackend` when a node is attached. On the leader: claim the key in memory, record the row (5 s timeout, a leader with no majority never commits), `ensure_majority` (`ensure_linearizable`, 5 s timeout), send, delete. On failure it returns `outbox::Fenced` and the row stays |
 | Follower | Records the row, forwarded to the leader, and returns. A merge returns `Fenced` |
-| Retry | `retry_pending` at the start of the leader's `sync_tick`. It skips keys this process holds, sends the newest status per issue and drops older ones, and drops a failed retry with a warning |
-| Comment | The body is redacted, then ends with `<!-- orch-outbox:<id> -->`. A retry lists the issue's comments and skips a posted one |
+| Retry | `retry_pending` once per sync pass on the leader, before the per-project syncs, so a retried merge never runs next to `auto_merge_pr`. It skips keys this process holds, sends the newest status per issue and drops older ones, and drops a failed retry with a warning. `auto_merge_pr` takes "already merged" as success |
+| Newer status | Recording a status deletes the older pending status rows for the same issue, so a retry never sends a label older than one already sent |
+| Comment | The body is redacted, then ends with `<!-- orch-outbox:<id> -->`. A retry lists every comment on the issue, from any author, and skips a posted one |
 | Merge | `outbox::merge` in `auto_merge_pr` and the CI recovery merge. It carries the head SHA, so GitHub refuses a stale head. A `Fenced` merge leaves the task approved |
 | Fence only | `create_task`, `create_sub_task`, `add_dependency`, reactions, `ensure_status_label`, project board writes. Checked on the leader, sent directly on a follower that knows a leader, refused on a node that knows none |
 | One machine | No node, so `wrap` returns the backend itself and `outbox::merge` calls `merge_pr` |

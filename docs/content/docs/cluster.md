@@ -163,10 +163,10 @@ A retry can follow a write that reached GitHub, so each one is safe to send twic
 | Write | Retry |
 |---|---|
 | Status label, added label, removed label | The same label set again |
-| Issue comment | The body ends with a hidden `<!-- orch-outbox:<id> -->` marker. A retry lists the issue's comments and skips one that has it |
+| Issue comment | The body ends with a hidden `<!-- orch-outbox:<id> -->` marker. A retry lists every comment on the issue, from any author, and skips one that has it |
 | Merge | Sends the head SHA the leader approved. GitHub refuses it when the head moved |
 
-A failed retry is logged and dropped, and a later status for the same issue replaces an earlier pending one. Comments are redacted before the row is stored, so the log holds no secret. A sent row is deleted, so the snapshot holds only what is pending.
+The leader sends the pending rows once per sync, before it syncs any project. A failed retry is logged and dropped. A new status for an issue deletes the older pending status rows for that issue. Comments are redacted before the row is stored, so the log holds no secret. A sent row is deleted, so the snapshot holds only what is pending.
 
 Other writes check the majority on the leader and go straight to GitHub: new issues and sub-issues, issue dependencies, reactions, status label creation and the project board. A follower sends them itself, and a machine that knows no leader refuses them. A new issue skips the outbox because the caller needs its number, and a retry with no caller would open a second issue. Pull request writes (opening, reviews, check runs, pull request comments, branch updates) do not check yet.
 

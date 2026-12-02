@@ -11,7 +11,7 @@ use tokio::net::TcpListener;
 #[derive(Default)]
 struct Recorder {
     calls: Mutex<Vec<String>>,
-    /// What `list_issue_comments` returns
+    /// The issue's comments from any author
     comments: Mutex<Vec<Mention>>,
     /// The PR head GitHub has, a merge for another sha is refused
     head: String,
@@ -117,6 +117,11 @@ impl Targets for Fake {
             "GitHub PR merge failed (409 Conflict): Head branch was modified"
         );
         Ok(())
+    }
+
+    async fn comment_bodies(&self, _repo: &str, _issue: u64) -> anyhow::Result<Vec<String>> {
+        let comments = self.0.comments.lock().unwrap();
+        Ok(comments.iter().map(|c| c.body.clone()).collect())
     }
 }
 
@@ -416,5 +421,33 @@ async fn a_later_status_replaces_an_earlier_pending_one() {
     );
     assert_eq!(recorder.calls(), ["status 8 blocked", "status 7 done"]);
     assert!(pending(&store).await.is_empty());
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_sent_status_drops_an_older_pending_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, node) = single(dir.path()).await;
+    put(&store, &new_key(), &status("7", Status::InProgress)).await;
+    put(&store, &new_key(), &status("8", Status::Blocked)).await;
+    let recorder = Arc::new(Recorder::default());
+    let backend = wrap(
+        Arc::clone(&recorder) as Arc<dyn ExternalBackend>,
+        &store,
+        "o/r",
+    );
+    backend
+        .update_status(&ExternalId("7".into()), Status::Done)
+        .await
+        .unwrap();
+    assert_eq!(pending(&store).await.len(), 1);
+    recorder.calls.lock().unwrap().clear();
+    assert_eq!(
+        retry_pending(&store, &Fake(Arc::clone(&recorder)))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(recorder.calls(), ["status 8 blocked"]);
     node.stop().await;
 }

@@ -558,11 +558,6 @@ pub(crate) async fn sync_tick(
 
     tracing::debug!("sync tick");
 
-    // GitHub writes a leader that stopped left pending, sent before this leader decides anything new
-    if let Err(e) = outbox::retry_pending(store, &outbox::GitHub).await {
-        tracing::warn!(err = %e, "outbox: pending GitHub writes not sent");
-    }
-
     let mut phases: Vec<(&str, u128)> = Vec::new();
     let mut at = Instant::now();
 
@@ -834,6 +829,19 @@ pub(crate) async fn sync_tick(
 
     engine::log_phase_timings("sync", repo, &phases);
     Ok(())
+}
+
+/**
+ * Sends the GitHub writes a stopped leader left pending, before any project decides anything new.
+ * The rows span every project, so this runs once per sync pass and never next to an `auto_merge_pr`
+ **/
+pub(crate) async fn sync_shared_head(store: Option<&Arc<TaskStore>>) {
+    let Some(store) = store else {
+        return;
+    };
+    if let Err(e) = outbox::retry_pending(store, &outbox::GitHub).await {
+        tracing::warn!(err = %e, "outbox: pending GitHub writes not sent");
+    }
 }
 
 /**

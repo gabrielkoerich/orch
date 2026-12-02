@@ -222,7 +222,7 @@ fn start_relay_client(store: &Arc<TaskStore>, notify: &Arc<Notify>) {
 }
 
 /**
- * Runs `sync_tick` for every project at once, then the tail that is the same for all of them,
+ * Sends the pending outbox rows, runs `sync_tick` for every project at once, then the tail that is the same for all of them,
  * in a spawned task. Sync time is the slowest project instead of the sum of all of them
  * (#3864). The caller must already hold `sync_in_progress`; this releases it when done
  **/
@@ -250,6 +250,7 @@ fn spawn_sync_pass(
 
     tokio::spawn(async move {
         let started = Instant::now();
+        sync::sync_shared_head(engines.first().map(|e| &e.store)).await;
         let mut passes = Vec::with_capacity(engines.len());
         for engine in &engines {
             passes.push(REPO_CONTEXT.scope(
