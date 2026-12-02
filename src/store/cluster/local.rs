@@ -167,7 +167,10 @@ async fn nodes(State(app): State<App>, headers: HeaderMap) -> Response {
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
-    let members = app.store.node().map(super::members).unwrap_or_default();
+    let members = match app.store.node() {
+        Some(node) => super::describe(node).await,
+        None => Vec::new(),
+    };
     Json(members).into_response()
 }
 

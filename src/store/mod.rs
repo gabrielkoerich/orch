@@ -85,6 +85,7 @@ use crate::sys::home;
 use cluster::Node;
 use cluster::local;
 use cluster::local::Endpoint;
+use cluster::version::Version;
 
 /// Default database path: `~/.orch/orch.db`
 pub async fn default_db_path() -> anyhow::Result<PathBuf> {
@@ -239,6 +240,7 @@ impl TaskStore {
         let req = Request {
             now: now_stamp(),
             cmd,
+            version: node.version(),
         };
         reply_result(node.write(req).await?)
     }
@@ -347,6 +349,9 @@ type Updates = Vec<(String, serde_json::Value)>;
 pub struct Request {
     pub now: String,
     pub cmd: Command,
+    /// The version of the node that proposed it. None on a single node, or an entry from before stamps
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<Version>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

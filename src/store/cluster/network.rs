@@ -28,11 +28,14 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use subtle::ConstantTimeEq;
 
+use super::version::{Version, Versions};
 use super::{NodeId, Raft, Reply, Request, TypeConfig};
 
 const SECRET_HEADER: &str = "x-orch-cluster-secret";
 const NONCE_HEADER: &str = "x-orch-nonce";
 const PROOF_HEADER: &str = "x-orch-proof";
+/// The sender's orch version on every Raft RPC, so each node learns what its peers run
+const VERSION_HEADER: &str = "x-orch-version";
 
 static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -48,6 +51,7 @@ struct App {
     me: Arc<Hello>,
     /// The address peers dial, bound into every proof so a proof relayed through another host fails
     addr: Arc<str>,
+    versions: Arc<Versions>,
 }
 
 /// What a node says about itself to a peer that found it on the tailnet
@@ -63,6 +67,12 @@ pub struct Hello {
     /// HMAC of the prober's nonce and this name, so the prober knows the peer holds the secret
     #[serde(default)]
     pub proof: String,
+    /// None from a node older than version reports
+    #[serde(default)]
+    pub version: Option<Version>,
+    /// The version the node needs before it applies again
+    #[serde(default)]
+    pub needs_upgrade: Option<Version>,
 }
 
 /// HMAC-SHA256 under the cluster secret, in hex. Proves the secret without sending it
@@ -94,10 +104,26 @@ fn authorized(app: &App, headers: &HeaderMap) -> bool {
         .get(SECRET_HEADER)
         .map(HeaderValue::as_bytes)
         .unwrap_or_default();
-    given.ct_eq(app.secret.as_bytes()).into()
+    let ok: bool = given.ct_eq(app.secret.as_bytes()).into();
+    if ok
+        && let Some(v) = headers
+            .get(VERSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+    {
+        app.versions.saw_peer(v);
+    }
+
+    ok
 }
 
-pub(crate) fn router(raft: Raft, secret: Arc<str>, me: Hello, addr: String) -> Router {
+pub(crate) fn router(
+    raft: Raft,
+    secret: Arc<str>,
+    me: Hello,
+    addr: String,
+    versions: Arc<Versions>,
+) -> Router {
     Router::new()
         .route("/raft/append", post(append))
         .route("/raft/snapshot", post(snapshot))
@@ -110,6 +136,7 @@ pub(crate) fn router(raft: Raft, secret: Arc<str>, me: Hello, addr: String) -> R
             secret,
             me: Arc::new(me),
             addr: Arc::from(addr),
+            versions,
         })
 }
 
@@ -137,6 +164,7 @@ async fn hello(State(a): State<App>, headers: HeaderMap) -> Response {
         leader: m.current_leader,
         term: m.current_term,
         proof: mac(&a.secret, &["hello", &nonce, &a.me.name, &a.addr]),
+        needs_upgrade: a.versions.needs_upgrade(),
         ..(*a.me).clone()
     })
     .into_response()
@@ -247,6 +275,23 @@ async fn write(State(a): State<App>, headers: HeaderMap, Json(req): Json<Request
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
 
+    if let Some(v) = req.version {
+        a.versions.saw_peer(v);
+        // It could not apply the entry, so it stops here and lets a node that can lead
+        if a.versions.mine().is_some_and(|mine| v > mine) {
+            a.versions.hold(v);
+        }
+    }
+
+    // A node that stopped applying steps aside, so the sender waits for the next leader
+    if let Some(needed) = a.versions.needs_upgrade() {
+        return (
+            StatusCode::MISDIRECTED_REQUEST,
+            format!("this node needs orch {needed} and steps aside as leader"),
+        )
+            .into_response();
+    }
+
     match a.raft.client_write(req).await {
         Ok(r) => Json(r.data).into_response(),
         // Refused before anything was proposed, so the sender may safely try another node
@@ -306,6 +351,7 @@ pub(crate) async fn forward(
 
 pub(crate) struct HttpNetwork {
     pub secret: Arc<str>,
+    pub version: Version,
 }
 
 impl RaftNetworkFactory<TypeConfig> for HttpNetwork {
@@ -316,6 +362,7 @@ impl RaftNetworkFactory<TypeConfig> for HttpNetwork {
             target,
             addr: node.addr.clone(),
             secret: Arc::clone(&self.secret),
+            version: self.version.to_string(),
         }
     }
 }
@@ -324,6 +371,7 @@ pub(crate) struct Peer {
     target: NodeId,
     addr: String,
     secret: Arc<str>,
+    version: String,
 }
 
 impl Peer {
@@ -341,6 +389,7 @@ impl Peer {
         let res = CLIENT
             .post(format!("http://{}/raft/{path}", self.addr))
             .header(SECRET_HEADER, &*self.secret)
+            .header(VERSION_HEADER, &self.version)
             .timeout(option.hard_ttl())
             .json(&req)
             .send()

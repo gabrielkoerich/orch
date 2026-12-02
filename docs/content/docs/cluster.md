@@ -26,7 +26,7 @@ The design and its trade-offs are in `docs/specs/2026-10-26-multi-machine-cluste
 ## Requirements
 
 - [Tailscale](https://tailscale.com) on every machine, with the `tailscale` CLI on `PATH`. Nodes find each other through `tailscale status`, and the cluster listens only on the machine's Tailscale address.
-- The same orch version on every machine.
+- The same orch version on every machine, except during an upgrade. See [Upgrades](#upgrades).
 - On a machine that can lead: the GitHub token, the agent CLIs and the checkouts of your projects, as on a single machine today.
 
 ## Roles
@@ -128,13 +128,13 @@ orch nodes
 ```
 
 ```
-NODE                 ADDRESS                ROLE     STATE
-node-a               100.64.0.1:7420        voter    leader
-node-b               100.64.0.2:7420        voter    this machine
-node-c               100.64.0.3:7420        voter
+NODE                 ADDRESS                ROLE     VERSION    STATE
+node-a               100.64.0.1:7420        voter    0.111.0    leader
+node-b               100.64.0.2:7420        voter    0.111.0    this machine
+node-c               100.64.0.3:7420        voter    0.110.0    needs upgrade to 0.111.0
 ```
 
-A witness shows as a voter. `orch nodes` prints the members of the cluster as this machine's service sees them, so the service must be running.
+A witness shows as a voter. `VERSION` is `-` for a machine that did not answer. `orch nodes` prints the members of the cluster as this machine's service sees them, so the service must be running.
 
 ## When a machine goes down
 
@@ -144,6 +144,16 @@ A witness shows as a voter. `orch nodes` prints the members of the cluster as th
 | One voter stops | The others keep the majority. If it was the leader, another voter that can lead takes over |
 | The voters are split by the network | Only the side with a majority decides |
 | No majority | No new decisions. Running agents continue, and decisions resume when a majority is back |
+
+## Upgrades
+
+Every machine applies the same changes to its own database, so a machine never applies a change written by a newer orch. Each change carries the version of the machine that made it.
+
+Upgrade one machine at a time. Once a newer machine writes, each older machine stops applying at that change and shows `needs upgrade to <version>` in `orch nodes`. It stays in the cluster: it votes, keeps receiving the log, and serves its own reads. It no longer leads, and if it was the leader the other voters elect a new one within a few seconds. Its database stays as it was before that change.
+
+After `orch service restart` on the new version, the machine applies the changes it missed and catches up. A restart on the old version stays stopped.
+
+A newer machine applies changes from older ones. Upgrade a voter that can lead first. A write from a newer learner or witness makes an older leader step aside, and the next older leader does the same, so until a voter that can lead runs the new version the cluster has no leader. A stopped machine still stores the log and counts toward the majority.
 
 ## Security
 

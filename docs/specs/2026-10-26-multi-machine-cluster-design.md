@@ -220,6 +220,41 @@ cluster:
   witness: false   # true on vpsbr only
 ```
 
+## Versions
+
+Every node applies the same commands to its own SQLite schema, so a node must never apply an entry written by a newer orch. It could fail to parse the command or apply it differently, and the nodes would then hold different state with no error.
+
+| Piece | How |
+|---|---|
+| Version | `CARGO_PKG_VERSION`, compared as three numbers. A pre-release suffix is dropped. `NodeConfig.version` sets it, so a test runs nodes of different versions in one process |
+| `hello` | Carries `version` and `needs_upgrade`, both `#[serde(default)]`, so an older peer still parses |
+| Entry stamp | `Request.version` is the version of the node that proposed it. A forwarded write keeps the stamp of the node it came from. An entry with no stamp is older than any version |
+| Snapshot stamp | `SnapshotData.version` is the version of the node that built it |
+| Peer versions | Every Raft RPC sends `x-orch-version`. A node records it once the secret matches, along with the `hello` answers and the stamps on forwarded writes. `Node::highest_peer_version()` returns the highest |
+| Single node | `mine` is None: no stamp, no check |
+
+When `apply_to_state_machine` reaches an entry stamped higher than the node's version, it commits the entries before it and stops. `raft:applied` stays before that entry, and the node is "needs upgrade". `install_snapshot` does the same for a newer snapshot: it changes nothing and holds. The required version goes to `needs_upgrade` in `raft.db`, so a restart on the same version stays held, and a restart on that version or a later one clears it.
+
+How the hold lives inside openraft 0.9:
+
+- A storage error shuts the Raft core down, so the node never returns one for a newer entry.
+- Waiting inside `apply_to_state_machine` deadlocks. `Adaptor` keeps the log and the state machine behind one lock, so the core could no longer append.
+- So apply returns `Reply::Err` for the newer entry and every entry after it, and writes nothing. openraft moves its in-memory applied index, the disk does not.
+- Raft keeps running. The node votes, receives and stores the log, answers `hello` and serves local reads.
+- While held, `save_committed` saves no index past `raft:applied`. A restart re-applies up to the saved index, and after a refused snapshot the log may have a gap.
+- While held, `purge_logs_upto` purges nothing. The upgraded node needs those entries.
+- While held, `build_snapshot` returns the stored snapshot. The state does not move, and a new build would only repeat it.
+- `step_aside` turns off `elect` and `heartbeat` in the runtime config. openraft 0.9 cannot hand the lead over, so the other voters elect a leader once the lease runs out. `Node::is_leader` is false, so the engine runs no leader phase there.
+- A leader that gets a forwarded write stamped higher than itself holds in memory and answers 421. The sender retries until the newer node leads, and the write is then applied once. Without this, the old leader would apply nothing and send an error for a write the other nodes applied.
+
+On restart with the newer version, the hold clears and the node applies from `raft:applied` as the leader sends the commit index.
+
+Rejected:
+
+- Refusing to join on any version difference. A rolling upgrade would be impossible, because the first upgraded node could never rejoin.
+- Following the leader's version. A node that sleeps is often not the leader, and a node cannot go back to an older version once its migrations ran.
+- Blocking inside apply until an upgrade. It holds `Adaptor`'s lock and stops the Raft core.
+
 ## Deployment on the current tailnet
 
 | Node | OS | Role | Projects | Why |
@@ -287,4 +322,6 @@ Rejected: 0.10, which is still alpha (0.10.0-alpha.37).
 - Work on an offline node waits for that node, and work it never pushed is reachable only there.
 - A cluster needs Tailscale on every node. Discovery reads the `tailscale` CLI output, which Tailscale does not promise to keep stable.
 - Adding or removing a voter is a config change on every voter.
+- A rolling upgrade holds each older node from the first entry a newer node writes until that node is upgraded. A held node lags, and the cluster loses a vote that can lead when the held node was one.
+- A held leader steps aside only after its lease runs out, so writes pause for about one election timeout.
 - The listener changes the "No external endpoints" rule (`CLAUDE.md:372-374`, `AGENTS.md`), and the rule text has to change with it.

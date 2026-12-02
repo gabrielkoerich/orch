@@ -12,6 +12,7 @@ use std::io;
 use std::io::Cursor;
 use std::ops::{Bound, RangeBounds};
 use std::path::Path;
+use std::sync::Arc;
 
 use openraft::storage::{LogState, RaftLogReader, RaftSnapshotBuilder, Snapshot};
 use openraft::{
@@ -24,6 +25,7 @@ use sqlx::sqlite::SqliteJournalMode;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use sqlx::{Acquire, SqliteConnection};
 
+use super::version::{Version, Versions, may_apply};
 use super::{NodeId, Reply, TypeConfig};
 use crate::store;
 use crate::store::{KvRow, TaskStore};
@@ -32,6 +34,8 @@ type Err = StorageError<NodeId>;
 
 const APPLIED_KEY: &str = "raft:applied";
 const MEMBERSHIP_KEY: &str = "raft:membership";
+/// In `raft.db`: the version an entry or snapshot needed when this node stopped applying
+const NEEDS_UPGRADE_KEY: &str = "needs_upgrade";
 
 fn io<E: error::Error + 'static>(e: E) -> Err {
     StorageIOError::read(&e).into()
@@ -53,6 +57,9 @@ struct SnapshotData {
     tasks: Vec<serde_json::Value>,
     tables: BTreeMap<String, Vec<serde_json::Value>>,
     kv: Vec<KvRow>,
+    /// The version of the node that built it. None on a single node, or a snapshot from before stamps
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<Version>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -70,6 +77,7 @@ struct StoredSnapshot {
 pub struct RaftStore {
     log: SqlitePool,
     store: TaskStore,
+    versions: Arc<Versions>,
 }
 
 impl Debug for RaftStore {
@@ -81,7 +89,17 @@ impl Debug for RaftStore {
 }
 
 impl RaftStore {
+    /// A store that checks no version, as a single node does
     pub async fn open(raft_db: &Path, store: TaskStore) -> anyhow::Result<Self> {
+        Self::open_with(raft_db, store, Arc::new(Versions::new(None))).await
+    }
+
+    /// A node that stopped applying stays stopped across restarts until it runs the version it needed
+    pub async fn open_with(
+        raft_db: &Path,
+        store: TaskStore,
+        versions: Arc<Versions>,
+    ) -> anyhow::Result<Self> {
         let options = SqliteConnectOptions::new()
             .filename(raft_db)
             .journal_mode(SqliteJournalMode::Wal)
@@ -96,7 +114,46 @@ impl RaftStore {
         )
         .execute(&log)
         .await?;
-        Ok(Self { log, store })
+        let me = Self {
+            log,
+            store,
+            versions,
+        };
+        if let Some(mine) = me.versions.mine() {
+            match me.get::<Version>(NEEDS_UPGRADE_KEY).await? {
+                Some(needed) if needed > mine => me.versions.hold(needed),
+                Some(_) => {
+                    sqlx::query("DELETE FROM meta WHERE key = ?")
+                        .bind(NEEDS_UPGRADE_KEY)
+                        .execute(&me.log)
+                        .await?;
+                }
+                None => {}
+            }
+        }
+
+        Ok(me)
+    }
+
+    /// Stop applying until this node runs `needed`. Raft keeps running, so the node stays a member
+    async fn hold(&self, needed: Version) -> Result<(), Err> {
+        tracing::warn!(
+            mine = ?self.versions.mine().map(|v| v.to_string()),
+            needed = %needed,
+            "the log holds an entry from a newer orch, this node stops applying until it is upgraded"
+        );
+        self.versions.hold(needed);
+        self.put(NEEDS_UPGRADE_KEY, &needed).await
+    }
+
+    fn skipped(&self, needed: Version) -> Reply {
+        let mine = self
+            .versions
+            .mine()
+            .map_or_else(String::new, |v| v.to_string());
+        Reply::Err(format!(
+            "this node runs orch {mine} and needs {needed} to apply this entry"
+        ))
     }
 
     async fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, Err> {
@@ -167,6 +224,16 @@ impl RaftLogReader<TypeConfig> for RaftStore {
 
 impl RaftSnapshotBuilder<TypeConfig> for RaftStore {
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, Err> {
+        // A held node's state does not move, so the snapshot it already has stays current
+        if self.versions.needs_upgrade().is_some()
+            && let Some(s) = self.get::<StoredSnapshot>("snapshot").await?
+        {
+            return Ok(Snapshot {
+                meta: s.meta,
+                snapshot: Box::new(Cursor::new(s.data)),
+            });
+        }
+
         let (tables, tasks, kv) = self.store.snapshot_rows().await.map_err(io_any)?;
 
         let snap = SnapshotData {
@@ -175,6 +242,7 @@ impl RaftSnapshotBuilder<TypeConfig> for RaftStore {
             membership: self.state_get(MEMBERSHIP_KEY).await?.unwrap_or_default(),
             tasks,
             kv,
+            version: self.versions.mine(),
         };
         let data = serde_json::to_vec(&snap).map_err(io)?;
         let last = snap.last_applied;
@@ -213,6 +281,13 @@ impl RaftStorage<TypeConfig> for RaftStore {
     }
 
     async fn save_committed(&mut self, committed: Option<LogId<NodeId>>) -> Result<(), Err> {
+        // A restart re-applies up to the saved index, and a held node may lack the logs past its state
+        let committed = if self.versions.needs_upgrade().is_some() {
+            let applied: Option<LogId<NodeId>> = self.state_get(APPLIED_KEY).await?;
+            committed.min(applied)
+        } else {
+            committed
+        };
         self.put("committed", &committed).await
     }
 
@@ -284,6 +359,11 @@ impl RaftStorage<TypeConfig> for RaftStore {
     }
 
     async fn purge_logs_upto(&mut self, log_id: LogId<NodeId>) -> Result<(), Err> {
+        // The upgraded node applies these entries, so a held node keeps them
+        if self.versions.needs_upgrade().is_some() {
+            return Ok(());
+        }
+
         self.put("purged", &Some(log_id)).await?;
         sqlx::query("DELETE FROM log WHERE idx <= ?")
             .bind(i64::try_from(log_id.index).map_err(io)?)
@@ -306,9 +386,22 @@ impl RaftStorage<TypeConfig> for RaftStore {
         &mut self,
         entries: &[Entry<TypeConfig>],
     ) -> Result<Vec<Reply>, Err> {
+        if let Some(needed) = self.versions.needs_upgrade() {
+            return Ok(entries.iter().map(|_| self.skipped(needed)).collect());
+        }
+
         let mut tx = self.store.begin_write().await.map_err(io)?;
         let mut out = Vec::with_capacity(entries.len());
+        let mut stopped = None;
         for e in entries {
+            // `raft:applied` stays before this entry, so a restart on the newer version applies it
+            if let (Some(mine), EntryPayload::Normal(req)) = (self.versions.mine(), &e.payload)
+                && !may_apply(mine, req.version)
+            {
+                stopped = req.version;
+                break;
+            }
+
             let reply = match &e.payload {
                 EntryPayload::Blank => Reply::Done,
                 EntryPayload::Normal(req) => {
@@ -336,6 +429,11 @@ impl RaftStorage<TypeConfig> for RaftStore {
         }
 
         tx.commit().await.map_err(io)?;
+        if let Some(needed) = stopped {
+            self.hold(needed).await?;
+            out.resize_with(entries.len(), || self.skipped(needed));
+        }
+
         Ok(out)
     }
 
@@ -354,6 +452,12 @@ impl RaftStorage<TypeConfig> for RaftStore {
     ) -> Result<(), Err> {
         let data = snapshot.into_inner();
         let snap: SnapshotData = serde_json::from_slice(&data).map_err(io)?;
+        if let Some(mine) = self.versions.mine()
+            && let Some(needed) = snap.version.filter(|_| !may_apply(mine, snap.version))
+        {
+            return self.hold(needed).await;
+        }
+
         let mut tx = self.store.begin_write().await.map_err(io)?;
         store::replace_snapshot_rows(&mut tx, &snap.tables, &snap.tasks, &snap.kv)
             .await

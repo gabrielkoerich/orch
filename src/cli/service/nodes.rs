@@ -27,11 +27,19 @@ pub async fn run() -> anyhow::Result<()> {
             })
             .unwrap_or_else(|| (ip.to_string(), true))
     };
-    println!("{:<20} {:<22} {:<8} STATE", "NODE", "ADDRESS", "ROLE");
+    println!(
+        "{:<20} {:<22} {:<8} {:<10} STATE",
+        "NODE", "ADDRESS", "ROLE", "VERSION"
+    );
     for m in members {
         let (name, online) = name_of(&m.addr);
         let role = if m.voter { "voter" } else { "learner" };
+        let version = m.version.map_or_else(|| "-".to_string(), |v| v.to_string());
         let mut state = Vec::new();
+        let needs = m.needs_upgrade.map(|v| format!("needs upgrade to {v}"));
+        if let Some(needs) = &needs {
+            state.push(needs.as_str());
+        }
         if m.leader {
             state.push("leader");
         }
@@ -41,7 +49,11 @@ pub async fn run() -> anyhow::Result<()> {
         if !online {
             state.push("offline");
         }
-        println!("{name:<20} {:<22} {role:<8} {}", m.addr, state.join(", "));
+        println!(
+            "{name:<20} {:<22} {role:<8} {version:<10} {}",
+            m.addr,
+            state.join(", ")
+        );
     }
 
     Ok(())
