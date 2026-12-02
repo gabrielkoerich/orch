@@ -142,14 +142,15 @@ fn extract_agent_from_labels() {
         strategies::extract_agent_from_labels(&config.agents, &["status:new".to_string()]),
         None
     );
-    // Verify kimi and minimax are recognized from labels
+    // A wrapper the config lists is known by its process name, and one it does not list is not
+    assert_eq!(
+        strategies::extract_agent_from_labels(&config.agents, &["agent:kimi".to_string()]),
+        None
+    );
+    config.agents.push("kimi".to_string());
     assert_eq!(
         strategies::extract_agent_from_labels(&config.agents, &["agent:kimi".to_string()]),
         Some("kimi".to_string())
-    );
-    assert_eq!(
-        strategies::extract_agent_from_labels(&config.agents, &["agent:minimax".to_string()]),
-        Some("minimax".to_string())
     );
 }
 
@@ -173,12 +174,7 @@ async fn all_agents_cooled_error_names_degraded_agents() {
 #[serial(cooldown_state)]
 #[test]
 fn default_agents_constant() {
-    assert_eq!(DEFAULT_AGENTS.len(), 7);
-    assert!(DEFAULT_AGENTS.contains(&"claude"));
-    assert!(DEFAULT_AGENTS.contains(&"kimi"));
-    assert!(DEFAULT_AGENTS.contains(&"minimax"));
-    assert!(DEFAULT_AGENTS.contains(&"glm"));
-    assert!(DEFAULT_AGENTS.contains(&"grok"));
+    assert_eq!(DEFAULT_AGENTS, ["claude", "codex", "opencode", "grok"]);
 }
 
 #[serial(cooldown_state)]
@@ -251,15 +247,7 @@ fn router_config_default() {
     assert_eq!(config.max_route_attempts, 3);
     assert_ne!(config.allowed_tools, [] as [String; 0]);
 
-    // Verify configurable agents list includes all 7 agents
-    assert_eq!(config.agents.len(), 7);
-    assert!(config.agents.contains(&"claude".to_string()));
-    assert!(config.agents.contains(&"codex".to_string()));
-    assert!(config.agents.contains(&"opencode".to_string()));
-    assert!(config.agents.contains(&"kimi".to_string()));
-    assert!(config.agents.contains(&"minimax".to_string()));
-    assert!(config.agents.contains(&"glm".to_string()));
-    assert!(config.agents.contains(&"grok".to_string()));
+    assert_eq!(config.agents, ["claude", "codex", "opencode", "grok"]);
 }
 
 #[serial(cooldown_state)]

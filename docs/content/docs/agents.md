@@ -14,15 +14,15 @@ Once routed, agents run in full agentic mode with tool access:
 - **Codex**: `exec` subcommand with `--sandbox workspace-write -c 'approval_policy="never"'` (autonomous) or `--dangerously-bypass-approvals-and-sandbox` (full access); `-c 'sandbox_workspace_write.network_access=true'`; system+agent prompt combined
 - **OpenCode**: `opencode run` with `--dangerously-skip-permissions` and combined prompt
 - **Grok**: `grok --output-format streaming-messages-json`, `--permission-mode bypassPermissions` (autonomous) or `acceptEdits` (supervised), system prompt via `--system-prompt-override`, task prompt via `--prompt-file`. Task runs use `--sandbox off` because the workspace profile cannot write a worktree git dir that lives outside the cwd. Deny rules still block `rm` and `git push`.
-- **Kimi / MiniMax**: spawned via their CLIs with the prompt as stdin; combined system+task prompt
+- **A wrapper around Claude Code**: listed in the config as `claude:<process>`, it runs with Claude's flags under its own binary name. See [Routing](../routing/#wrappers)
 
 Agents execute inside an isolated git worktree created for the task (not your main repo), so they can read project files, edit code, and run commands.
 
 ## Where agent knowledge lives
 
-A fact about an agent name is a row in the table in `src/engine/agents/registry.rs`: which runner it uses, if it keeps sessions, if it honours a tool allowlist, its login variables, its status command and its credential files. Several names run the same CLI (`kimi`, `minimax`, `olm` and `glm` all use the Claude Code runner), so these facts cannot be methods on a runner type. The rejected alternative was a `match` on the name in each function that needs a fact, which is how it was: four functions in `agents/mod.rs` and three in `cli/init.rs`.
+A fact about an agent name is a row in the table in `src/engine/agents/registry.rs`: which runner it uses, if it keeps sessions, if it honours a tool allowlist, its login variables, its status command and its credential files. A wrapper script runs an existing CLI under another name, so these facts cannot be methods on a runner type. The rejected alternative was a `match` on the name in each function that needs a fact, which is how it was: four functions in `agents/mod.rs` and three in `cli/init.rs`.
 
-A fact about a CLI's flags or output format is a method on the `AgentRunner` trait, implemented in that CLI's module. To add an agent that reuses an existing CLI, add a row. To add a new CLI, add a module with an `AgentRunner` and a row that points at it.
+A fact about a CLI's flags or output format is a method on the `AgentRunner` trait, implemented in that CLI's module. A wrapper needs no code: the config lists it as `claude:<process>` and it gets the Claude Code row without the login facts, since a wrapper holds its own key. To add a new CLI, add a module with an `AgentRunner` and a row that points at it.
 
 ## tmux Runner
 

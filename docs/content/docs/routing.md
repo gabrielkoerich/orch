@@ -56,11 +56,34 @@ To exclude an agent from routing entirely, remove it from the `agents:` discover
 | `codex` | Coding, repo changes, automation, tooling |
 | `claude` | Analysis, synthesis, planning, writing |
 | `opencode` | Lightweight coding and quick iterations |
-| `kimi` | Alternative coding agent |
-| `minimax` | Alternative coding agent |
 | `grok` | Coding agent (Grok CLI) |
 
 Agents are auto-discovered from PATH. The router only picks from installed agents. A `grok` task also needs a `grok` model in the matching `model_map` tier. Take the id from `grok models`.
+
+### Wrappers
+
+A wrapper is a script that runs an agent CLI against another provider, for example Claude Code with `ANTHROPIC_BASE_URL` set. orch's code names no wrapper. List one in `agents:` as `runner:process`:
+
+```yaml
+agents:
+  - claude
+  - claude:kimi      # the `kimi` script, driven as Claude Code
+
+model_map:
+  simple:
+    claude: sonnet
+    kimi: sonnet     # the key is the process name
+```
+
+Outside the `agents:` list the agent's name is the process: in `model_map`, in an `agent:kimi` label, in cooldowns and in the task's agent. The rejected alternative was to nest wrappers under their runner in `model_map`, which would change the shape of every existing config.
+
+| Entry | What runs |
+|-------|-----------|
+| `claude` | The `claude` binary |
+| `claude:kimi` | The `kimi` binary with Claude Code's flags, sessions and tool allowlist. orch knows no login for it, the script holds its own key |
+| `kimi` (a bare unknown name) | The `kimi` binary with Claude Code's flags and a warning in the log, with no sessions and no tool allowlist |
+
+Only `claude` can be wrapped today. The codex, opencode and grok runners have their binary name fixed.
 
 ## Complexity-Based Model Selection
 

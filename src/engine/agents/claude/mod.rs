@@ -1,7 +1,7 @@
 //! Claude-compatible agent runner.
 //!
-//! Handles Claude, Kimi, and MiniMax agents. All three use the same
-//! `claude` binary (or a shell wrapper that sets `ANTHROPIC_BASE_URL`).
+//! Handles Claude Code, and a wrapper around its CLI that the config lists as
+//! `claude:<process>` (a shell script that sets `ANTHROPIC_BASE_URL`).
 //!
 //! ## CLI invocation
 //!
@@ -29,9 +29,9 @@
 //! parser finds the last `"type":"result"` line whether it is NDJSON or a
 //! pretty-printed single object.
 //!
-//! ## Kimi/MiniMax wrappers
+//! ## Wrappers
 //!
-//! Both are shell scripts that `exec` the claude binary with custom env:
+//! A wrapper is a shell script that `exec`s the claude binary with custom env:
 //! ```bash
 //! exec env ANTHROPIC_BASE_URL=... ANTHROPIC_API_KEY=... claude "$@"
 //! ```
@@ -57,10 +57,10 @@ use crate::cooldown::RateLimitWindow;
 use crate::engine::agents::opencode;
 use crate::engine::agents::parser;
 
-/// Runner for Claude-compatible agents (Claude, Kimi, MiniMax).
+/// Runner for Claude Code and wrappers around its CLI
 #[derive(Debug)]
 pub struct ClaudeRunner {
-    /// The agent binary name (claude, kimi, minimax, or custom).
+    /// The agent binary name, `claude` or a wrapper's
     binary: String,
 }
 
@@ -895,7 +895,7 @@ pub fn review_session_exited_mid_thought(ndjson: &str) -> bool {
     )
 }
 
-/// Extract a structured `AgentResult` from Claude/Kimi/MiniMax NDJSON output.
+/// Extract a structured `AgentResult` from Claude Code NDJSON output.
 ///
 /// Finds the last `"type":"result"` line whose `result` field contains valid JSON.
 /// This skips outer-session plain-text summaries (issue #1387) and finds the
@@ -907,7 +907,7 @@ pub fn review_session_exited_mid_thought(ndjson: &str) -> bool {
 /// - token usage from `usage` or `modelUsage`
 /// - `duration_ms`
 ///
-/// If no JSON result line exists (common with MiniMax), falls back to
+/// If no JSON result line exists, falls back to
 /// extracting the last assistant text message from the stream.
 ///
 /// Returns `None` only if the input contains no recognizable NDJSON events.

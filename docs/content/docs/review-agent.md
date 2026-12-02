@@ -66,7 +66,7 @@ The review agent is chosen via round-robin, excluding the task executor and all 
 3. If no such agent is left, the first routable agent reviews, which can be the executor. orch logs a `review_agent_fallback` activity and says so in the review comment
 
 Examples:
-- codex wrote the code → claude reviews (first cycle); if claude fails, kimi reviews (second cycle)
+- codex wrote the code → claude reviews (first cycle); if claude fails, grok reviews (second cycle)
 - claude wrote the code → codex reviews (first cycle)
 - Only one agent installed → that agent reviews (same as executor)
 

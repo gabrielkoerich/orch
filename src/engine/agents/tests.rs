@@ -52,17 +52,14 @@ fn get_runner_returns_correct_types() {
     );
     assert!(supports_session("grok"));
     assert!(!supports_session("codex"));
-    // olm and glm are claude-compatible and should return correct name
+    // An unknown name falls back to the Claude Code runner under its own name
     assert_eq!(get_runner("olm").name(), "olm");
-    assert_eq!(get_runner("glm").name(), "glm");
-    // Unknown falls back to claude-compatible
     assert_eq!(get_runner("unknown-agent").name(), "unknown-agent");
 }
 
-/// Regression test: known claude-compatible agents (including glm) must not
-/// emit "unknown agent" warnings when get_runner() is called.
+/// A CLI in the registry must not log "unknown agent" when `get_runner()` is called
 #[test]
-fn get_runner_no_warning_for_claude_compatible_agents() {
+fn get_runner_no_warning_for_known_agents() {
     struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
     impl Write for CaptureWriter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -90,7 +87,7 @@ fn get_runner_no_warning_for_claude_compatible_agents() {
         .finish()
         .init();
 
-    for agent in &["claude", "kimi", "minimax", "olm", "glm", "grok"] {
+    for agent in &["claude", "codex", "opencode", "grok"] {
         get_runner(agent);
     }
 
@@ -100,7 +97,7 @@ fn get_runner_no_warning_for_claude_compatible_agents() {
     };
     assert!(
         !captured.contains("unknown agent"),
-        "known claude-compatible agents must not emit 'unknown agent' warnings; got: {captured}"
+        "a known agent must not emit an 'unknown agent' warning; got: {captured}"
     );
 }
 
