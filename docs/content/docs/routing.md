@@ -80,12 +80,12 @@ Outside the `agents:` list the agent's name is the process: in `model_map`, in a
 | Entry | What runs |
 |-------|-----------|
 | `claude` | The `claude` binary |
-| `claude:kimi` | The `kimi` binary with Claude Code's flags, sessions and tool allowlist. orch knows no login for it, the script holds its own key |
+| `claude:kimi` | The `kimi` binary with Claude Code's flags, sessions and tool allowlist. The only login variable orch knows for it is `KIMI_API_KEY`, see below |
 | `kimi` (a bare unknown name) | The `kimi` binary with Claude Code's flags and a warning in the log, with no sessions and no tool allowlist |
 
 Only `claude` can be wrapped today. The codex, opencode and grok runners have their binary name fixed.
 
-A process name is one word, with no `:`, `/` or space. orch skips an entry it cannot route to and logs the reason once when the router loads: `codex:mine` (not wrappable), `claude:codex` (a CLI orch knows, list it as `codex`), `claude:~/bin/kimi` (a path). A name listed twice counts once.
+A name is one word of letters, digits, `.`, `_` and `-`, because it goes into a shell command as written. orch skips an entry it cannot route to and logs the reason each time the router loads its config, which is at service start, on a config change, and in CLI commands that build a router: `codex:mine` (not wrappable), `claude:codex` (a CLI orch knows, list it as `codex`), `claude:~/bin/kimi` (a path). A name listed twice counts once.
 
 The control chat removes every secret from the agent's environment but the agent's own login. For a wrapper that login is the variable named after its process, in capitals with `_API_KEY`: `claude:kimi` keeps `KIMI_API_KEY`. A wrapper that reads its key under another name must set it inside the script.
 

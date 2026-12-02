@@ -141,9 +141,14 @@ impl Entry<'_> {
     }
 }
 
-/// A process name is one word. A `:` would read as `agent:model` elsewhere, and a `/` is a path
+/// A name is one word of letters, digits, `.`, `_` and `-`. It goes into a shell command as
+/// written, a `:` would read as `agent:model` elsewhere, and a leading `-` would read as a flag
 fn valid_name(name: &str) -> bool {
-    !name.is_empty() && !name.contains([':', '/']) && !name.contains(char::is_whitespace)
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// Read one `agents:` entry
@@ -374,6 +379,7 @@ mod tests {
     fn an_entry_is_a_name_or_a_wrapper() {
         assert_eq!(parse_entry("claude"), Entry::Name("claude"));
         assert_eq!(parse_entry(" kimi "), Entry::Name("kimi"));
+        assert_eq!(parse_entry("My_agent-2.1"), Entry::Name("My_agent-2.1"));
         assert_eq!(
             parse_entry("claude:kimi"),
             Entry::Wrapper {
@@ -394,6 +400,10 @@ mod tests {
             ("claude:foo:bar", "`foo:bar` is not a process name"),
             ("claude:~/bin/kimi", "`~/bin/kimi` is not a process name"),
             ("claude:two words", "`two words` is not a process name"),
+            ("claude:a;b", "`a;b` is not a process name"),
+            ("claude:$(id)", "`$(id)` is not a process name"),
+            ("claude:-rf", "`-rf` is not a process name"),
+            ("kimi;ls", "is not an agent name"),
             (
                 "claude:codex",
                 "`codex` is a CLI orch knows, list it as `codex`",
