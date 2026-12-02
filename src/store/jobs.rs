@@ -5,6 +5,8 @@ use super::TaskStore;
 use crate::store::Command;
 use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 /// Explicit column list for `SELECT` queries on the `job_state` table.
 ///
@@ -52,8 +54,21 @@ impl TaskStore {
         Ok(row)
     }
 
+    #[cfg(test)]
+    pub fn fail_next_job_state_writes(&self, n: u32) {
+        self.fail_job_state_writes.store(n, Ordering::SeqCst);
+    }
+
     /// Upsert runtime state for a job.
     pub async fn upsert_job_state(&self, state: &JobState) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if state.active_task_id.is_some() {
+            let n = self.fail_job_state_writes.load(Ordering::SeqCst);
+            if n > 0 {
+                self.fail_job_state_writes.store(n - 1, Ordering::SeqCst);
+                anyhow::bail!("injected job state write failure");
+            }
+        }
         self.write(Command::JobStateUpsert(state.clone()))
             .await
             .map(|_| ())
