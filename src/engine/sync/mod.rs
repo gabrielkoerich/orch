@@ -24,6 +24,7 @@ use crate::cooldown::{
 };
 use crate::engine;
 use crate::engine::agents::patterns;
+use crate::engine::chore;
 use crate::engine::ci::bootstrap;
 use crate::engine::git::cleanup::ReviewTaskSnapshot;
 use crate::engine::git::cleanup::{check_merged_prs, cleanup_done_worktrees, prune_old_run_output};
@@ -603,8 +604,9 @@ pub(crate) async fn sync_tick(
     }
     at = Instant::now();
 
-    // 1. Cleanup worktrees for done tasks (background — must not block routing/dispatch)
-    if !gh_circuit_open {
+    // 1. Cleanup worktrees for done tasks (background — must not block routing/dispatch). A
+    // project only other nodes host has no worktrees here
+    if !gh_circuit_open && chore::place(store, repo).await == chore::Where::Here {
         let backend = Arc::clone(backend);
         let repo = repo.to_string();
         let task_manager = Arc::clone(task_manager);

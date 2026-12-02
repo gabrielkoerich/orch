@@ -1285,7 +1285,7 @@ mod contents_and_rulesets {
     use crate::github::types::RequiredStatusCheck;
     use std::env;
     use std::ffi::OsString;
-    use wiremock::matchers::{method, path, query_param};
+    use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     struct EnvVarGuard {
@@ -1343,6 +1343,60 @@ mod contents_and_rulesets {
             .await;
         let (gh, _guard) = client(&server);
         assert!(gh.has_workflow_on_branch("o/r", "main").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn get_file_if_changed_sends_the_etag_and_reads_a_304_as_unchanged() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/contents/.orch.yml"))
+            .and(header("if-none-match", "\"e1\""))
+            .respond_with(ResponseTemplate::new(304))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/contents/.orch.yml"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"e1\"")
+                    .set_body_string("gh:\n  repo: o/r\n"),
+            )
+            .mount(&server)
+            .await;
+        let (gh, _guard) = client(&server);
+
+        assert_eq!(
+            gh.get_file_if_changed("o/r", ".orch.yml", None)
+                .await
+                .unwrap(),
+            FileFetch::Found {
+                content: "gh:\n  repo: o/r\n".into(),
+                etag: Some("\"e1\"".into()),
+            }
+        );
+        assert_eq!(
+            gh.get_file_if_changed("o/r", ".orch.yml", Some("\"e1\""))
+                .await
+                .unwrap(),
+            FileFetch::NotModified
+        );
+    }
+
+    #[tokio::test]
+    async fn get_file_if_changed_reads_a_404_as_missing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/contents/.orch.yml"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
+            .mount(&server)
+            .await;
+        let (gh, _guard) = client(&server);
+        assert_eq!(
+            gh.get_file_if_changed("o/r", ".orch.yml", None)
+                .await
+                .unwrap(),
+            FileFetch::Missing
+        );
     }
 
     #[tokio::test]

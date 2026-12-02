@@ -87,7 +87,8 @@ pub(super) async fn init_project_engines(
         tracing::info!(repo = %repo, "initializing project engine");
         config::watch(&project_dir.join(".orch.yml"));
 
-        engines.push(connect_project_engine(repo, project_dir, Arc::clone(store), None).await?);
+        engines
+            .push(connect_project_engine(repo, project_dir, Arc::clone(store), None, true).await?);
     }
 
     Ok(engines)
@@ -96,7 +97,7 @@ pub(super) async fn init_project_engines(
 pub(crate) async fn reconcile_startup_worktrees(
     project_engines: &[ProjectEngine],
 ) -> anyhow::Result<()> {
-    for engine in project_engines {
+    for engine in project_engines.iter().filter(|e| e.hosted) {
         let repo_root = worktree::resolve_main_repo(&engine.project_dir).await;
         let repo_root_path = PathBuf::from(&repo_root);
         let default_branch = worktree::detect_default_branch(&repo_root_path).await;

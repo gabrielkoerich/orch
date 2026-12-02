@@ -1330,3 +1330,5 @@ mod dispatch_tests;
 
 #[cfg(test)]
 mod assign_tests;
+#[cfg(test)]
+mod cluster_projects_tests;

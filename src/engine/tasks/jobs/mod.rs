@@ -19,6 +19,7 @@ use crate::backends::{ExternalBackend, ExternalId};
 use crate::channels::notification::TaskNotification;
 use crate::channels::transport::Transport;
 use crate::config;
+use crate::engine::chore;
 use crate::engine::tasks::jobs::cron as crate_cron;
 use crate::engine::tasks::unblock;
 use crate::engine::tasks::unblock::Unblocked;
@@ -534,6 +535,36 @@ pub async fn tick(
             }
         }
 
+        // Collect a bash job another node ran, see `chore`
+        if job.r#type == "bash"
+            && let Some(s) = store
+        {
+            match chore::poll(s, &chore::bash_key(repo, &job.id)).await {
+                chore::Poll::Done(chore::Outcome::Bash { status }) => {
+                    tracing::info!(job_id = job.id, status, "bash job finished on another node");
+                    state.last_task_status = Some(status);
+                    if let Err(e) = s.upsert_job_state(&state).await {
+                        tracing::error!(
+                            job_id = job.id,
+                            ?e,
+                            "failed to persist job state after execution"
+                        );
+                    }
+                    notify_job_result(job, &state, repo, transport);
+                    continue;
+                }
+                chore::Poll::Pending(node) => {
+                    tracing::debug!(
+                        job_id = job.id,
+                        node,
+                        "skipping: bash job still running on another node"
+                    );
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
         // Check if schedule matches
         let is_due = match &state.last_run {
             Some(last) => match crate_cron::check(&job.schedule, Some(last)) {
@@ -716,9 +747,33 @@ pub async fn tick(
             }
         }
 
+        // A bash job needs a checkout, so on a leader that does not host the repo it goes to a
+        // node that does. Waiting for one keeps last_run, so the next tick tries again
+        let host = match (job.r#type == "bash", store) {
+            (true, Some(s)) => chore::place(s, repo).await,
+            _ => chore::Where::Here,
+        };
+        if host == chore::Where::Waiting {
+            let note = chore::waiting_note(repo);
+            if state.last_task_status.as_deref() != Some(note.as_str()) {
+                tracing::info!(
+                    job_id = job.id,
+                    repo,
+                    "bash job waits for a node with the repo"
+                );
+                state.last_task_status = Some(note);
+                if let Some(s) = store
+                    && let Err(e) = s.upsert_job_state(&state).await
+                {
+                    tracing::warn!(job_id = job.id, ?e, "failed to record the wait for a node");
+                }
+            }
+            continue;
+        }
+
         // Claim the slot before last_run so a still-running bash job is skipped
         // without bumping last_run, and a failed last_run write drops the guard
-        let bash_guard = if job.r#type == "bash" {
+        let bash_guard = if job.r#type == "bash" && host == chore::Where::Here {
             let Some(guard) = RunningBash::try_acquire(repo, &job.id) else {
                 tracing::debug!(job_id = job.id, "skipping: bash job still running");
                 continue;
@@ -744,6 +799,21 @@ pub async fn tick(
                 "failed to persist job state before execution — skipping this tick to preserve restart safety"
             );
             continue; // retry next tick instead of risking duplicate execution
+        }
+
+        if let (chore::Where::Node(node), Some(s)) = (&host, store) {
+            tracing::info!(
+                job_id = job.id,
+                node,
+                "bash job runs on a node that hosts the repo"
+            );
+            let request = chore::Request::Bash {
+                job: Box::new(job.clone()),
+            };
+            if let Err(e) = chore::assign(s, repo, node, request).await {
+                tracing::error!(job_id = job.id, ?e, "failed to hand the bash job to a node");
+            }
+            continue;
         }
 
         let base_dir = jobs_path.parent().unwrap_or_else(|| Path::new("."));
@@ -940,8 +1010,16 @@ fn spawn_bash_job(
 }
 
 async fn apply_bash_result(job: &Job, state: &mut JobState, base_dir: &Path) {
+    if job.command.is_some() {
+        state.last_task_status = Some(run_bash_job(job, base_dir).await);
+    }
+}
+
+/// Run a `bash` job's command in its directory under `base_dir`. Returns `done`, `failed` or
+/// `timeout`, the value `job_state.last_task_status` holds
+pub(crate) async fn run_bash_job(job: &Job, base_dir: &Path) -> String {
     let Some(cmd) = job.command.as_deref() else {
-        return;
+        return "failed".to_string();
     };
     // Unset `dir` and relative `dir` resolve against `base_dir`, the project dir.
     // The brew service cwd is `/`, so `"."` and `"scripts"` would otherwise run there
@@ -957,9 +1035,7 @@ async fn apply_bash_result(job: &Job, state: &mut JobState, base_dir: &Path) {
     let timeout = Duration::from_secs(timeout_secs);
 
     match run_bash(cmd, &dir, timeout).await {
-        Ok(Ok(o)) if o.status.success() => {
-            state.last_task_status = Some("done".to_string());
-        }
+        Ok(Ok(o)) if o.status.success() => "done".to_string(),
         Ok(Ok(o)) => {
             let stderr = String::from_utf8_lossy(&o.stderr);
             tracing::warn!(
@@ -968,11 +1044,11 @@ async fn apply_bash_result(job: &Job, state: &mut JobState, base_dir: &Path) {
                 %stderr,
                 "bash command failed"
             );
-            state.last_task_status = Some("failed".to_string());
+            "failed".to_string()
         }
         Ok(Err(e)) => {
             tracing::error!(job_id = job.id, ?e, "bash command error");
-            state.last_task_status = Some("failed".to_string());
+            "failed".to_string()
         }
         Err(_) => {
             tracing::error!(
@@ -981,7 +1057,7 @@ async fn apply_bash_result(job: &Job, state: &mut JobState, base_dir: &Path) {
                 "bash job timed out after {}s, child killed",
                 timeout_secs
             );
-            state.last_task_status = Some("timeout".to_string());
+            "timeout".to_string()
         }
     }
 }

@@ -242,6 +242,7 @@ async fn project_engine_constructs() {
     let engine = ProjectEngine {
         repo: "test/repo".to_string(),
         project_dir: PathBuf::from("/tmp/test-project"),
+        hosted: true,
         backend,
         task_manager,
         runner,

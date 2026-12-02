@@ -21,13 +21,13 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::time;
 
-struct Member {
-    store: Arc<TaskStore>,
-    node: Node,
+pub(super) struct Member {
+    pub(super) store: Arc<TaskStore>,
+    pub(super) node: Node,
 }
 
 /// Three voters `node1`..`node3`, and the id of the one that leads
-async fn three_nodes(dirs: &[tempfile::TempDir]) -> (BTreeMap<NodeId, Member>, NodeId) {
+pub(super) async fn three_nodes(dirs: &[tempfile::TempDir]) -> (BTreeMap<NodeId, Member>, NodeId) {
     let mut addrs = BTreeMap::new();
     let mut listeners = BTreeMap::new();
     for id in 1..=3 {
@@ -80,21 +80,27 @@ async fn three_nodes(dirs: &[tempfile::TempDir]) -> (BTreeMap<NodeId, Member>, N
     panic!("no leader elected");
 }
 
-async fn stop(members: BTreeMap<NodeId, Member>) {
+pub(super) async fn stop(members: BTreeMap<NodeId, Member>) {
     for m in members.into_values() {
         m.node.stop().await;
     }
 }
 
-fn other(leader: NodeId) -> NodeId {
+pub(super) fn other(leader: NodeId) -> NodeId {
     if leader == 1 { 2 } else { 1 }
 }
 
-fn name(id: NodeId) -> String {
+pub(super) fn name(id: NodeId) -> String {
     format!("node{id}")
 }
 
-async fn register(store: &TaskStore, node: &str, projects: &[&str], agents: &[&str], max: usize) {
+pub(super) async fn register(
+    store: &TaskStore,
+    node: &str,
+    projects: &[&str],
+    agents: &[&str],
+    max: usize,
+) {
     register_entry(
         store,
         Entry {
@@ -110,11 +116,11 @@ async fn register(store: &TaskStore, node: &str, projects: &[&str], agents: &[&s
     .await;
 }
 
-async fn register_entry(store: &TaskStore, entry: Entry) {
+pub(super) async fn register_entry(store: &TaskStore, entry: Entry) {
     registry::write(store, &entry).await.unwrap();
 }
 
-async fn routed(store: &TaskStore, repo: &str, ext_id: &str, agent: &str) -> i64 {
+pub(super) async fn routed(store: &TaskStore, repo: &str, ext_id: &str, agent: &str) -> i64 {
     let id = store
         .upsert_external(&UpsertExternal {
             repo,
@@ -373,6 +379,7 @@ async fn a_worker_rejects_an_assignment_from_an_older_term() {
     let engine = ProjectEngine {
         repo: "o/r".into(),
         project_dir: PathBuf::from("/nonexistent"),
+        hosted: true,
         backend: Arc::clone(&backend),
         task_manager: Arc::new(TaskManager::with_store(
             backend,
@@ -514,6 +521,7 @@ fn engine_on(store: &Arc<TaskStore>, backend: Arc<dyn ExternalBackend>) -> Proje
     ProjectEngine {
         repo: "o/r".into(),
         project_dir: PathBuf::from("/nonexistent"),
+        hosted: true,
         backend: Arc::clone(&backend),
         task_manager: Arc::new(TaskManager::with_store(
             backend,

@@ -615,6 +615,7 @@ async fn tick_all_runs_the_global_needs_review_sweep_once_for_two_projects() {
             ProjectEngine {
                 repo: repo.to_string(),
                 project_dir: PathBuf::from("/nonexistent"),
+                hosted: true,
                 backend: Arc::clone(&backend),
                 task_manager: Arc::new(TaskManager::with_store(
                     backend,
@@ -688,6 +689,7 @@ async fn tick_all_does_not_kill_sessions_it_did_not_create() {
     let engines = vec![ProjectEngine {
         repo: "owner/one".to_string(),
         project_dir: PathBuf::from("/nonexistent"),
+        hosted: true,
         backend: Arc::clone(&backend),
         task_manager: Arc::new(TaskManager::with_store(
             backend,
