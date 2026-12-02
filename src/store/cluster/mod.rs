@@ -7,6 +7,7 @@ pub mod discovery;
 pub mod local;
 pub mod network;
 pub mod progress;
+pub mod registry;
 mod storage;
 pub mod version;
 
@@ -20,6 +21,7 @@ use std::io;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use openraft::error::{ClientWriteError, InstallSnapshotError, RPCError, RaftError, Unreachable};
@@ -247,6 +249,10 @@ pub struct Node {
     secret: Option<Arc<str>>,
     server: Option<Arc<Notify>>,
     versions: Arc<Versions>,
+    /// The node name the registry and `tasks.owner_node` use. Empty on a single node
+    name: Arc<str>,
+    /// The highest term of an assignment this node started, see `accept_assignment`
+    fence: Arc<AtomicU64>,
 }
 
 impl Debug for Node {
@@ -357,6 +363,22 @@ impl Node {
         self.raft.metrics().borrow().id
     }
 
+    /// This node's name in the registry and in `tasks.owner_node`
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The Raft term this node is in. A leader stamps it on every assignment
+    pub fn term(&self) -> u64 {
+        self.raft.metrics().borrow().current_term
+    }
+
+    /// Fence a worker against an old leader: once this node started an assignment from one term,
+    /// it starts none from an older term
+    pub fn accept_assignment(&self, term: u64) -> bool {
+        self.fence.fetch_max(term, Ordering::SeqCst) <= term
+    }
+
     pub async fn stop(self) {
         if let Some(server) = self.server {
             server.notify_one();
@@ -415,6 +437,8 @@ pub async fn start_single(store: &TaskStore, raft_db: &Path) -> anyhow::Result<N
         secret: None,
         server: None,
         versions: Arc::new(Versions::new(None)),
+        name: Arc::from(""),
+        fence: Arc::default(),
     };
     store.attach_node(node.clone());
     Ok(node)
@@ -453,6 +477,7 @@ pub async fn start_node_on(
     };
     let raft = Raft::new(cfg.id, Arc::new(config), network, log, sm).await?;
     tokio::spawn(step_aside(raft.clone(), versions.subscribe()));
+    let name: Arc<str> = Arc::from(cfg.name.as_str());
     let me = network::Hello {
         name: cfg.name,
         id: cfg.id,
@@ -500,6 +525,8 @@ pub async fn start_node_on(
         secret: Some(secret),
         server: Some(stop),
         versions,
+        name,
+        fence: Arc::default(),
     };
     store.attach_node(node.clone());
     Ok(node)

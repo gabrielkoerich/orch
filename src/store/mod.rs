@@ -423,6 +423,13 @@ pub enum Command {
     TaskMarkCleaned {
         id: i64,
     },
+    /// A worker gives back a run it will not start, see `tasks::apply::release`
+    TaskRelease {
+        id: i64,
+        node: String,
+        term: i64,
+        status: TaskStatus,
+    },
     MoveRepo {
         old: String,
         new: String,

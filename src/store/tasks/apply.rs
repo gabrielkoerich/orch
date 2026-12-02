@@ -162,6 +162,41 @@ pub(crate) async fn upsert_external(
         .map_err(|e| anyhow::anyhow!("INSERT RETURNING id returned NULL or invalid: {e}"))
 }
 
+/// A status change ends the run that `owner_node` held, unless the change assigns a new one
+const CLEAR_OWNER: &str = "owner_node = NULL, owner_term = NULL";
+
+/// Give an assigned run back: move the task to `status` and clear its owner, only while `node`
+/// still holds it under `term`. False when a newer assignment or a status change came first
+pub(crate) async fn release(
+    conn: &mut SqliteConnection,
+    now: &str,
+    id: i64,
+    node: &str,
+    term: i64,
+    status: TaskStatus,
+) -> anyhow::Result<bool> {
+    let prev = previous(conn, id).await?;
+    let done = sqlx::query(
+        "UPDATE tasks SET status = ?, owner_node = NULL, owner_term = NULL, updated_at = ?
+         WHERE id = ? AND owner_node = ? AND owner_term = ? AND status IN ('in_progress', 'in_review')",
+    )
+    .bind(status.as_str())
+    .bind(now)
+    .bind(id)
+    .bind(node)
+    .bind(term)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        > 0;
+    if done {
+        let details = serde_json::json!({ "op": "release", "node": node, "term": term });
+        status_change(conn, id, &prev, status, Some(&details)).await?;
+    }
+
+    Ok(done)
+}
+
 fn ensure_allowed(updates: &[(String, serde_json::Value)]) -> anyhow::Result<()> {
     for (col, _) in updates {
         anyhow::ensure!(
@@ -207,6 +242,10 @@ pub(crate) async fn update_status_and_fields(
         set_parts.push("block_reason = NULL".to_string());
     }
 
+    if !updates.iter().any(|(col, _)| col == "owner_node") {
+        set_parts.push(CLEAR_OWNER.to_string());
+    }
+
     set_parts.push("updated_at = ?".to_string());
     values.push(Some(now.to_string()));
     let sql = format!("UPDATE tasks SET {} WHERE id = ?", set_parts.join(", "));
@@ -237,8 +276,9 @@ pub(crate) async fn update_status(
     } else {
         ""
     };
-    let sql =
-        format!("UPDATE tasks SET status = ?{clear_block}, updated_at = ? WHERE id = ?{guard}");
+    let sql = format!(
+        "UPDATE tasks SET status = ?{clear_block}, {CLEAR_OWNER}, updated_at = ? WHERE id = ?{guard}"
+    );
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(status.as_str())
         .bind(now)
@@ -288,7 +328,7 @@ pub(crate) async fn reset_to_new(
     let prev = previous(conn, id).await?;
     if keep_branch {
         sqlx::query(
-            "UPDATE tasks SET status = 'new', worktree = '', worktree_cleaned = 0, block_reason = NULL, updated_at = ? WHERE id = ?",
+            "UPDATE tasks SET status = 'new', worktree = '', worktree_cleaned = 0, block_reason = NULL, owner_node = NULL, owner_term = NULL, updated_at = ? WHERE id = ?",
         )
         .bind(now)
         .bind(id)
@@ -296,7 +336,7 @@ pub(crate) async fn reset_to_new(
         .await?;
     } else {
         sqlx::query(
-            "UPDATE tasks SET status = 'new', branch = '', worktree = '', worktree_cleaned = 0, block_reason = NULL, updated_at = ? WHERE id = ?",
+            "UPDATE tasks SET status = 'new', branch = '', worktree = '', worktree_cleaned = 0, block_reason = NULL, owner_node = NULL, owner_term = NULL, updated_at = ? WHERE id = ?",
         )
         .bind(now)
         .bind(id)
@@ -581,6 +621,12 @@ pub(crate) async fn run(
             append_memory(conn, now, id, &entry).await?;
             Reply::Done
         }
+        Command::TaskRelease {
+            id,
+            node,
+            term,
+            status,
+        } => Reply::Bool(release(conn, now, id, &node, term, status).await?),
         Command::TaskMarkCleaned { id } => {
             mark_cleaned(conn, now, id).await?;
             Reply::Done
@@ -603,7 +649,8 @@ pub(crate) async fn set_waiting(
     let to = if waiting { "waiting" } else { "new" };
     sqlx::query(
         "UPDATE tasks
-         SET status = ?, block_reason = NULL, branch = '', worktree = '', updated_at = ?
+         SET status = ?, block_reason = NULL, branch = '', worktree = '', owner_node = NULL, owner_term = NULL,
+             updated_at = ?
          WHERE id = ?",
     )
     .bind(to)
