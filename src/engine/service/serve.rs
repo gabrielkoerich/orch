@@ -8,6 +8,8 @@ use crate::backends::ExternalId;
 use crate::channels::capture::CaptureService;
 use crate::channels::discord_ws::DiscordGateway;
 use crate::channels::github::start_webhook_server;
+use crate::channels::leader;
+use crate::channels::leader::LEADER_CHECK_INTERVAL;
 use crate::channels::notification::NotificationLevel;
 use crate::channels::routing::{ChannelRouter, GlobalChannelConfig, ProjectChannelConfig};
 use crate::channels::slack::SlackChannel;
@@ -433,8 +435,10 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
         capture.start().await;
     });
 
-    // Initialize channel registry
+    // Initialize channel registry. In a cluster only the leader runs the bots
     let mut channel_registry = ChannelRegistry::new();
+    let clustered = store.node().is_some();
+    let mut leader_channels = Vec::new();
 
     // Try to initialize Telegram channel
     if let Ok(token) = secret_ref::config_secret("channels.telegram.bot_token").await
@@ -448,7 +452,11 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                 if let Err(e) = telegram.health_check().await {
                     tracing::warn!(?e, "telegram channel health check failed, skipping");
                 } else {
-                    channel_registry.register(Box::new(telegram));
+                    channel_registry.register(leader::gate(
+                        Box::new(telegram),
+                        clustered,
+                        &mut leader_channels,
+                    ));
                     tracing::info!("telegram channel registered");
                 }
             }
@@ -480,7 +488,11 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                 if let Err(e) = discord.health_check().await {
                     tracing::warn!(?e, "discord gateway health check failed, skipping");
                 } else {
-                    channel_registry.register(Box::new(discord));
+                    channel_registry.register(leader::gate(
+                        Box::new(discord),
+                        clustered,
+                        &mut leader_channels,
+                    ));
                     tracing::info!(shard_id, shard_count, "discord gateway registered");
                 }
             }
@@ -503,7 +515,11 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                 if let Err(e) = slack.health_check().await {
                     tracing::warn!(?e, "slack channel health check failed, skipping");
                 } else {
-                    channel_registry.register(Box::new(slack));
+                    channel_registry.register(leader::gate(
+                        Box::new(slack),
+                        clustered,
+                        &mut leader_channels,
+                    ));
                     tracing::info!("slack channel registered");
                 }
             }
@@ -530,6 +546,15 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                 tracing::warn!(channel = channel.name(), ?e, "failed to start channel");
             }
         }
+    }
+
+    if !leader_channels.is_empty() {
+        let store = Arc::clone(&store);
+        tokio::spawn(leader::follow_leader(
+            leader_channels,
+            move || store.is_leader(),
+            LEADER_CHECK_INTERVAL,
+        ));
     }
 
     // Wrap channel registry in Arc for shared access (notification dispatcher needs it)

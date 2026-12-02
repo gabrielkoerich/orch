@@ -14,6 +14,7 @@ pub mod capture;
 pub mod discord;
 pub mod discord_ws;
 pub mod github;
+pub mod leader;
 pub mod notification;
 pub mod routing;
 pub mod slack;
@@ -25,10 +26,12 @@ pub mod transport;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
+use std::sync::{Mutex, PoisonError};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::Receiver;
+use tokio::task::{AbortHandle, JoinHandle};
 
 /// Escape `&`, `<` and `>` for Telegram's HTML parse_mode, which rejects bare ones
 pub(crate) fn html_escape(s: &str) -> String {
@@ -138,6 +141,34 @@ pub trait Channel: Send + Sync {
 
     /// Check if this channel is healthy/connected.
     async fn health_check(&self) -> anyhow::Result<()>;
+
+    /// Stop listening and close the connection. A later `start` listens again
+    async fn stop(&self) {}
+}
+
+/// The task a channel listens in, so `stop` can end it
+#[derive(Debug, Default)]
+pub(crate) struct Poller(Mutex<Option<AbortHandle>>);
+
+impl Poller {
+    /// Keep `task` as the listener and end the one before it
+    pub(crate) fn set(&self, task: &JoinHandle<()>) {
+        let old = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(task.abort_handle());
+        if let Some(old) = old {
+            old.abort();
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        let task = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(task) = task {
+            task.abort();
+        }
+    }
 }
 
 /// Registry of active channels.
