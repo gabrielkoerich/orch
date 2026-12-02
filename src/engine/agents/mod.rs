@@ -21,6 +21,7 @@ pub mod kimi;
 pub mod minimax;
 pub mod opencode;
 pub mod parser;
+pub mod registry;
 pub mod status_heuristics;
 
 use crate::config;
@@ -225,13 +226,7 @@ pub fn collect_assistant_messages_text(_agent: &str, ndjson: &str) -> String {
 /// Returns `None` if no structured result could be found in the output
 /// (e.g. plain text, empty output, or unrecognized format).
 pub fn find_agent_result(agent: &str, ndjson: &str) -> Option<AgentResult> {
-    match agent {
-        "grok" => grok::find_grok_result(ndjson),
-        "opencode" => opencode::find_opencode_result(ndjson),
-        "codex" => codex::find_codex_result(ndjson),
-        // claude, kimi, minimax and unknown agents all emit the claude format
-        _ => claude::find_claude_result(ndjson),
-    }
+    get_runner(agent).find_result(ndjson)
 }
 
 /// Parsed response from an agent, including metadata extracted from the
@@ -931,6 +926,12 @@ pub trait AgentRunner: Send + Sync {
         Ok(raw.to_string())
     }
 
+    /// The final result envelope in this agent's NDJSON output, `None` when there is none.
+    /// The default reads Claude Code's format, which kimi, minimax and unknown agents also emit
+    fn find_result(&self, ndjson: &str) -> Option<AgentResult> {
+        claude::find_claude_result(ndjson)
+    }
+
     /// Transcript steps for one parsed line of this agent's NDJSON output
     fn stream_events(&self, event: &serde_json::Value) -> Vec<StreamEvent>;
 
@@ -982,38 +983,17 @@ pub trait AgentRunner: Send + Sync {
 
 /// Agents whose CLI takes `--session-id` for a new session and `--resume` to continue it
 pub fn supports_session(agent: &str) -> bool {
-    matches!(agent, "claude" | "kimi" | "minimax" | "grok")
+    registry::spec(agent).is_some_and(|spec| spec.sessions)
 }
-
-/// Get the appropriate AgentRunner implementation for an agent name.
-/// Agents that are known to be claude-compatible (same NDJSON output format and flags)
-const CLAUDE_COMPATIBLE_AGENTS: &[&str] = &["claude", "kimi", "minimax", "olm", "glm"];
 
 /// Whether the agent runs Claude Code's CLI, and so honours a tool allowlist
 pub fn is_claude_compatible(agent_name: &str) -> bool {
-    CLAUDE_COMPATIBLE_AGENTS.contains(&agent_name)
+    registry::spec(agent_name).is_some_and(|spec| spec.claude_compatible)
 }
 
+/// The runner for an agent name, see [`registry::runner`]
 pub fn get_runner(agent_name: &str) -> Box<dyn AgentRunner> {
-    match agent_name {
-        "claude" => Box::new(claude::ClaudeRunner::new(agent_name)),
-        "kimi" => Box::new(kimi::KimiClaudeRunner::new()),
-        "minimax" => Box::new(minimax::MiniMaxClaudeRunner::new(agent_name)),
-        "codex" => Box::new(codex::CodexRunner),
-        "opencode" => Box::new(opencode::OpenCodeRunner::new()),
-        "grok" => Box::new(grok::GrokRunner),
-        // Unknown agents fall back to Claude-compatible parsing
-        other => {
-            // Only warn if the agent is not known to be claude-compatible
-            if !CLAUDE_COMPATIBLE_AGENTS.contains(&other) {
-                tracing::warn!(
-                    agent = other,
-                    "unknown agent, using claude-compatible runner"
-                );
-            }
-            Box::new(claude::ClaudeRunner::new(other))
-        }
-    }
+    registry::runner(agent_name)
 }
 
 /// Parse an NDJSON stream into a list of JSON values.
@@ -1143,15 +1123,7 @@ fn extract_json_objects(text: &str) -> Vec<serde_json::Value> {
 
 /// Env vars that hold an agent's login, so a set one counts as signed in
 pub(crate) fn login_env_vars(agent: &str) -> &'static [&'static str] {
-    match agent {
-        "claude" => &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
-        "codex" => &["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"],
-        "grok" => &["XAI_API_KEY"],
-        "kimi" => &["KIMI_API_KEY"],
-        "minimax" => &["MINIMAX_API_KEY"],
-        "glm" => &["GLM_API_KEY"],
-        _ => &[],
-    }
+    registry::spec(agent).map_or(&[], |spec| spec.login_env)
 }
 
 /// Tool patterns no agent may run: a worktree shares `.git/config` with the operator's checkout,

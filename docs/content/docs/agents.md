@@ -18,6 +18,12 @@ Once routed, agents run in full agentic mode with tool access:
 
 Agents execute inside an isolated git worktree created for the task (not your main repo), so they can read project files, edit code, and run commands.
 
+## Where agent knowledge lives
+
+A fact about an agent name is a row in the table in `src/engine/agents/registry.rs`: which runner it uses, if it keeps sessions, if it honours a tool allowlist, its login variables, its status command and its credential files. Several names run the same CLI (`kimi`, `minimax`, `olm` and `glm` all use the Claude Code runner), so these facts cannot be methods on a runner type. The rejected alternative was a `match` on the name in each function that needs a fact, which is how it was: four functions in `agents/mod.rs` and three in `cli/init.rs`.
+
+A fact about a CLI's flags or output format is a method on the `AgentRunner` trait, implemented in that CLI's module. To add an agent that reuses an existing CLI, add a row. To add a new CLI, add a module with an `AgentRunner` and a row that points at it.
+
 ## tmux Runner
 
 Agent sessions run inside tmux sessions. Orch spawns the agent CLI as the tmux session shell, so tmux provides the PTY. There is no external PTY process or `portable_pty` crate. Prompt files are written to per-attempt directories for auditability.

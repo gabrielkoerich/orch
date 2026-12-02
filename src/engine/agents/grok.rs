@@ -45,6 +45,10 @@ impl GrokRunner {
 }
 
 impl AgentRunner for GrokRunner {
+    fn find_result(&self, ndjson: &str) -> Option<super::AgentResult> {
+        find_grok_result(ndjson)
+    }
+
     #[cfg(test)]
     fn name(&self) -> &'static str {
         "grok"

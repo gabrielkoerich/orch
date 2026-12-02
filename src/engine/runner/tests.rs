@@ -1172,12 +1172,16 @@ fn weight_signal_blocked_status() {
 
 /// Mock runner that always returns InvalidResponse with truncated text,
 /// simulating what minimax/codex do when they can't parse structured JSON.
-struct FailingMockRunner;
+struct FailingMockRunner(&'static str);
 
 impl agents::AgentRunner for FailingMockRunner {
     #[cfg(test)]
     fn name(&self) -> &'static str {
-        "opencode"
+        self.0
+    }
+
+    fn find_result(&self, ndjson: &str) -> Option<agents::AgentResult> {
+        agents::find_agent_result(self.0, ndjson)
     }
 
     fn stream_events(&self, _event: &serde_json::Value) -> Vec<agents::StreamEvent> {
@@ -1226,7 +1230,7 @@ fn parse_success_output_extracts_tokens_from_raw_stdout_not_error_raw() {
     let ndjson = r#"{"type":"text","timestamp":1,"part":{"type":"text","text":"Here is my response: {\"status\":\"done\",\"summary\":\"fixed\"}}"}}
 {"type":"step_finish","timestamp":2,"part":{"type":"step-finish","reason":"stop","cost":0,"tokens":{"total":95177,"input":94920,"output":257}}}"#;
 
-    let runner = FailingMockRunner;
+    let runner = FailingMockRunner("opencode");
     let result = parse_success_output("1550", "opencode", &runner, ndjson);
 
     // Should succeed (synthesized from text) with tokens preserved
@@ -1241,7 +1245,7 @@ fn parse_success_output_no_tokens_when_ndjson_has_none() {
     // Uses "No open positions" which is in the explicit_done list.
     let text = "No open positions, no trade executions, no conditions change.";
 
-    let runner = FailingMockRunner;
+    let runner = FailingMockRunner("opencode");
     let result = parse_success_output("1551", "opencode", &runner, text);
 
     // Should synthesize a "done" response, but without tokens (no NDJSON envelope).
@@ -1257,7 +1261,7 @@ fn parse_success_output_uses_agent_result_directly() {
     let ndjson = r#"{"type":"result","subtype":"success","is_error":false,"result":"{\"status\":\"done\",\"summary\":\"my summary\",\"accomplished\":[],\"remaining\":[],\"files\":[]}"}"#;
 
     // FailingMockRunner always returns InvalidResponse, so if we called it, we'd synthesize "done" instead of getting "my summary".
-    let runner = FailingMockRunner;
+    let runner = FailingMockRunner("claude");
     let result = parse_success_output("999", "claude", &runner, ndjson);
 
     let parsed = result.expect("should parse successfully via find_agent_result");
@@ -1271,7 +1275,7 @@ fn parse_success_output_treats_agent_result_is_error_as_authoritative() {
     // instead of falling back to synthesis or agent_runner.parse_response.
     let ndjson = r#"{"type":"result","subtype":"success","is_error":true,"result":"I failed because of reasons"}"#;
 
-    let runner = FailingMockRunner;
+    let runner = FailingMockRunner("claude");
     let result = parse_success_output("999", "claude", &runner, ndjson);
 
     let err = result.expect_err("should return error");
@@ -1293,7 +1297,7 @@ fn parse_success_output_classifies_model_unavailable_from_is_error_result() {
     // generic AgentFailed, which triggers an agent-wide cooldown.
     let ndjson = r#"{"type":"result","subtype":"success","is_error":true,"result":"model unavailable (gpt-5.5): Reconnecting... 2/5 (unexpected status 404 Not Found: The model `gpt-5.5` does not exist or you do not have access to it.)"}"#;
 
-    let runner = FailingMockRunner;
+    let runner = FailingMockRunner("claude");
     let result = parse_success_output("999", "claude", &runner, ndjson);
 
     let err = result.expect_err("should return error");
@@ -1315,7 +1319,7 @@ fn nonzero_exit_with_ndjson_success_is_parsed_as_success() {
     // Use a runner that would normally fail parsing to ensure we're using
     // the find_agent_result path. FailingMockRunner.parse_response returns
     // InvalidResponse, but parse_success_output should short-circuit.
-    let runner = FailingMockRunner;
+    let runner = FailingMockRunner("claude");
 
     // Construct a fake SessionOutput
     let session_output = session::SessionOutput {
