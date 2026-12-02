@@ -626,7 +626,7 @@ fn build_command_with_allowed_tools() {
     let perms = PermissionRules {
         autonomous: true,
         sandbox: SandboxLevel::WorkspaceWrite,
-        disallowed_tools: vec!["Bash(rm *)".to_string()], // should be ignored
+        disallowed_tools: vec!["Bash(rm *)".to_string()],
         allowed_tools: vec![
             "Edit".to_string(),
             "Write".to_string(),
@@ -642,14 +642,14 @@ fn build_command_with_allowed_tools() {
     };
     let cmd = r.build_command(None, "", "/tmp/sys.txt", "/tmp/msg.txt", &perms);
 
-    // Should use --allowedTools instead of --disallowedTools
+    // The allow list goes on its own line, and the deny list still goes with it
     assert!(
         cmd.contains("--allowedTools"),
         "expected --allowedTools flag, got: {cmd}"
     );
     assert!(
-        !cmd.contains("--disallowedTools"),
-        "should not have --disallowedTools when allowed_tools is set, got: {cmd}"
+        cmd.contains(" \\\n  --disallowedTools 'Bash(rm *)' \\\n"),
+        "an allow list must not drop the deny rules, got: {cmd}"
     );
 
     // Native tools pass through as-is

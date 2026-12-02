@@ -82,6 +82,7 @@ If `~/.path` doesn't exist, orch automatically prepends these well-known directo
 Agents are constrained by rules in the system prompt and by runner-enforced tool allowlists/denylists:
 
 - **No `rm`**: `--disallowedTools` blocks `rm` — agents must use `trash` (macOS) or `trash-put` (Linux)
+- **The deny list always applies**: with `workflow.allowed_tools` set, Claude gets `--allowedTools` and `--disallowedTools` together, and a deny rule wins over an allow rule. The rejected alternative was to send the allow list alone, which is how it was: an allow list with `Bash` in it dropped the bans on `rm`, `git push` and remote changes, and in autonomous mode an allow list restricts nothing by itself. Grok already kept its deny rules. Codex and OpenCode have no allow flag and see the list only in the prompt
 - **No commits to main**: agents must always work in feature branches
 - **GitHub issue linking**: if a task has a linked issue, the agent receives the issue reference for branch naming and PR linking
 - **Cost-conscious sub-agents**: agents are instructed to use cheap models for routine sub-agent work

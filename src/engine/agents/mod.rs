@@ -43,7 +43,7 @@ pub struct PermissionRules {
     pub sandbox: SandboxLevel,
     /// Tool patterns to disallow (e.g., `["Bash(rm *)", "Bash(rm -*)"]`).
     pub disallowed_tools: Vec<String>,
-    /// Tools to allow (whitelist). Overrides `disallowed_tools` when non-empty.
+    /// Tools to allow (whitelist). `disallowed_tools` still applies, and a deny rule wins.
     ///
     /// Items are either agent-native tool names (e.g., "Edit", "Write", "Bash")
     /// or CLI command names (e.g., "git", "npm") which get translated to
