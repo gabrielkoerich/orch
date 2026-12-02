@@ -1554,8 +1554,8 @@ fn claude_allowed_tools_generates_allowedtools_flag() {
         "expected --allowedTools, got: {cmd}"
     );
     assert!(
-        !cmd.contains("--disallowedTools"),
-        "should not have --disallowedTools when allowed_tools is set"
+        cmd.contains("--disallowedTools 'Bash(rm *)'"),
+        "an allow list must not drop the deny rules, got: {cmd}"
     );
 }
 
