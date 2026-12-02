@@ -383,6 +383,9 @@ impl Outboxed {
                 .ensure_majority()
                 .await
                 .map_err(|e| Fenced(format!("{e:#}")).into()),
+            Some(node) if !node.has_leader() => {
+                Err(Fenced("this node knows no leader".into()).into())
+            }
             _ => Ok(()),
         }
     }

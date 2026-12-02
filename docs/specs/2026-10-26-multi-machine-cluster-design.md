@@ -123,7 +123,7 @@ The outbox is built in `src/backends/outbox/`:
 | Retry | `retry_pending` at the start of the leader's `sync_tick`. It skips keys this process holds, sends the newest status per issue and drops older ones, and drops a failed retry with a warning |
 | Comment | The body is redacted, then ends with `<!-- orch-outbox:<id> -->`. A retry lists the issue's comments and skips a posted one |
 | Merge | `outbox::merge` in `auto_merge_pr` and the CI recovery merge. It carries the head SHA, so GitHub refuses a stale head. A `Fenced` merge leaves the task approved |
-| Fence only | `create_task`, `create_sub_task`, `add_dependency`, reactions, `ensure_status_label`, project board writes. Checked on the leader, sent directly on a follower |
+| Fence only | `create_task`, `create_sub_task`, `add_dependency`, reactions, `ensure_status_label`, project board writes. Checked on the leader, sent directly on a follower that knows a leader, refused on a node that knows none |
 | One machine | No node, so `wrap` returns the backend itself and `outbox::merge` calls `merge_pr` |
 
 Rejected:

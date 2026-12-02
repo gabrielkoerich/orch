@@ -168,7 +168,7 @@ A retry can follow a write that reached GitHub, so each one is safe to send twic
 
 A failed retry is logged and dropped, and a later status for the same issue replaces an earlier pending one. Comments are redacted before the row is stored, so the log holds no secret. A sent row is deleted, so the snapshot holds only what is pending.
 
-Other writes check the majority on the leader and go straight to GitHub: new issues and sub-issues, issue dependencies, reactions, status label creation and the project board. A new issue skips the outbox because the caller needs its number, and a retry with no caller would open a second issue. Pull request writes (opening, reviews, check runs, pull request comments, branch updates) do not check yet.
+Other writes check the majority on the leader and go straight to GitHub: new issues and sub-issues, issue dependencies, reactions, status label creation and the project board. A follower sends them itself, and a machine that knows no leader refuses them. A new issue skips the outbox because the caller needs its number, and a retry with no caller would open a second issue. Pull request writes (opening, reviews, check runs, pull request comments, branch updates) do not check yet.
 
 Without a `cluster` section the backend is not wrapped: writes go straight to GitHub with no row and no check.
 

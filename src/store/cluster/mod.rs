@@ -320,6 +320,12 @@ impl Node {
         }
     }
 
+    /// True while this node knows a leader, itself or another. A node cut off from the voters
+    /// loses it once it starts an election
+    pub fn has_leader(&self) -> bool {
+        self.raft.metrics().borrow().current_leader.is_some()
+    }
+
     fn raft_leader(&self) -> bool {
         let m = self.raft.metrics();
         let m = m.borrow();
