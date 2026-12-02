@@ -4,7 +4,6 @@
 ///
 /// Append to every user-visible string posted to GitHub so activity is
 /// clearly attributed to orch rather than appearing as a human post.
-use crate::backends::ExternalId;
 use crate::channels::capture::CaptureService;
 use crate::channels::discord_ws::DiscordGateway;
 use crate::channels::github::start_webhook_server;
@@ -23,19 +22,19 @@ use crate::engine::runner::WeightSignal;
 use crate::engine::tasks::TaskManager;
 use crate::engine::tasks::events::TaskEvent;
 use crate::github::http::{GhHttp, rate_limit_metrics};
-use crate::store::{TaskStatus, TaskStore};
+use crate::store::TaskStore;
 use crate::sys::tmux::TmuxManager;
 use async_trait::async_trait;
 use tokio::sync::broadcast;
 // AtomicBool/Ordering removed — shutdown is now immediate (reset tasks + break)
 use super::channel_handler;
 use super::registry;
+use super::shutdown;
 use super::startup::{
     check_and_notify_upgrade, fetch_latest_release_version, init_project_engines,
     open_shared_store, read_project_channel_config, reconcile_startup_estimates,
     reconcile_startup_worktrees, send_startup_escalation_notification, should_run_upgrade_check,
 };
-use crate::backends::Status;
 use crate::channels::github;
 use crate::channels::github::is_transient_bind_error;
 use crate::channels::github::webhook_backoff_delay;
@@ -51,6 +50,7 @@ use crate::engine::{
 };
 use crate::github::app;
 use crate::security::secret_ref;
+use crate::store::cluster::lease::Lease;
 use crate::store::cluster::local;
 use crate::store::cluster::registry as cluster_registry;
 use crate::sys::home;
@@ -382,9 +382,9 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
         ));
     }
 
-    // Startup reconciliation decides task status, so only the leader runs it
+    // Every node reconciles the worktrees of the tasks it holds, see `TaskStore::reconciles_here`
     let leads = project_engines.first().is_none_or(|e| e.store.is_leader());
-    if leads && let Err(e) = reconcile_startup_worktrees(&project_engines).await {
+    if let Err(e) = reconcile_startup_worktrees(&project_engines).await {
         tracing::warn!(err = %e, "startup worktree reconciliation failed");
     }
 
@@ -1285,6 +1285,8 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
 
     // When this node last wrote its registry entry. None writes it on the next tick
     let mut registry_written: Option<Instant> = None;
+    // When this node last renewed the leases on its runs
+    let mut leases_renewed: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -1294,6 +1296,12 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                 if clustered && registry_written.is_none_or(|at| at.elapsed() >= cluster_registry::HEARTBEAT) {
                     registry_written = Some(Instant::now());
                     registry::publish(&store, &active_repos, &router, config.max_parallel).await;
+                }
+
+                let lease = Lease::load();
+                if clustered && leases_renewed.is_none_or(|at| at.elapsed() >= lease.renew) {
+                    leases_renewed = Some(Instant::now());
+                    registry::renew_leases(&store, lease);
                 }
 
                 // Detect a host suspend/resume gap once per iteration, in one place.
@@ -1681,137 +1689,8 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                 let shutdown_result = time::timeout(
                     config.graceful_shutdown_timeout,
                     async {
-                        // Reset in_progress tasks to routed so they re-dispatch after restart.
-                        // Also reset in_review tasks to needs_review — their review agent
-                        // tmux sessions will be killed when the process exits.
-                        let mut reset_count = 0u32;
-                        let mut review_reset_count = 0u32;
-                        for engine in &project_engines {
-                            if let Ok(tasks) = engine.task_manager.list_external_by_status(Status::InProgress).await {
-                                for task in &tasks {
-                                    // A run on another node keeps going while this one stops
-                                    if engine.store.runs_elsewhere_by_ref(&engine.repo, &task.id.0).await {
-                                        continue;
-                                    }
-                                    if let Err(e) = engine.task_manager.update_task_status(&task.id, Status::Routed).await {
-                                        tracing::warn!(task_id = task.id.0, ?e, "failed to reset task on shutdown");
-                                    } else {
-                                        if let Ok(Some(store_id)) =
-                                            engine.store.resolve_task_id(&engine.repo, &task.id.0).await
-                                            && let Err(e) = engine
-                                                .store
-                                                .finalize_incomplete_runs(
-                                                    store_id,
-                                                    "aborted",
-                                                    "graceful shutdown: reset in_progress task to routed",
-                                                )
-                                                .await
-                                            {
-                                                tracing::warn!(
-                                                    task_id = task.id.0,
-                                                    ?e,
-                                                    "failed to finalize incomplete runs on shutdown"
-                                                );
-                                            }
-                                        reset_count += 1;
-                                    }
-                                }
-                            }
-                            // Also reset internal in_progress tasks
-                            if let Ok(tasks) = engine.store.list_internal_by_status(&engine.repo, TaskStatus::InProgress).await {
-                                for task in tasks.iter().filter(|t| !engine.store.runs_elsewhere(t)) {
-                                    let task_id = format!("internal:{}", task.id);
-                                    if let Err(e) = engine.task_manager.update_task_status(
-                                        &ExternalId(task_id.clone()),
-                                        Status::Routed,
-                                    ).await {
-                                        tracing::warn!(task_id, ?e, "failed to reset internal task on shutdown");
-                                    } else {
-                                        if let Err(e) = engine
-                                            .store
-                                            .finalize_incomplete_runs(
-                                                task.id,
-                                                "aborted",
-                                                "graceful shutdown: reset in_progress task to routed",
-                                            )
-                                            .await
-                                        {
-                                            tracing::warn!(
-                                                task_id,
-                                                ?e,
-                                                "failed to finalize incomplete internal runs on shutdown"
-                                            );
-                                        }
-                                        reset_count += 1;
-                                    }
-                                }
-                            }
-                            // Reset in_review tasks — review agent sessions die on shutdown
-                            if let Ok(tasks) = engine.task_manager.list_external_by_status(Status::InReview).await {
-                                for task in &tasks {
-                                    if engine.store.runs_elsewhere_by_ref(&engine.repo, &task.id.0).await {
-                                        continue;
-                                    }
-                                    if let Err(e) = engine.task_manager.update_task_status(&task.id, Status::NeedsReview).await {
-                                        tracing::warn!(task_id = task.id.0, ?e, "failed to reset in_review task on shutdown");
-                                    } else {
-                                        if let Ok(Some(store_id)) =
-                                            engine.store.resolve_task_id(&engine.repo, &task.id.0).await
-                                            && let Err(e) = engine
-                                                .store
-                                                .finalize_incomplete_runs(
-                                                    store_id,
-                                                    "aborted",
-                                                    "graceful shutdown: reset in_review task to needs_review",
-                                                )
-                                                .await
-                                            {
-                                                tracing::warn!(
-                                                    task_id = task.id.0,
-                                                    ?e,
-                                                    "failed to finalize incomplete review runs on shutdown"
-                                                );
-                                            }
-                                        review_reset_count += 1;
-                                    }
-                                }
-                            }
-                            // Also reset internal in_review tasks
-                            if let Ok(tasks) = engine.store.list_internal_by_status(&engine.repo, TaskStatus::InReview).await {
-                                for task in tasks.iter().filter(|t| !engine.store.runs_elsewhere(t)) {
-                                    let task_id = format!("internal:{}", task.id);
-                                    if let Err(e) = engine.task_manager.update_task_status(
-                                        &ExternalId(task_id.clone()),
-                                        Status::NeedsReview,
-                                    ).await {
-                                        tracing::warn!(task_id, ?e, "failed to reset internal in_review task on shutdown");
-                                    } else {
-                                        if let Err(e) = engine
-                                            .store
-                                            .finalize_incomplete_runs(
-                                                task.id,
-                                                "aborted",
-                                                "graceful shutdown: reset in_review task to needs_review",
-                                            )
-                                            .await
-                                        {
-                                            tracing::warn!(
-                                                task_id,
-                                                ?e,
-                                                "failed to finalize incomplete internal review runs on shutdown"
-                                            );
-                                        }
-                                        review_reset_count += 1;
-                                    }
-                                }
-                            }
-                        }
-                        if reset_count > 0 {
-                            tracing::info!(reset_count, "reset in_progress tasks to routed for re-dispatch");
-                        }
-                        if review_reset_count > 0 {
-                            tracing::info!(review_reset_count, "reset in_review tasks to needs_review for re-dispatch");
-                        }
+                        let resets = shutdown::reset_own_runs(&project_engines).await;
+                        resets.log();
 
                         // Kill all orch-managed tmux sessions so stale sessions don't
                         // block dispatch after restart (session_exists check).

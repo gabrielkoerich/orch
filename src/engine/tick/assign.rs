@@ -5,8 +5,10 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 
+use crate::store::Task;
 use crate::store::TaskStatus;
 use crate::store::TaskStore;
+use crate::store::cluster::lease::{self, Lease};
 use crate::store::cluster::registry::{self, Entry};
 
 /// The `last_error` of a routed task that waits for a node, followed by the repo
@@ -20,11 +22,16 @@ pub(crate) struct Assignment {
 }
 
 impl Assignment {
-    /// The task fields written with the status change, in the same command
-    pub(crate) fn fields(&self) -> [(&'static str, serde_json::Value); 2] {
+    /// The task fields written with the status change, in the same command. The first lease
+    /// covers the time until the node sees the assignment and renews it
+    pub(crate) fn fields(&self) -> [(&'static str, serde_json::Value); 3] {
         [
             ("owner_node", serde_json::json!(self.node)),
             ("owner_term", serde_json::json!(self.term)),
+            (
+                "lease_until",
+                serde_json::json!(Lease::load().until(Utc::now())),
+            ),
         ]
     }
 }
@@ -144,6 +151,72 @@ pub(crate) async fn note_waiting(store: &TaskStore, repo: &str, task_id: &str) {
         .await
     {
         tracing::warn!(task_id, err = %e, "failed to record the wait for a node");
+    }
+}
+
+/// The `last_error` of a task whose owner's lease ran out
+pub(crate) fn owner_waiting(node: &str) -> String {
+    format!("waiting for {node}, its lease expired")
+}
+
+/**
+ * True when another node runs the task, so this node's tmux sessions say nothing about it. The
+ * owner's lease tells whether that node is alive. When it expired, the task shows that it waits for
+ * the node and keeps its owner: the work may exist only there, and the node resumes it when it is
+ * back. Nothing here burns an attempt or touches `updated_at`
+ **/
+pub(crate) async fn held_elsewhere(store: &TaskStore, task: &Task) -> bool {
+    if !store.runs_elsewhere(task) {
+        return false;
+    }
+
+    let Some(owner) = task.owner_node.as_deref() else {
+        return true;
+    };
+    let note = owner_waiting(owner);
+    let alive = lease::valid(task.lease_until.as_deref(), Utc::now());
+    let last_error = match (alive, task.last_error == note) {
+        (true, true) => {
+            tracing::info!(
+                task_id = task.id,
+                node = owner,
+                "the owner renewed its lease"
+            );
+            String::new()
+        }
+        (false, false) => {
+            tracing::warn!(
+                task_id = task.id,
+                node = owner,
+                lease_until = task.lease_until.as_deref().unwrap_or("-"),
+                "the owner's lease expired, the task waits for it"
+            );
+            note
+        }
+        _ => return true,
+    };
+    if let Err(e) = store
+        .set_fields_silent(task.id, &[("last_error", serde_json::json!(last_error))])
+        .await
+    {
+        tracing::warn!(task_id = task.id, err = %e, "failed to record the owner's lease state");
+    }
+
+    true
+}
+
+/// `held_elsewhere` for a task known by its repo and id. False when the task is not found
+pub(crate) async fn held_elsewhere_by_ref(store: &TaskStore, repo: &str, task_id: &str) -> bool {
+    if store.node().is_none() {
+        return false;
+    }
+
+    let Ok(Some(id)) = store.resolve_task_id(repo, task_id).await else {
+        return false;
+    };
+    match store.get(id).await {
+        Ok(task) => held_elsewhere(store, &task).await,
+        Err(_) => false,
     }
 }
 

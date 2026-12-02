@@ -18,7 +18,7 @@ The design and its trade-offs are in `docs/specs/2026-10-26-multi-machine-cluste
 
 ## Not built yet
 
-- Leases. A run on another machine is not recovered when that machine goes away: the task stays `in_progress` on it until it comes back, and the leader's stuck check skips it. Silence detection covers only the leader's own sessions.
+- Silence detection and the stuck timeout of a live session on another machine. The leader checks only its own sessions, and a run with a valid lease counts as alive.
 - Moving a task to another machine (`orch task move`).
 - Polling the projects other machines host. The leader syncs GitHub for the projects in its own config. A task for a project only another machine hosts gets there from the CLI or from a leader that also lists it.
 - Leader work that needs a checkout: the branch rebase before a review and before a merge, and `bash` jobs, still run on the leader.
@@ -93,6 +93,8 @@ cluster:
 | `cluster.voters` | none | Node names of the voters, the same list on every machine. A machine not in the list is a learner |
 | `cluster.witness` | `false` | This machine votes but never leads and runs no agents. It must be in `voters` |
 | `cluster.auto_upgrade` | `false` | This machine upgrades itself to the highest orch version in the cluster. See [Automatic upgrades](#automatic-upgrades) |
+| `cluster.lease_renew_secs` | `30` | How often a machine renews the lease on the runs it holds |
+| `cluster.lease_secs` | `90` | How long a lease lasts after a renewal. It is raised to at least two renewals |
 
 You list no IP addresses. Each machine reads its own address and the voters' addresses from `tailscale status`, including voters that are offline.
 
@@ -158,7 +160,24 @@ Each machine checks the replicated state on every tick for runs assigned to it t
 
 The router only offers agents that an online machine with the project has. When no machine with the project is online, routing goes on, and the task stays `routed` with `waiting for a node with <owner/repo>` in its last error. It burns no attempt, and the next tick tries again. A review with no machine to run it stays in `needs_review`.
 
-The leader's stuck-task check and its restart and shutdown resets skip runs owned by another machine, because its tmux sessions say nothing about them. A task with no owner runs on the leader.
+A task with no owner runs on the leader.
+
+## Leases
+
+The machine that runs a task or a review holds a lease on it. The assignment writes the first lease, and the machine renews it every `cluster.lease_renew_secs` for `cluster.lease_secs`, through Raft with the time stamped by the machine that proposes it. A renewal writes only `lease_until`, so it never makes a task look fresh to the stuck checks, which age a task from its status entry. Any status change ends the lease with the owner.
+
+The leader's stuck-task recovery reads the owner's lease in place of its own tmux sessions:
+
+| Lease | Effect |
+|---|---|
+| Valid | The run is alive. The leader leaves it alone |
+| Expired | The task keeps its status and its owner, and shows `waiting for <node>, its lease expired` in its last error. It burns no attempt. A renewal clears the note |
+
+The leader never hands a task with an expired lease to another machine. Work the machine did not push exists only there, and the machine is usually back within hours. When it comes back, it renews its leases and starts its runs again from their worktrees, as a restart does on one machine.
+
+Rejected: renewing the lease through `updated_at`, which many writes already touch.
+
+Cost: a machine that never comes back holds its tasks until you move them by hand.
 
 `orch nodes` also lists each machine's state, the number of task and review runs it has, its projects and those runs. A project only one machine hosts has no failover and is marked `*`:
 
@@ -175,7 +194,9 @@ node-c               witness  0
 
 | Failure | Effect |
 |---|---|
-| A learner stops | Its runs wait for it. New tasks go to other machines with the project |
+| A learner stops | Its runs keep their owner and wait for it, see [Leases](#leases). New tasks go to other machines with the project |
+| A machine shuts down (`orch service restart`) | It kills only its own sessions. A worker ends its leases, writes no status and moves no label, and resumes its runs on restart. The leader moves only the runs it holds back to `routed` and `needs_review`, labels included |
+| A machine starts | It reconciles only the worktrees of the tasks it holds, and of done tasks. A task with no owner is the leader's to decide |
 | One voter stops | The others keep the majority. If it was the leader, another voter that can lead takes over |
 | The voters are split by the network | Only the side with a majority decides |
 | No majority | No new decisions. Running agents continue, and decisions resume when a majority is back |

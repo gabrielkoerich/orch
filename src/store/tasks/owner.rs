@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use super::{Task, TaskStatus};
-use crate::store::Command;
 use crate::store::TaskStore;
+use crate::store::{Command, Reply};
 
 impl TaskStore {
     /**
@@ -20,6 +20,15 @@ impl TaskStore {
             Some(owner) => owner != node.name(),
             None => !node.is_leader(),
         }
+    }
+
+    /**
+     * True when startup reconciliation on this node may act on the task's worktree. A task another
+     * node holds is that node's. On a follower, a task with no owner is the leader's to decide,
+     * except a done one, whose worktree here only waits for removal
+     **/
+    pub fn reconciles_here(&self, task: &Task) -> bool {
+        !self.runs_elsewhere(task) || (task.owner_node.is_none() && task.status == TaskStatus::Done)
     }
 
     /// `runs_elsewhere` for a task known by its repo and id. False when the task is not found
@@ -60,6 +69,24 @@ impl TaskStore {
             .into_iter()
             .filter(|t| t.owner_node.as_deref() == Some(node))
             .collect())
+    }
+
+    /// Renew this node's lease on every run it holds for `ttl_secs`. 0 ends them at once. Does
+    /// nothing on one machine
+    pub async fn renew_leases(&self, ttl_secs: i64) -> anyhow::Result<u64> {
+        let Some(node) = self.node() else {
+            return Ok(0);
+        };
+        match self
+            .write(Command::TaskRenewLeases {
+                node: node.name().to_string(),
+                secs: ttl_secs,
+            })
+            .await?
+        {
+            Reply::Count(n) => Ok(n),
+            other => anyhow::bail!("expected a count reply, got {other:?}"),
+        }
     }
 
     /// Give back a run `node` holds under `term`, see `apply::release`

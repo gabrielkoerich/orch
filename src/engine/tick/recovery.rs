@@ -1,5 +1,6 @@
 //! Stuck task and silent agent recovery
 
+use super::assign;
 use super::{recover_routed_blocked_dispatch, run_tier, should_use_backend, tick_router};
 use crate::backends::{ExternalBackend, ExternalId, Status};
 use crate::channels::capture::CaptureService;
@@ -160,12 +161,8 @@ impl InProgressStuck<'_> {
         session_task_id: &str,
         updated_at: &str,
     ) -> Option<StuckTaskTiming> {
-        // Another node runs it, so this node's tmux view says nothing about it
-        if self
-            .store
-            .runs_elsewhere_by_ref(repo, session_task_id)
-            .await
-        {
+        // Another node runs it, so its lease stands in for this node's tmux view
+        if assign::held_elsewhere_by_ref(self.store, repo, session_task_id).await {
             return None;
         }
 
@@ -982,8 +979,8 @@ pub(crate) async fn tick_recover_stuck_tasks(
             continue;
         };
 
-        // Another node runs the review, so this node's tmux view says nothing about it
-        if store.runs_elsewhere(task) {
+        // Another node runs the review, so its lease stands in for this node's tmux view
+        if assign::held_elsewhere(store, task).await {
             continue;
         }
 

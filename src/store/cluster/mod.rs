@@ -4,6 +4,7 @@
 pub(crate) mod apply;
 pub mod config;
 pub mod discovery;
+pub mod lease;
 pub mod local;
 pub mod network;
 pub mod progress;
