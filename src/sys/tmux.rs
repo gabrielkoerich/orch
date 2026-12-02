@@ -1,7 +1,6 @@
 //! orch's tmux sessions: the `orch-{project}-{task_id}` names, and which session blocks a dispatch.
 //! Running tmux itself is the `tmux-sessions` crate
 
-use anyhow::Context;
 use std::collections::HashMap;
 use std::process;
 #[cfg(test)]
@@ -25,6 +24,14 @@ pub struct Session {
     /// Project short name derived from repo slug (owner/repo -> repo)
     pub project: String,
     pub created_at: Option<u64>, // Unix timestamp from tmux #{session_created}
+}
+
+/// An error with tmux's own stderr in its text, since callers print errors with `{}`
+fn tmux_failed(err: Error, what: impl FnOnce() -> String) -> anyhow::Error {
+    match err {
+        Error::Tmux { stderr, .. } => anyhow::anyhow!("{}: {stderr}", what()),
+        err => err.into(),
+    }
 }
 
 /// The user's default tmux server, also under test. For code that works on a session by name
@@ -116,10 +123,14 @@ impl TmuxManager {
         let mut env = vec![("DISABLE_AUTO_UPDATE", "true")];
         env.extend_from_slice(env_vars);
 
-        self.tmux
-            .create(&name, working_dir, command, &env)
-            .await
-            .context("spawning tmux session")?;
+        // Callers print the error with `{}`, so tmux's own message must be the outer text
+        match self.tmux.create(&name, working_dir, command, &env).await {
+            Ok(()) => {}
+            Err(err @ Error::Spawn(_)) => {
+                return Err(anyhow::Error::new(err).context("spawning tmux session"));
+            }
+            Err(err) => return Err(err.into()),
+        }
 
         tracing::info!(session = %name, task_id, "created tmux session");
         Ok(name)
@@ -151,7 +162,7 @@ impl TmuxManager {
         self.tmux
             .capture(session, lines)
             .await
-            .with_context(|| format!("capture-pane failed for {session}"))
+            .map_err(|err| tmux_failed(err, || format!("capture-pane failed for {session}")))
     }
 
     /// Check if the process in a session's pane is still running.
@@ -394,17 +405,20 @@ impl TmuxManager {
         self.tmux
             .set_env(session, key, value)
             .await
-            .with_context(|| format!("tmux set-environment failed for {session}"))?;
+            .map_err(|err| {
+                tmux_failed(err, || format!("tmux set-environment failed for {session}"))
+            })?;
         tracing::debug!(session, key, "set tmux environment variable");
         Ok(())
     }
 
     /// Unset (remove) an environment variable from the tmux **global** environment.
     pub async fn unset_global_env(&self, key: &str) -> anyhow::Result<()> {
-        self.tmux
-            .unset_global_env(key)
-            .await
-            .with_context(|| format!("tmux unset-global-environment failed for {key}"))?;
+        self.tmux.unset_global_env(key).await.map_err(|err| {
+            tmux_failed(err, || {
+                format!("tmux unset-global-environment failed for {key}")
+            })
+        })?;
         tracing::debug!(key, "unset tmux global environment variable");
         Ok(())
     }
@@ -457,6 +471,39 @@ mod tests {
 
     /// macOS `sockaddr_un.sun_path` is 104 bytes including the NUL
     const MAX_SOCK_PATH: usize = 103;
+
+    #[tokio::test]
+    async fn a_refused_session_reports_what_tmux_said() {
+        let tmux = TmuxManager::isolated();
+        let Ok(name) = tmux
+            .create_session("owner/repo", "dup", "/tmp", "sleep 30", &[])
+            .await
+        else {
+            eprintln!("Skipping test: tmux not available or failed to create test session");
+            return;
+        };
+        let _guard = SessionGuard::new(&tmux, name);
+
+        let err = tmux
+            .create_session("owner/repo", "dup", "/tmp", "sleep 30", &[])
+            .await
+            .expect_err("the name is taken");
+        let text = err.to_string();
+        assert!(
+            text.starts_with("tmux new-session failed: ") && text.contains("duplicate session"),
+            "the outer error text must be tmux's own: {text}"
+        );
+
+        let err = tmux
+            .unset_global_env("")
+            .await
+            .expect_err("an empty variable name is refused");
+        assert!(
+            err.to_string()
+                .starts_with("tmux unset-global-environment failed for : "),
+            "{err}"
+        );
+    }
 
     /// The socket of an isolated manager, read from the `-S` argument of its commands
     fn socket_of(tmux: &TmuxManager) -> PathBuf {
