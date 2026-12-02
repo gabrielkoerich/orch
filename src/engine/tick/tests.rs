@@ -70,6 +70,8 @@ pub(super) struct MockBackend {
     pub(super) tasks_by_id: HashMap<String, ExternalTask>,
     /// Recorded `get_sub_issues` calls.
     pub(super) get_sub_issues_calls: Arc<Mutex<Vec<String>>>,
+    /// When set, `get_sub_issues` returns an error.
+    pub(super) sub_issues_error: bool,
     /// Recorded `update_status` calls.
     pub(super) status_updates: Arc<Mutex<Vec<(String, Status)>>>,
     /// Recorded `remove_label` calls.
@@ -85,6 +87,7 @@ impl MockBackend {
             sub_issues: HashMap::new(),
             tasks_by_id: HashMap::new(),
             get_sub_issues_calls: Arc::new(Mutex::new(vec![])),
+            sub_issues_error: false,
             status_updates: Arc::new(Mutex::new(vec![])),
             removed_labels: Arc::new(Mutex::new(vec![])),
             posted_comments: Arc::new(Mutex::new(vec![])),
@@ -157,6 +160,9 @@ impl TaskWriter for MockBackend {
 
     async fn get_sub_issues(&self, id: &ExternalId) -> anyhow::Result<Vec<ExternalId>> {
         self.get_sub_issues_calls.lock().unwrap().push(id.0.clone());
+        if self.sub_issues_error {
+            anyhow::bail!("graphql error");
+        }
         Ok(self.sub_issues.get(&id.0).cloned().unwrap_or_default())
     }
 
@@ -424,6 +430,62 @@ async fn unblock_parents_unblocks_internal_parent_from_store_children() {
         get_sub_issues_calls.lock().unwrap().is_empty(),
         "internal parent should not query backend sub-issues"
     );
+}
+
+#[tokio::test]
+async fn unblock_parents_keeps_parent_blocked_when_sub_issue_listing_fails() {
+    let mut mock = MockBackend::new();
+    mock.blocked_tasks
+        .push(make_task("10", &["status:blocked"]));
+    mock.sub_issues_error = true;
+    // GitHub has another open child the store does not know about
+    mock.tasks_by_id
+        .insert("12".to_string(), make_task("12", &["status:in_progress"]));
+    let get_sub_issues_calls = Arc::clone(&mock.get_sub_issues_calls);
+    let status_updates = Arc::clone(&mock.status_updates);
+    let backend: Arc<dyn ExternalBackend> = Arc::new(mock);
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let task_manager = Arc::new(TaskManager::with_store(
+        Arc::clone(&backend),
+        Arc::clone(&store),
+        "test/repo".to_string(),
+    ));
+
+    let new_task = |external_id: &str, parent_id: Option<i64>| NewTask {
+        external_id: Some(external_id.to_string()),
+        repo: "test/repo".to_string(),
+        origin: "github".to_string(),
+        title: external_id.to_string(),
+        body: String::new(),
+        source: String::new(),
+        source_id: String::new(),
+        author: String::new(),
+        url: String::new(),
+        labels: vec![],
+        parent_id,
+    };
+    let parent_id = store.create(&new_task("10", None)).await.unwrap();
+    store
+        .update_status(parent_id, TaskStatus::Blocked)
+        .await
+        .unwrap();
+    let child_id = store
+        .create(&new_task("11", Some(parent_id)))
+        .await
+        .unwrap();
+    store
+        .update_status(child_id, TaskStatus::Done)
+        .await
+        .unwrap();
+
+    tick_unblock_parents(&backend, &task_manager, &store, "test/repo")
+        .await
+        .unwrap();
+
+    assert_eq!(get_sub_issues_calls.lock().unwrap().len(), 1);
+    assert!(status_updates.lock().unwrap().is_empty());
+    let parent = store.get(parent_id).await.unwrap();
+    assert_eq!(parent.status, TaskStatus::Blocked);
 }
 
 // ── tick_recover_stuck_tasks (InReview) ──────────────────────────────────

@@ -844,7 +844,12 @@ pub(crate) async fn tick_unblock_parents(
                             }
                         }
                         Err(e) => {
-                            tracing::debug!(task_id = task_id.0, ?e, "failed to get sub-issues");
+                            tracing::warn!(
+                                task_id = task_id.0,
+                                ?e,
+                                "failed to list sub-issues, skipping parent this tick"
+                            );
+                            return;
                         }
                     }
                 }
