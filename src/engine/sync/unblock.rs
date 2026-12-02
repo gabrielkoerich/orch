@@ -54,7 +54,8 @@ pub(super) fn is_ci_failure_block(task: &Task) -> bool {
 }
 
 pub(super) fn ci_failure_unblock_cooldown_elapsed(task: &Task) -> bool {
-    if task.auto_unblock_count == 0 {
+    // A count of 0 with a timestamp is an unreviewed PR that was checked and skipped
+    if task.auto_unblock_count == 0 && task.auto_unblock_last_at.trim().is_empty() {
         return true;
     }
 
@@ -94,6 +95,34 @@ pub(super) async fn try_unblock_ci_failure_task(
         );
         return Ok(false);
     };
+
+    // Recovery was built for approved PRs. A pre-review CI block can share a
+    // rewritten "during auto-merge" reason, so require a recorded approval.
+    // Checked before the PR fetch, and stamped so the skip is not due on every tick
+    let task_id_str = task
+        .external_id
+        .clone()
+        .unwrap_or_else(|| format!("internal:{}", task.id));
+    if !review::has_recorded_approval(store, repo, &task_id_str, pr_number).await {
+        let first_skip = task.auto_unblock_last_at.trim().is_empty();
+        if first_skip {
+            tracing::info!(
+                task_id = task.id,
+                pr_number,
+                "CI-failure recovery skipped, PR has no approving review"
+            );
+        } else {
+            tracing::debug!(
+                task_id = task.id,
+                pr_number,
+                "CI-failure recovery skipped, PR has no approving review"
+            );
+        }
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let fields = vec![("auto_unblock_last_at", serde_json::json!(now))];
+        store.set_fields_silent(task.id, &fields).await?;
+        return Ok(false);
+    }
 
     let pr = match gh.get_pr(repo, pr_number).await {
         Ok(p) => p,
@@ -156,26 +185,11 @@ pub(super) async fn try_unblock_ci_failure_task(
     // Skip if a recovery merge is already in flight for this task. The poll loop
     // can take up to 10 minutes, and the same task may be seen by both the per-repo
     // sync_tick and the global sweep in the same tick window.
-    let task_id_str = task
-        .external_id
-        .clone()
-        .unwrap_or_else(|| format!("internal:{}", task.id));
     if auto_merge_in_flight.contains(&task_id_str) {
         tracing::debug!(
             task_id = task.id,
             pr_number,
             "CI-failure recovery merge already in flight — skipping"
-        );
-        return Ok(false);
-    }
-
-    // Recovery was built for approved PRs. A pre-review CI block can share a
-    // rewritten "during auto-merge" reason, so require a recorded approval
-    if !review::has_recorded_approval(store, repo, &task_id_str, pr_number).await {
-        tracing::info!(
-            task_id = task.id,
-            pr_number,
-            "CI-failure recovery skipped, PR has no approving review"
         );
         return Ok(false);
     }
