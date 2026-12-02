@@ -31,7 +31,7 @@ use subtle::ConstantTimeEq;
 use super::version::{Version, Versions};
 use super::{NodeId, Raft, Reply, Request, TypeConfig};
 
-const SECRET_HEADER: &str = "x-orch-cluster-secret";
+pub(crate) const SECRET_HEADER: &str = "x-orch-cluster-secret";
 const NONCE_HEADER: &str = "x-orch-nonce";
 const PROOF_HEADER: &str = "x-orch-proof";
 /// The sender's orch version on every Raft RPC, so each node learns what its peers run
@@ -105,12 +105,17 @@ pub struct Join {
     pub addr: String,
 }
 
-fn authorized(app: &App, headers: &HeaderMap) -> bool {
+/// The request carries the cluster secret
+pub(crate) fn secret_ok(secret: &str, headers: &HeaderMap) -> bool {
     let given = headers
         .get(SECRET_HEADER)
         .map(HeaderValue::as_bytes)
         .unwrap_or_default();
-    let ok: bool = given.ct_eq(app.secret.as_bytes()).into();
+    given.ct_eq(secret.as_bytes()).into()
+}
+
+fn authorized(app: &App, headers: &HeaderMap) -> bool {
+    let ok = secret_ok(&app.secret, headers);
     if ok
         && let Some(v) = headers
             .get(VERSION_HEADER)

@@ -10,6 +10,7 @@ use crate::channels::github::start_webhook_server;
 use crate::channels::leader;
 use crate::channels::leader::LEADER_CHECK_INTERVAL;
 use crate::channels::notification::NotificationLevel;
+use crate::channels::remote::ClusterSessions;
 use crate::channels::routing::{ChannelRouter, GlobalChannelConfig, ProjectChannelConfig};
 use crate::channels::slack::SlackChannel;
 use crate::channels::telegram::TelegramChannel;
@@ -455,7 +456,10 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
     let transport = Arc::new(Transport::new());
 
     // Initialize capture service and start background loop
-    let capture = Arc::new(CaptureService::new(Arc::clone(&transport)));
+    let capture = Arc::new(
+        CaptureService::new(Arc::clone(&transport))
+            .with_remote(Arc::new(ClusterSessions::new(Arc::clone(&store)))),
+    );
     let capture_for_tick = Arc::clone(&capture);
     tokio::spawn(async move {
         capture.start().await;
