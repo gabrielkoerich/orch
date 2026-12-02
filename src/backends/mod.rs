@@ -237,6 +237,19 @@ pub trait TaskReader: Send + Sync {
         Ok(result)
     }
 
+    /// One issue as `list_active_open_issues` would return it, read on its own. `None` when that
+    /// list leaves it out: closed, a pull request, an untrusted author or `status:done`
+    async fn get_active_open_issue(
+        &self,
+        id: &ExternalId,
+    ) -> anyhow::Result<Option<(ExternalTask, Option<Status>)>> {
+        Ok(self
+            .list_active_open_issues()
+            .await?
+            .into_iter()
+            .find(|(task, _)| task.id.0 == id.0))
+    }
+
     /// Check if an open issue with the given title already exists.
     ///
     /// Used for deduplication before creating issues. The `label` parameter

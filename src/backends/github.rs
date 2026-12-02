@@ -107,6 +107,15 @@ fn classify_active_open_issue(issue: GitHubIssue) -> Option<(ExternalTask, Optio
     Some((task, status))
 }
 
+// The filters `list_active_open_issues` applies, plus the open state the list endpoint implies
+fn classify_single_open_issue(issue: GitHubIssue) -> Option<(ExternalTask, Option<Status>)> {
+    if issue.state != "open" || issue.pull_request.is_some() || !is_trusted_author(&issue) {
+        return None;
+    }
+
+    classify_active_open_issue(issue)
+}
+
 #[derive(Debug)]
 pub struct GitHubBackend {
     repo: String,
@@ -284,6 +293,19 @@ impl TaskReader for GitHubBackend {
             .filter(is_trusted_author) // Only trusted authors
             .filter_map(classify_active_open_issue)
             .collect())
+    }
+
+    /// The single-issue endpoint, which is current when the list of open issues lags behind
+    async fn get_active_open_issue(
+        &self,
+        id: &ExternalId,
+    ) -> anyhow::Result<Option<(ExternalTask, Option<backends::Status>)>> {
+        if !is_github_issue_id(id) {
+            return Ok(None);
+        }
+
+        let issue = self.gh.get_issue(&self.repo, &id.0).await?;
+        Ok(classify_single_open_issue(issue))
     }
 
     async fn has_open_issue_with_title(&self, title: &str, label: &str) -> anyhow::Result<bool> {
@@ -1256,6 +1278,21 @@ mod tests {
             state_reason: None,
             author_association: Some("OWNER".to_string()),
         }
+    }
+
+    #[test]
+    fn a_single_issue_read_skips_what_the_open_list_skips() {
+        assert!(classify_single_open_issue(make_test_issue(&[])).is_some());
+
+        let mut untrusted = make_test_issue(&[]);
+        untrusted.author_association = Some("CONTRIBUTOR".to_string());
+        assert!(classify_single_open_issue(untrusted).is_none());
+
+        let mut closed = make_test_issue(&[]);
+        closed.state = "closed".to_string();
+        assert!(classify_single_open_issue(closed).is_none());
+
+        assert!(classify_single_open_issue(make_test_issue(&["status:done"])).is_none());
     }
 
     /// Open issues carrying `status:done` must be excluded from active-open ingest.

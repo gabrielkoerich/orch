@@ -17,6 +17,7 @@ All runtime configuration lives in `~/.orch/config.yml` (`ORCH_HOME`), unless ov
 | top-level | `project_dir` | Override project directory (auto-detected from CWD) | `""` |
 | `engine` | `tick_interval` | Main engine tick interval in seconds | `10` |
 | `engine` | `sync_interval` | Sync tick interval in seconds (GitHub ingest, cleanup) | `45` |
+| `engine` | `reconcile_interval` | Seconds between full syncs while the relay is connected and the GitHub App is set up, see [Reconciliation](@/docs/github-app.md#reconciliation) | `600` |
 | `engine` | `max_parallel` | Max tasks dispatched concurrently | `4` |
 | `engine` | `stuck_timeout` | Seconds an `in_progress` task with a live session may run. orch raises it to the run's own timeout plus 300 seconds | `1800` |
 | `engine` | `no_session_stuck_timeout` | Timeout (seconds) for `in_progress` tasks with no tmux session | `600` |
@@ -65,7 +66,7 @@ All runtime configuration lives in `~/.orch/config.yml` (`ORCH_HOME`), unless ov
 | `webhook` | `enabled` | Start the local webhook receiver (HTTP). It needs a readable `webhook.secret`, without one the receiver stays off | `false` |
 | `webhook` | `port` | Webhook listener port | `8080` |
 | `webhook` | `secret` | HMAC secret for verifying GitHub webhook payloads | `""` |
-| `relay` | `url` | orch-relay base URL. orch connects out to `<url>/ws` and wakes the sync on each GitHub App event. Unset means off | `""` |
+| `relay` | `url` | orch-relay base URL. orch connects out to `<url>/ws` and acts on the item each GitHub App event names. Without the App set up, each event wakes the full sync. Unset means off | `""` |
 | `relay` | `token` | Bearer token for the relay, a secret value (see [Secret values](#secret-values)) | `""` |
 | `review` | `mode` | `comment` or `app`, see [Review mode](#review-mode). A project's `.orch.yml` overrides the global value | `comment` |
 | `gh.app` | `id` / `private_key` | GitHub App id and its key, `private_key` is a secret value, see [GitHub App](#github-app) | `""` |

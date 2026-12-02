@@ -237,6 +237,18 @@ where
     }
 }
 
+/// `gh.app.id` and a private key are set. Reads no key, so it never waits on a passbox prompt
+pub(crate) fn configured() -> bool {
+    nonempty_config("gh.app.id").is_some()
+        && [
+            "gh.app.private_key",
+            "gh.app.private_key_path",
+            "gh.app.private_key_env",
+        ]
+        .into_iter()
+        .any(|key| nonempty_config(key).is_some())
+}
+
 fn load_from_config() -> anyhow::Result<Option<AppAuth>> {
     let Some(id) = nonempty_config("gh.app.id") else {
         return Ok(None);

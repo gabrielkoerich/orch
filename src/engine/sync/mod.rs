@@ -9,6 +9,7 @@
 //! - Owner /slash command scanning
 
 mod comments;
+pub(crate) mod events;
 mod unblock;
 
 use crate::store::UpsertExternal;
@@ -16,7 +17,7 @@ use crate::store::UpsertExternal;
 use super::EngineConfig;
 use crate::backends::ExternalTask;
 use crate::backends::outbox;
-use crate::backends::{ExternalBackend, Status};
+use crate::backends::{ExternalBackend, ExternalId, Status};
 use crate::cooldown;
 use crate::cooldown::{
     cooldown_reason, github_circuit_remaining_secs, is_agent_in_cooldown, is_github_circuit_open,
@@ -1109,6 +1110,57 @@ pub(crate) async fn ingest_external_tasks(
     repo: &str,
     store: &Arc<TaskStore>,
 ) -> anyhow::Result<()> {
+    // Fetch every open issue, with no `since` filter. The GitHub backend overrides
+    // list_active_open_issues() to use one list_all_open_issues() request.
+    //
+    // A `since` cursor keys on updated_at, so an open issue with no task was skipped
+    // forever once the cursor passed its updated_at, and the cursor had to be reset,
+    // sentinelled and periodically ignored to recover (#3545, #3787, #3792). An
+    // unfiltered listing has no such state and is cheaper too: its URL repeats, so
+    // `get_all_pages` sends it conditionally and GitHub answers 304 while nothing
+    // changed. A 304 does not count against the REST quota, a `since` fetch does.
+    let all_tasks: Vec<(ExternalTask, Option<Status>)> =
+        match backend.list_active_open_issues().await {
+            Ok(tasks) => tasks,
+            Err(e) => {
+                tracing::warn!(
+                    repo,
+                    err = %e,
+                    "ingest: failed to list open issues — no new issue is ingested this cycle"
+                );
+                return Ok(());
+            }
+        };
+
+    ingest_issues(backend, repo, store, &all_tasks).await
+}
+
+/// Ingests the one issue a relay event names, read through the single-issue endpoint. An issue
+/// the open list would leave out (closed, a pull request, an untrusted author) is skipped
+pub(crate) async fn ingest_issue(
+    backend: &Arc<dyn ExternalBackend>,
+    repo: &str,
+    store: &Arc<TaskStore>,
+    number: &str,
+) -> anyhow::Result<()> {
+    let Some(issue) = backend
+        .get_active_open_issue(&ExternalId(number.to_string()))
+        .await?
+    else {
+        tracing::debug!(repo, number, "event names an issue ingest skips");
+        return Ok(());
+    };
+
+    ingest_issues(backend, repo, store, &[issue]).await
+}
+
+/// Upserts open issues with the duplicate-title, dependency and acknowledgment handling
+async fn ingest_issues(
+    backend: &Arc<dyn ExternalBackend>,
+    repo: &str,
+    store: &Arc<TaskStore>,
+    all_tasks: &[(ExternalTask, Option<Status>)],
+) -> anyhow::Result<()> {
     #[derive(Clone)]
     struct DuplicateTarget {
         id: String,
@@ -1157,28 +1209,6 @@ pub(crate) async fn ingest_external_tasks(
         }
     }
 
-    // Fetch every open issue, with no `since` filter. The GitHub backend overrides
-    // list_active_open_issues() to use one list_all_open_issues() request.
-    //
-    // A `since` cursor keys on updated_at, so an open issue with no task was skipped
-    // forever once the cursor passed its updated_at, and the cursor had to be reset,
-    // sentinelled and periodically ignored to recover (#3545, #3787, #3792). An
-    // unfiltered listing has no such state and is cheaper too: its URL repeats, so
-    // `get_all_pages` sends it conditionally and GitHub answers 304 while nothing
-    // changed. A 304 does not count against the REST quota, a `since` fetch does.
-    let all_tasks: Vec<(ExternalTask, Option<Status>)> =
-        match backend.list_active_open_issues().await {
-            Ok(tasks) => tasks,
-            Err(e) => {
-                tracing::warn!(
-                    repo,
-                    err = %e,
-                    "ingest: failed to list open issues — no new issue is ingested this cycle"
-                );
-                return Ok(());
-            }
-        };
-
     // Upsert into the store, collecting store IDs for batch status check
     // Also acknowledge newly detected issues (eyes reaction).
     let mut id_status_pairs: Vec<(i64, Status)> = Vec::new();
@@ -1196,7 +1226,7 @@ pub(crate) async fn ingest_external_tasks(
             HashSet::new()
         }
     };
-    for (task, status) in &all_tasks {
+    for (task, status) in all_tasks {
         // Check if this task already exists in the store before upserting.
         // Use the pre-loaded HashSet to avoid issuing N individual queries.
         let is_new = !existing_ext_ids.contains(&task.id.0);
@@ -1397,3 +1427,6 @@ mod unblock_tests;
 
 #[cfg(test)]
 mod comments_tests;
+
+#[cfg(test)]
+mod events_tests;

@@ -125,7 +125,9 @@ Reconnect uses `resume_gateway_url` + `session_id` + last seq; falls back to re-
 
 ## Webhooks & Polling Fallback
 
-Polling runs `sync_tick()` every `engine.sync_interval` (45 s) in every mode. A webhook delivery or an event from the relay client starts a tick and a background sync at once. The local webhook server's `/health` is checked every `engine.webhook_health_check_interval` seconds, and a change logs `webhook health check failed` or `webhook health restored`. The sync interval does not change when the webhook is down.
+Polling runs `sync_tick()` every `engine.sync_interval` (45 s). A webhook delivery starts a tick and a background sync at once. The local webhook server's `/health` is checked every `engine.webhook_health_check_interval` seconds, and a change logs `webhook health check failed` or `webhook health restored`. The sync interval does not change when the webhook is down.
+
+With the GitHub App (`gh.app.id` and a private key) and `relay.url` set, orch acts on the item each relay event names (`src/engine/sync/events.rs`): it reads that one issue or PR from GitHub and runs the step the sync runs for it, then the tick. The payload only names the item. While the relay is connected, the full sync of every project runs every `engine.reconcile_interval` (600 s) as a reconciliation pass (`src/engine/service/schedule.rs`). A connect, a disconnect, a gap and a node becoming leader each run one full sync at once, and while the relay is down the sync runs every `engine.sync_interval`. Without the App or the relay, each relay event starts a tick and a full sync, and the sync runs every `engine.sync_interval`.
 
 ```yaml
 webhook:
@@ -136,6 +138,7 @@ webhook:
 engine:
   tick_interval: 10
   sync_interval: 45
+  reconcile_interval: 600
   webhook_health_check_interval: 60
 ```
 

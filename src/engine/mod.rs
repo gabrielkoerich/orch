@@ -36,9 +36,12 @@ use crate::engine::service::cluster_projects;
 /// clearly attributed to orch rather than appearing as a human post.
 use crate::engine::service::relay;
 use crate::engine::service::serve;
+use crate::engine::sync::events as items;
 use crate::engine::tasks::TaskManager;
 use crate::engine::tasks::events;
 use crate::engine::tick::repo_context::REPO_CONTEXT;
+use crate::github::app;
+use crate::github::http::GhHttp;
 use crate::store::{TaskStatus, TaskStore};
 use crate::sys::tmux::TmuxManager;
 use runner::WeightSignal;
@@ -63,6 +66,7 @@ use std::time::Duration;
 use std::time::Instant;
 use tokio::fs;
 use tokio::sync::broadcast::Sender;
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Notify, RwLock, Semaphore, mpsc};
 use tokio::task;
 use tokio::time;
@@ -190,17 +194,19 @@ pub(crate) async fn reset_orphaned_reviews(
 
 /// Starts the relay client when `relay.url` is set. The token is read in the background, so a
 /// passbox prompt nobody answers never holds up the engine
-fn start_relay_client(store: &Arc<TaskStore>, notify: &Arc<Notify>) {
+/// Starts the relay client when `relay.url` is set. True when the GitHub App is set up too, so the
+/// engine acts on the item each event names
+fn start_relay_client(store: &Arc<TaskStore>, signals: &UnboundedSender<relay::Signal>) -> bool {
     // The global config only: a project file must never point a secret at its own endpoint
     let url = config::get_global("relay.url").unwrap_or_default();
     let store = Arc::clone(store);
 
     if url.is_empty() {
-        return;
+        return false;
     }
 
     let token_ref = config::get_global("relay.token").unwrap_or_default();
-    let notify = Arc::clone(notify);
+    let signals = signals.clone();
     tokio::spawn(async move {
         let mut warned = false;
         let token = loop {
@@ -226,8 +232,92 @@ fn start_relay_client(store: &Arc<TaskStore>, notify: &Arc<Notify>) {
             time::sleep(Duration::from_secs(300)).await;
         };
 
-        relay::run(url, token, store, notify).await;
+        relay::run(url, token, store, signals).await;
     });
+
+    let items = app::configured();
+    if !items {
+        tracing::info!("no GitHub App set up, relay events wake the full sync");
+    }
+    items
+}
+
+/**
+ * Acts on the item a relay event names in a spawned task, then wakes the tick so the CI gate,
+ * dispatch and merge see the result. Holds the repository's lock, so it never overlaps a sync of
+ * that project
+ **/
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the spawned task takes its own handle to each piece of engine state"
+)]
+fn spawn_relay_item(
+    engine: &ProjectEngine,
+    event: relay::Event,
+    tmux: &Arc<TmuxManager>,
+    engine_config: &EngineConfig,
+    router: &Arc<RwLock<Router>>,
+    dispatching: &Arc<dashmap::DashMap<String, String>>,
+    auto_merge_in_flight: &Arc<dashmap::DashSet<String>>,
+    tick: &Arc<Notify>,
+) {
+    let engine = engine.clone();
+    let tmux = Arc::clone(tmux);
+    let engine_config = engine_config.clone();
+    let router = Arc::clone(router);
+    let dispatching = Arc::clone(dispatching);
+    let auto_merge_in_flight = Arc::clone(auto_merge_in_flight);
+    let tick = Arc::clone(tick);
+
+    tokio::spawn(REPO_CONTEXT.scope(engine.repo.clone(), async move {
+        let target = items::target(&event);
+        tracing::info!(repo = %engine.repo, event = %event.name, action = %event.action, ?target, "relay event");
+
+        let followup = {
+            let lock = items::repo_lock(&engine.repo);
+            let _held = lock.lock().await;
+            let gh = match GhHttp::new() {
+                Ok(gh) => gh,
+                Err(e) => {
+                    tracing::warn!(err = %e, "failed to create GitHub HTTP client for a relay event");
+                    return;
+                }
+            };
+            let router_config = router.read().await.config.clone();
+            let ctx = items::ItemContext {
+                backend: &engine.backend,
+                repo: &engine.repo,
+                config: &engine_config,
+                task_manager: &engine.task_manager,
+                store: &engine.store,
+                dispatching: &dispatching,
+                auto_merge_in_flight: &auto_merge_in_flight,
+                router_config: &router_config,
+                gh: &gh,
+            };
+            match Box::pin(items::apply(&ctx, target)).await {
+                Ok(followup) => followup,
+                Err(e) => {
+                    tracing::warn!(err = %e, event = %event.name, "relay event handling failed, the reconciliation pass retries it");
+                    items::Followup::None
+                }
+            }
+        };
+
+        if followup == items::Followup::SyncRepo {
+            sync_one_project(
+                &engine,
+                &tmux,
+                &engine_config,
+                &router,
+                &dispatching,
+                &auto_merge_in_flight,
+            )
+            .await;
+        }
+
+        tick.notify_one();
+    }));
 }
 
 /**
@@ -294,6 +384,8 @@ async fn sync_one_project(
     dispatching: &Arc<dashmap::DashMap<String, String>>,
     auto_merge_in_flight: &Arc<dashmap::DashSet<String>>,
 ) {
+    let lock = items::repo_lock(&engine.repo);
+    let _held = lock.lock().await;
     if let Err(e) = Box::pin(sync::sync_tick(
         &engine.backend,
         tmux,
@@ -420,6 +512,8 @@ pub struct EngineConfig {
     pub tick_interval: Duration,
     /// GitHub sync interval (cleanup, PR review, mentions)
     pub sync_interval: Duration,
+    /// Full sync interval while a connected relay delivers the GitHub App's events
+    pub reconcile_interval: Duration,
     /// Webhook health check interval (seconds)
     pub webhook_health_check_interval: Option<Duration>,
     /// Maximum parallel task executions
@@ -462,6 +556,7 @@ impl Default for EngineConfig {
         Self {
             tick_interval: Duration::from_secs(10),
             sync_interval: Duration::from_secs(45),
+            reconcile_interval: Duration::from_secs(600),
             webhook_health_check_interval: Some(Duration::from_secs(60)),
             max_parallel: 4,
             stuck_timeout: 1800,
@@ -520,6 +615,14 @@ impl EngineConfig {
                 config.sync_interval = Duration::from_secs(secs);
             } else {
                 tracing::warn!(key = "engine.sync_interval", value = %val, default_secs = config.sync_interval.as_secs(), "invalid value for engine.sync_interval, using default");
+            }
+        }
+
+        if let Ok(val) = config::get("engine.reconcile_interval") {
+            if let Ok(secs) = val.parse::<u64>() {
+                config.reconcile_interval = Duration::from_secs(secs);
+            } else {
+                tracing::warn!(key = "engine.reconcile_interval", value = %val, default_secs = config.reconcile_interval.as_secs(), "invalid value for engine.reconcile_interval, using default");
             }
         }
 

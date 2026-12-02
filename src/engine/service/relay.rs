@@ -5,7 +5,7 @@ use crate::store::TaskStore;
 use futures::{SinkExt, StreamExt};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::time;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
@@ -16,6 +16,26 @@ const MAX_BACKOFF_SECS: u64 = 300;
 // A shorter session keeps the backoff growing, so a relay that closes each socket at once is not
 // hit every second, every request counts toward its daily limit
 const STABLE_SESSION: Duration = Duration::from_secs(60);
+
+/// What the relay client tells the engine
+#[derive(Debug)]
+pub(crate) enum Signal {
+    Connected,
+    Disconnected,
+    /// The relay deleted events this client never read
+    Gap,
+    Event(Event),
+}
+
+/// One delivery. The engine reads the item it names from GitHub and never uses the payload as data
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Event {
+    pub name: String,
+    pub action: String,
+    pub repo: String,
+    /// `None` when the relay truncated a payload over 1 MB
+    pub payload: Option<serde_json::Value>,
+}
 
 #[derive(serde::Deserialize)]
 struct Incoming {
@@ -31,18 +51,26 @@ struct Incoming {
     repo: String,
     #[serde(default)]
     payload: Option<serde_json::Value>,
+    #[serde(default)]
+    truncated: bool,
 }
 
 /// Keeps one stream open for the life of the daemon, reconnecting with backoff
-pub async fn run(url: String, token: String, store: Arc<TaskStore>, notify: Arc<Notify>) {
+pub(crate) async fn run(
+    url: String,
+    token: String,
+    store: Arc<TaskStore>,
+    signals: UnboundedSender<Signal>,
+) {
     let mut backoff = 1;
 
     loop {
         let started = Instant::now();
-        match session(&url, &token, &store, &notify, PING_EVERY).await {
+        match session(&url, &token, &store, &signals, PING_EVERY).await {
             Ok(()) => tracing::warn!("relay stream closed, reconnecting"),
             Err(e) => tracing::warn!(err = %e, "relay stream failed, reconnecting"),
         }
+        let _ = signals.send(Signal::Disconnected);
 
         let wait = retry_after(backoff, started.elapsed());
         time::sleep(Duration::from_secs(wait)).await;
@@ -59,7 +87,7 @@ async fn session(
     url: &str,
     token: &str,
     store: &TaskStore,
-    notify: &Notify,
+    signals: &UnboundedSender<Signal>,
     ping_every: Duration,
 ) -> anyhow::Result<()> {
     let ws_url = format!("{}/ws", url.trim_end_matches('/'))
@@ -77,6 +105,7 @@ async fn session(
     let hello = serde_json::json!({ "v": 1, "type": "hello", "after": after });
     ws.send(Message::Text(hello.to_string())).await?;
     tracing::info!(after, "relay stream connected");
+    let _ = signals.send(Signal::Connected);
 
     let mut ping = time::interval(ping_every);
     ping.tick().await;
@@ -99,7 +128,7 @@ async fn session(
                 Some(msg) => {
                     awaiting = false;
                     match msg? {
-                    Message::Text(text) => handle(&text, store, notify).await,
+                    Message::Text(text) => handle(&text, store, signals).await,
                     Message::Close(_) => return Ok(()),
                     _ => {}
                     }
@@ -119,8 +148,8 @@ async fn cursor(store: &TaskStore) -> i64 {
         .unwrap_or(0)
 }
 
-/// An event is a hint to re-read GitHub, never a command, so orch acts on what the sync reads
-pub(crate) async fn handle(text: &str, store: &TaskStore, notify: &Notify) {
+/// An event is a hint to re-read GitHub, never a command, so orch acts on what it reads there
+pub(crate) async fn handle(text: &str, store: &TaskStore, signals: &UnboundedSender<Signal>) {
     if text == "pong" {
         return;
     }
@@ -136,7 +165,7 @@ pub(crate) async fn handle(text: &str, store: &TaskStore, notify: &Notify) {
     match msg.kind.as_str() {
         "gap" => {
             tracing::warn!("relay deleted events this client never read, syncing every project");
-            notify.notify_one();
+            let _ = signals.send(Signal::Gap);
         }
         "event" => {
             // An orch PR closes its issue, so `issues` `closed` also covers a merged PR
@@ -160,7 +189,12 @@ pub(crate) async fn handle(text: &str, store: &TaskStore, notify: &Notify) {
                 tracing::warn!(err = %e, seq = msg.seq, "failed to store the relay cursor");
             }
 
-            notify.notify_one();
+            let _ = signals.send(Signal::Event(Event {
+                name: msg.event,
+                action: msg.action,
+                repo: msg.repo,
+                payload: msg.payload.filter(|_| !msg.truncated),
+            }));
         }
         _ => {}
     }
@@ -169,30 +203,58 @@ pub(crate) async fn handle(text: &str, store: &TaskStore, notify: &Notify) {
 #[cfg(test)]
 mod tests {
     use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tokio::sync::mpsc::UnboundedReceiver;
     use tokio_tungstenite::tungstenite::handshake::server::Request;
     use tokio_tungstenite::tungstenite::handshake::server::Response;
 
     use super::*;
 
-    async fn woke(notify: &Notify) -> bool {
-        time::timeout(Duration::from_millis(200), notify.notified())
-            .await
-            .is_ok()
+    fn drain(rx: &mut UnboundedReceiver<Signal>) -> Vec<Signal> {
+        let mut out = Vec::new();
+        while let Ok(signal) = rx.try_recv() {
+            out.push(signal);
+        }
+        out
     }
 
     #[tokio::test]
-    async fn an_event_stores_the_cursor_and_wakes_the_sync() {
+    async fn an_event_stores_the_cursor_and_passes_the_event_on() {
         let store = TaskStore::open_memory().await.unwrap();
-        let notify = Notify::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
         handle(
-            r#"{"type":"event","seq":7,"event":"pull_request","action":"opened","repo":"o/r","payload":{}}"#,
+            r#"{"type":"event","seq":7,"event":"pull_request","action":"opened","repo":"o/r","payload":{"number":3}}"#,
             &store,
-            &notify,
+            &tx,
         )
         .await;
 
         assert_eq!(cursor(&store).await, 7);
-        assert!(woke(&notify).await);
+        let signals = drain(&mut rx);
+        assert!(matches!(
+            signals.as_slice(),
+            [Signal::Event(Event { name, repo, payload: Some(_), .. })]
+                if name == "pull_request" && repo == "o/r"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_truncated_event_keeps_its_name_and_repo_and_drops_the_payload() {
+        let store = TaskStore::open_memory().await.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        handle(
+            r#"{"type":"event","seq":8,"event":"issues","action":"opened","repo":"o/r","truncated":true}"#,
+            &store,
+            &tx,
+        )
+        .await;
+
+        let signals = drain(&mut rx);
+        assert!(matches!(
+            signals.as_slice(),
+            [Signal::Event(Event { name, repo, payload: None, .. })]
+                if name == "issues" && repo == "o/r"
+        ));
     }
 
     #[tokio::test]
@@ -209,7 +271,7 @@ mod tests {
         handle(
             r#"{"type":"event","seq":1,"event":"issues","action":"closed","repo":"o/r","payload":{"issue":{"number":12}}}"#,
             &store,
-            &Notify::new(),
+            &mpsc::unbounded_channel().0,
         )
         .await;
 
@@ -227,25 +289,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_gap_wakes_the_sync_and_keeps_the_cursor() {
+    async fn a_gap_is_passed_on_and_keeps_the_cursor() {
         let store = TaskStore::open_memory().await.unwrap();
         store.kv_set(CURSOR_KEY, "3").await.unwrap();
-        let notify = Notify::new();
-        handle(r#"{"type":"gap","oldest":50}"#, &store, &notify).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        handle(r#"{"type":"gap","oldest":50}"#, &store, &tx).await;
 
         assert_eq!(cursor(&store).await, 3);
-        assert!(woke(&notify).await);
+        assert!(matches!(drain(&mut rx).as_slice(), [Signal::Gap]));
     }
 
     #[tokio::test]
     async fn pong_and_unknown_messages_change_nothing() {
         let store = TaskStore::open_memory().await.unwrap();
-        let notify = Notify::new();
-        handle("pong", &store, &notify).await;
-        handle("not json", &store, &notify).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        handle("pong", &store, &tx).await;
+        handle("not json", &store, &tx).await;
 
         assert_eq!(cursor(&store).await, 0);
-        assert!(!woke(&notify).await);
+        assert!(drain(&mut rx).is_empty());
     }
 
     #[expect(
@@ -280,16 +342,10 @@ mod tests {
 
         let store = TaskStore::open_memory().await.unwrap();
         store.kv_set(CURSOR_KEY, "4").await.unwrap();
-        let notify = Notify::new();
-        session(
-            &format!("http://{addr}"),
-            "tok",
-            &store,
-            &notify,
-            PING_EVERY,
-        )
-        .await
-        .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        session(&format!("http://{addr}"), "tok", &store, &tx, PING_EVERY)
+            .await
+            .unwrap();
 
         let (auth, hello) = server.await.unwrap();
         assert_eq!(auth, "Bearer tok");
@@ -299,7 +355,10 @@ mod tests {
             serde_json::json!({ "v": 1, "type": "hello", "after": 4 })
         );
         assert_eq!(cursor(&store).await, 9);
-        assert!(woke(&notify).await);
+        assert!(matches!(
+            drain(&mut rx).as_slice(),
+            [Signal::Connected, Signal::Event(_)]
+        ));
     }
 
     #[tokio::test]
@@ -319,7 +378,7 @@ mod tests {
                 &format!("http://{addr}"),
                 "tok",
                 &store,
-                &Notify::new(),
+                &mpsc::unbounded_channel().0,
                 Duration::from_millis(50),
             ),
         )

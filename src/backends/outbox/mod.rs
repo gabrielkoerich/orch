@@ -483,6 +483,13 @@ impl TaskReader for Outboxed {
         self.inner.list_active_open_issues().await
     }
 
+    async fn get_active_open_issue(
+        &self,
+        id: &ExternalId,
+    ) -> anyhow::Result<Option<(ExternalTask, Option<Status>)>> {
+        self.inner.get_active_open_issue(id).await
+    }
+
     async fn has_open_issue_with_title(&self, title: &str, label: &str) -> anyhow::Result<bool> {
         self.inner.has_open_issue_with_title(title, label).await
     }
