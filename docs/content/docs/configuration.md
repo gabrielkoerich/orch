@@ -225,3 +225,7 @@ In `app` mode the App review is the decision and no comment is posted. The `## A
 ## Cluster
 
 The `cluster` section runs orch on several machines. Without it orch runs on one machine. Keys, roles and setup are in [Cluster](@/docs/cluster.md).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `cluster.auto_upgrade` | `false` | The machine upgrades itself to the highest orch version in the cluster and restarts. See [Automatic upgrades](@/docs/cluster.md#automatic-upgrades) |

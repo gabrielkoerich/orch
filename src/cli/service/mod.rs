@@ -16,16 +16,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Run a service subcommand for orch: `brew services` on macOS, the `orch` systemd user unit elsewhere.
-fn service(action: &str) -> anyhow::Result<()> {
-    let (program, args) = if cfg!(target_os = "macos") {
+/// The program and arguments of a service subcommand: `brew services` on macOS, the `orch`
+/// systemd user unit elsewhere
+fn service_command(action: &str) -> (&'static str, Vec<&str>) {
+    if cfg!(target_os = "macos") {
         ("brew", vec!["services", action, "orch"])
     } else {
         // brew's `info` is systemd's `status`
         let action = if action == "info" { "status" } else { action };
         ("systemctl", vec!["--user", action, "orch"])
-    };
+    }
+}
 
+/// Run a service subcommand for orch
+fn service(action: &str) -> anyhow::Result<()> {
+    let (program, args) = service_command(action);
     let status = Command::new(program).args(&args).status_with_context()?;
 
     if !status.success() {
@@ -33,6 +38,11 @@ fn service(action: &str) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// The program and arguments `orch service restart` runs, for the service to restart itself
+pub fn restart_command() -> (&'static str, Vec<&'static str>) {
+    service_command("restart")
 }
 
 /// Start the orch service.

@@ -84,6 +84,7 @@ pub async fn start(store: &TaskStore, raft_db: &Path) -> anyhow::Result<Node> {
             voters: plan.voters.clone(),
             elect: plan.elect,
             version: Version::current(),
+            auto_upgrade: cfg.auto_upgrade,
         },
     )
     .await?;
@@ -149,6 +150,17 @@ pub struct Member {
     /// The version the node needs before it applies again
     #[serde(default)]
     pub needs_upgrade: Option<Version>,
+    /// Set when the node answered `hello` and proved the secret, and always for this machine
+    #[serde(default)]
+    pub answered: Option<Answered>,
+}
+
+/// What a node that answered says about its upgrades
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Answered {
+    pub auto_upgrade: bool,
+    /// Why the node's last upgrade failed
+    pub upgrade_error: Option<String>,
 }
 
 /// The members with the version each one reports. Peers are asked over `hello`, which proves the secret
@@ -171,6 +183,10 @@ pub async fn describe(node: &Node) -> Vec<Member> {
         if let Some(hello) = answers.get(&m.addr) {
             m.version = hello.version;
             m.needs_upgrade = hello.needs_upgrade;
+            m.answered = Some(Answered {
+                auto_upgrade: hello.auto_upgrade,
+                upgrade_error: hello.upgrade_error.clone(),
+            });
             if let Some(v) = hello.version {
                 node.versions.saw_peer(v);
             }
@@ -186,16 +202,21 @@ pub fn members(node: &Node) -> Vec<Member> {
     let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
     membership
         .nodes()
-        .map(|(id, n)| Member {
-            id: *id,
-            addr: n.addr.clone(),
-            voter: voters.contains(id),
-            leader: m.current_leader == Some(*id),
-            me: *id == m.id,
-            version: (*id == m.id).then(|| node.versions.mine()).flatten(),
-            needs_upgrade: (*id == m.id)
-                .then(|| node.versions.needs_upgrade())
-                .flatten(),
+        .map(|(id, n)| {
+            let me = *id == m.id;
+            Member {
+                id: *id,
+                addr: n.addr.clone(),
+                voter: voters.contains(id),
+                leader: m.current_leader == Some(*id),
+                me,
+                version: me.then(|| node.versions.mine()).flatten(),
+                needs_upgrade: me.then(|| node.versions.needs_upgrade()).flatten(),
+                answered: me.then(|| Answered {
+                    auto_upgrade: node.versions.auto_upgrade(),
+                    upgrade_error: node.versions.upgrade_error(),
+                }),
+            }
         })
         .collect()
 }
@@ -303,6 +324,16 @@ impl Node {
         self.versions.highest_peer()
     }
 
+    /// What this node knows about versions, shared with its listener
+    pub fn versions(&self) -> &Arc<Versions> {
+        &self.versions
+    }
+
+    /// This node's id in the Raft group
+    pub fn id(&self) -> NodeId {
+        self.raft.metrics().borrow().id
+    }
+
     pub async fn stop(self) {
         if let Some(server) = self.server {
             server.notify_one();
@@ -323,6 +354,8 @@ pub struct NodeConfig {
     pub elect: bool,
     /// `Version::current()` outside tests, which start nodes of different versions in one process
     pub version: Version,
+    /// `cluster.auto_upgrade`
+    pub auto_upgrade: bool,
 }
 
 impl Debug for NodeConfig {
@@ -334,6 +367,7 @@ impl Debug for NodeConfig {
             .field("voters", &self.voters)
             .field("elect", &self.elect)
             .field("version", &self.version)
+            .field("auto_upgrade", &self.auto_upgrade)
             .finish_non_exhaustive()
     }
 }
@@ -382,7 +416,7 @@ pub async fn start_node_on(
     listener: TcpListener,
 ) -> anyhow::Result<Node> {
     let secret: Arc<str> = Arc::from(cfg.secret);
-    let versions = Arc::new(Versions::new(Some(cfg.version)));
+    let versions = Arc::new(Versions::new(Some(cfg.version)).with_auto_upgrade(cfg.auto_upgrade));
     let raft_store = RaftStore::open_with(raft_db, store.clone(), Arc::clone(&versions)).await?;
     let (log, sm) = Adaptor::new(raft_store);
     let config = openraft::Config {
@@ -405,6 +439,8 @@ pub async fn start_node_on(
         proof: String::new(),
         version: Some(cfg.version),
         needs_upgrade: None,
+        auto_upgrade: cfg.auto_upgrade,
+        upgrade_error: None,
     };
     let app = network::router(
         raft.clone(),

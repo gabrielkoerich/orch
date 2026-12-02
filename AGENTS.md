@@ -12,6 +12,8 @@ If a new orch version is needed, say so in the issue/PR body ("this fix ships in
 
 **Do NOT file issues, PR comments, or status reports observing that the running version is behind `main`, that a fix "isn't live yet", that `orch -V` reports an older tag than HEAD, or that the operator should upgrade.** The operator can see the version themselves and will upgrade when they want to. The gap between `main` and the installed binary is expected, deliberate, and none of the agent's business. Reports along the lines of "the service is running vX.Y.Z but main is at vX.Y.(Z+1), please upgrade" will be closed as invalid.
 
+**Owner-approved exception: `cluster.auto_upgrade`.** A cluster node with `cluster.auto_upgrade: true` upgrades itself to the highest orch version in its cluster (`src/engine/service/upgrade.rs`, see `docs/content/docs/cluster.md`). This is the only exception. Agents still never run `brew`, and nothing compares the installed binary with `main`.
+
 ## Restarting the service
 
 ```bash
@@ -315,6 +317,8 @@ These areas have been deliberately designed and must not be changed without an e
 The rules in `## Upgrading — OPERATOR ONLY, NEVER RUN AS AN AGENT` and `### Post-push workflow` are a settled architectural decision, not a preference to be revisited. Do not modify, soften, or "clarify" those sections. Do not add exceptions ("unless the operator asked", "unless in a fresh shell", "unless in CI"). Do not re-introduce the upgrade command, the `orch -V` verification step, or the multi-step post-push cycle. Do not file issues proposing an "auto-upgrade after push" feature, a "version drift warning", a `check_installed_version()` helper, or any mechanism that observes / reports / acts on the gap between `main` and the installed binary.
 
 The operator sees the version themselves and upgrades on their own schedule. `brew` mutates shared system state that is out of orch's scope. Any PR that touches these two sections or adds version-drift tooling will be reverted.
+
+One owner-approved exception: a cluster node with `cluster.auto_upgrade: true` upgrades itself to the highest orch version in its cluster (`src/engine/service/upgrade.rs`). The setting is off by default. It covers that one case: agents still never run `brew`, and nothing compares the installed binary with `main`.
 
 ### GitHub token resolution (`src/github/token.rs`)
 

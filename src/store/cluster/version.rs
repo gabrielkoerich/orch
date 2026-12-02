@@ -74,6 +74,8 @@ pub struct Versions {
     mine: Option<Version>,
     needs: watch::Sender<Option<Version>>,
     highest_peer: Mutex<Option<Version>>,
+    auto_upgrade: bool,
+    upgrade_error: Mutex<Option<String>>,
 }
 
 impl Versions {
@@ -82,7 +84,43 @@ impl Versions {
             mine,
             needs: watch::Sender::new(None),
             highest_peer: Mutex::new(None),
+            auto_upgrade: false,
+            upgrade_error: Mutex::new(None),
         }
+    }
+
+    /// `cluster.auto_upgrade`: the node upgrades itself to the highest version in the cluster
+    #[must_use]
+    pub fn with_auto_upgrade(mut self, on: bool) -> Self {
+        self.auto_upgrade = on;
+        self
+    }
+
+    pub fn auto_upgrade(&self) -> bool {
+        self.auto_upgrade
+    }
+
+    /// Why the last upgrade failed, or None
+    pub fn upgrade_error(&self) -> Option<String> {
+        self.upgrade_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_upgrade_error(&self, err: Option<String>) {
+        *self
+            .upgrade_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = err;
+    }
+
+    /// The version this node upgrades to: the highest a peer reported or an entry asked for, when
+    /// it is above its own
+    pub fn target(&self) -> Option<Version> {
+        let mine = self.mine?;
+        let highest = self.highest_peer().max(self.needs_upgrade())?;
+        (highest > mine).then_some(highest)
     }
 
     pub fn mine(&self) -> Option<Version> {

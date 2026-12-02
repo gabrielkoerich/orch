@@ -1,5 +1,6 @@
 use super::apply;
 use crate::engine::git::progress as engine_progress;
+use crate::engine::service::upgrade;
 use std::env;
 use std::fs;
 use std::net;
@@ -558,6 +559,7 @@ async fn start_member_on(
             voters: voters.clone(),
             elect,
             version,
+            auto_upgrade: false,
         },
         listener,
     )
@@ -769,6 +771,7 @@ async fn a_learner_joins_through_any_node_and_catches_up() {
             voters: BTreeMap::new(),
             elect: true,
             version: Version::current(),
+            auto_upgrade: false,
         },
         learner_listener,
     )
@@ -854,6 +857,8 @@ async fn probe_never_sends_the_secret_and_rejects_a_peer_without_proof() {
                     proof: "00".into(),
                     version: None,
                     needs_upgrade: None,
+                    auto_upgrade: false,
+                    upgrade_error: None,
                 })
             }
         }),
@@ -1408,6 +1413,33 @@ async fn an_older_leader_steps_aside_for_a_write_from_a_newer_node() {
     );
     time::sleep(Duration::from_millis(300)).await;
     assert_eq!(a.store.kv_get("cooldown:claude").await.unwrap(), None);
+    a.node.stop().await;
+    b.node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn describe_reports_each_answering_node_and_its_last_upgrade_error() {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (_, a, b) = leader_and_follower(&dirs, NEW, OLD).await;
+    b.node
+        .versions()
+        .set_upgrade_error(Some("crates.io has no 0.111.0".into()));
+
+    let seen = describe(&a.node).await;
+    let peer = seen.iter().find(|m| m.id == 2).unwrap();
+    assert_eq!(peer.version, Some(OLD));
+    assert_eq!(
+        peer.answered,
+        Some(Answered {
+            auto_upgrade: false,
+            upgrade_error: Some("crates.io has no 0.111.0".into()),
+        })
+    );
+    assert!(seen.iter().find(|m| m.me).unwrap().answered.is_some());
+
+    let view = upgrade::View::of(2, b.node.versions(), &describe(&b.node).await).unwrap();
+    assert_eq!((view.mine, view.target), (OLD, Some(NEW)));
+    assert!(view.peers.iter().all(|p| p.reachable));
     a.node.stop().await;
     b.node.stop().await;
 }

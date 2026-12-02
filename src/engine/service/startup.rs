@@ -26,6 +26,7 @@ use crate::backends::Status;
 use crate::channels::notification;
 use crate::engine::git::git_ops;
 use crate::engine::git::worktree;
+use crate::engine::service::upgrade;
 use crate::engine::{ProjectEngine, connect_project_engine};
 use crate::security::secret_ref;
 use crate::store;
@@ -59,7 +60,10 @@ pub(crate) fn should_run_upgrade_check(
 pub(super) async fn open_shared_store() -> anyhow::Result<Arc<TaskStore>> {
     let store = Arc::new(TaskStore::open(&store::default_db_path().await?).await?);
     if cluster::enabled() {
-        cluster::start(&store, &home::orch_home()?.join("raft.db")).await?;
+        let node = cluster::start(&store, &home::orch_home()?.join("raft.db")).await?;
+        if node.versions().auto_upgrade() {
+            tokio::spawn(upgrade::run(node));
+        }
         local::serve((*store).clone(), progress::handler()).await?;
     }
     Ok(store)
