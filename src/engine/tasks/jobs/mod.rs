@@ -27,7 +27,6 @@ use crate::store::TaskStore;
 use crate::store::{JobState, TaskStatus};
 use crate::sys::cmd as cmd_mod;
 use crate::sys::home;
-use ::cron::Schedule;
 use anyhow::Context;
 use dashmap::{DashMap, DashSet};
 use serde::{Deserialize, Serialize};
@@ -36,7 +35,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::result;
-use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::process::Command;
@@ -219,11 +217,7 @@ pub fn load_jobs(path: &PathBuf) -> anyhow::Result<Vec<Job>> {
 }
 
 fn validate_job(job: &Job, base_dir: &Path) -> anyhow::Result<()> {
-    let expanded = crate_cron::expand_alias(&job.schedule)
-        .with_context(|| format!("job '{}': invalid cron schedule '{}'", job.id, job.schedule))?;
-    let normalized = crate_cron::normalize_dow(&expanded);
-    let full_expr = format!("0 {normalized} *");
-    Schedule::from_str(&full_expr)
+    crate_cron::schedule(&job.schedule)
         .with_context(|| format!("job '{}': invalid cron schedule '{}'", job.id, job.schedule))?;
     if let Some(template) = job.task.as_ref() {
         if template.prompt.is_some() && !template.body.is_empty() {

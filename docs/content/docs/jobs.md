@@ -69,6 +69,8 @@ Standard cron syntax with aliases:
 * * * * *
 ```
 
+Day of week follows crontab: 0 and 7 are Sunday, 1 is Monday, and names such as `MON-FRI` work too. The `cron` crate that does the matching counts Sunday as 1, so orch converts the numbers before it builds the schedule (`cron_crate_dow` in `src/engine/tasks/jobs/cron.rs`). A number over 7 or a range that runs backwards is an error when the job loads.
+
 Aliases: `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`. Each takes an optional parameter: `@hourly 30`, `@daily 9:30`, `@weekly 1`, `@monthly 15`, `@yearly 3-15`.
 
 ## Example
