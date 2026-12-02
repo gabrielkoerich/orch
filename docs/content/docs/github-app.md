@@ -152,7 +152,7 @@ An event is a hint. orch never uses the payload as data: it reads the item the e
 | `issues` deleted, transferred | Syncs that one repository |
 | `issue_comment` | Runs the mention and slash-command scan of that repository, from its mention cursor |
 | `pull_request`, `pull_request_review`, `pull_request_review_comment`, `pull_request_review_thread` | Reads that PR and runs the merge check and the review step for the task that owns it |
-| `check_run`, `check_suite`, `workflow_run` (`completed`) | The same for each PR the check lists. A check with no PR only wakes the tick |
+| `check_run`, `check_suite`, `workflow_run` (`completed`) | The same for each PR the check lists. A check with no PR only wakes the tick. Other actions are ignored |
 | `push` to the default branch | The merge check and the review step for every task with a PR in that repository, since they may be behind. A push to another branch only wakes the tick |
 | Any other event | Syncs that one repository |
 | A truncated event (payload over 1 MB) | The event and repository still say where to look: `issues` reads the open issues of the repository, `issue_comment` and `push` act as above, the rest sync that one repository |

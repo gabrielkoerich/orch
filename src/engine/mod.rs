@@ -271,6 +271,11 @@ fn spawn_relay_item(
 
     tokio::spawn(REPO_CONTEXT.scope(engine.repo.clone(), async move {
         let target = items::target(&event);
+        if target == items::Target::Ignore {
+            tracing::debug!(repo = %engine.repo, event = %event.name, action = %event.action, "relay event ignored");
+            return;
+        }
+
         tracing::info!(repo = %engine.repo, event = %event.name, action = %event.action, ?target, "relay event");
 
         let followup = {

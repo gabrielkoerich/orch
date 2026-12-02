@@ -34,6 +34,8 @@ pub(crate) enum Target {
     Repo,
     /// Nothing to read, the tick runs the CI gate and merges
     Tick,
+    /// A check or workflow that has not completed, nothing to read and no tick
+    Ignore,
 }
 
 /// What the caller still has to run
@@ -66,6 +68,14 @@ pub(crate) fn repo_lock(repo: &str) -> Arc<Mutex<()>> {
 }
 
 pub(crate) fn target(event: &Event) -> Target {
+    if matches!(
+        event.name.as_str(),
+        "check_run" | "check_suite" | "workflow_run"
+    ) && event.action != "completed"
+    {
+        return Target::Ignore;
+    }
+
     let Some(payload) = event.payload.as_ref() else {
         return truncated_target(&event.name);
     };
@@ -175,7 +185,7 @@ pub(crate) async fn apply(ctx: &ItemContext<'_>, target: Target) -> anyhow::Resu
             review(ctx, snapshots).await?;
         }
         Target::Repo => return Ok(Followup::SyncRepo),
-        Target::Tick => {}
+        Target::Tick | Target::Ignore => {}
     }
 
     Ok(Followup::None)

@@ -438,6 +438,25 @@ fn events_name_their_items() {
         )),
         Target::Tick
     );
+    for action in ["created", "requested", "in_progress", "rerequested"] {
+        assert_eq!(
+            target(&event(
+                "check_run",
+                action,
+                serde_json::json!({ "check_run": { "pull_requests": [{ "number": 8 }] } })
+            )),
+            Target::Ignore
+        );
+    }
+    assert_eq!(
+        target(&Event {
+            name: "check_suite".to_string(),
+            action: "requested".to_string(),
+            repo: REPO.to_string(),
+            payload: None,
+        }),
+        Target::Ignore
+    );
     assert_eq!(
         target(&event(
             "push",
@@ -462,4 +481,23 @@ fn events_name_their_items() {
         target(&event("milestone", "created", serde_json::json!({}))),
         Target::Repo
     );
+}
+
+#[tokio::test]
+async fn a_check_that_has_not_completed_reads_no_pr() {
+    let h = Harness::new().await;
+    let gh = Prs {
+        data: HashMap::new(),
+        reads: AtomicUsize::new(0),
+    };
+    let event = Event {
+        name: "check_run".to_string(),
+        action: "created".to_string(),
+        repo: REPO.to_string(),
+        payload: Some(serde_json::json!({ "check_run": { "pull_requests": [{ "number": 31 }] } })),
+    };
+
+    assert_eq!(h.deliver(&event, &gh).await, Followup::None);
+    assert_eq!(gh.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(h.issues.list_reads.load(Ordering::SeqCst), 0);
 }
