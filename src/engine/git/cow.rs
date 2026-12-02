@@ -4,6 +4,7 @@ use crate::sys::home;
 use std::env;
 use std::path::{Path, PathBuf};
 
+use git_cow::cleanup::{self, Action, Done, Options};
 use tokio::task;
 
 fn template_dir(project: &str) -> anyhow::Result<PathBuf> {
@@ -30,6 +31,53 @@ pub async fn warm_from_merged(repo_root: &Path, project: &str, wt_dir: &Path) {
     .await;
     if let Ok(Err(e)) = res {
         tracing::debug!(error = %e, "template warm-up from merged task failed");
+    }
+}
+
+// The step after a merge: git-cow removes the worktree and its local branch when the work is in
+// `base`, merged or squash-merged. False when the worktree stays, so the caller removes it
+pub async fn remove_landed(repo_root: &Path, wt_dir: &Path, base: Option<&str>) -> bool {
+    let (repo, wt) = (repo_root.to_path_buf(), wt_dir.to_path_buf());
+    let opts = Options {
+        base: base.map(String::from),
+        ..Options::default()
+    };
+    let res = task::spawn_blocking(move || {
+        let plan = cleanup::plan_worktree(&repo, &wt, &opts)?;
+        for item in plan.items() {
+            if let Action::Keep(why) = item.action() {
+                tracing::debug!(worktree = %wt.display(), state = item.state().label(), %why, "git-cow keeps the worktree");
+            }
+        }
+        let mut removed = false;
+        for done in cleanup::execute(&plan) {
+            match done {
+                Done::Removed(path) => {
+                    removed = true;
+                    tracing::info!(worktree = %path.display(), "landed worktree removed");
+                }
+                Done::Deleted { branch, backup, .. } => {
+                    tracing::info!(%branch, %backup, "landed local branch deleted");
+                }
+                Done::Failed { what, why } => {
+                    tracing::warn!(%what, %why, "git-cow cleanup left an item");
+                }
+                _ => {}
+            }
+        }
+        anyhow::Ok(removed)
+    })
+    .await;
+    match res {
+        Ok(Ok(removed)) => removed,
+        Ok(Err(e)) => {
+            tracing::debug!(error = %e, "git-cow cleanup plan failed");
+            false
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "git-cow cleanup task failed");
+            false
+        }
     }
 }
 
@@ -331,6 +379,78 @@ mod tests {
         }
         // SAFETY: nextest runs each test in its own process, so no other test touches the environment
         unsafe { env::remove_var("ORCH_HOME") };
+    }
+
+    // A task worktree on `branch` with one commit, pushed, as a task leaves it before the merge
+    fn task_worktree(project: &Path, home: &Path, branch: &str) -> PathBuf {
+        let wt = home.join("worktrees/p").join(branch);
+        fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        let wt_str = wt.to_str().unwrap();
+        sh(
+            project,
+            &["worktree", "add", "-b", branch, wt_str, "origin/main"],
+        );
+        fs::write(wt.join("task.txt"), "work\n").unwrap();
+        sh(&wt, &["add", "."]);
+        sh(&wt, &["commit", "-m", "task work"]);
+        sh(&wt, &["push", "origin", branch]);
+        wt
+    }
+
+    fn squash_merge(project: &Path, branch: &str) {
+        sh(project, &["merge", "--squash", branch]);
+        sh(project, &["commit", "-m", "task work (#1)"]);
+        sh(project, &["push", "origin", "HEAD:main"]);
+    }
+
+    fn ref_exists(project: &Path, name: &str) -> bool {
+        let out = Command::new("git")
+            .current_dir(project)
+            .args(["for-each-ref", name])
+            .output()
+            .unwrap();
+        !out.stdout.is_empty()
+    }
+
+    #[tokio::test]
+    async fn remove_landed_removes_a_squash_merged_worktree_and_keeps_a_backup() {
+        if !cleanup::squash_check_works() {
+            return;
+        }
+        let (_remote, project, home) = repo_with_origin();
+        let wt = task_worktree(project.path(), home.path(), "task-7");
+        squash_merge(project.path(), "task-7");
+
+        assert!(remove_landed(project.path(), &wt, None).await);
+        assert!(!wt.exists());
+        assert!(!ref_exists(project.path(), "refs/heads/task-7"));
+        assert!(ref_exists(project.path(), "refs/git-cow/deleted/"));
+    }
+
+    #[tokio::test]
+    async fn remove_landed_keeps_a_worktree_whose_work_is_not_in_the_base() {
+        let (_remote, project, home) = repo_with_origin();
+        let wt = task_worktree(project.path(), home.path(), "task-8");
+
+        assert!(!remove_landed(project.path(), &wt, None).await);
+        assert!(wt.join("task.txt").exists());
+        assert!(ref_exists(project.path(), "refs/heads/task-8"));
+    }
+
+    #[tokio::test]
+    async fn remove_landed_keeps_a_merged_worktree_with_an_untracked_file() {
+        if !cleanup::squash_check_works() {
+            return;
+        }
+        let (_remote, project, home) = repo_with_origin();
+        let wt = task_worktree(project.path(), home.path(), "task-9");
+        squash_merge(project.path(), "task-9");
+        // Without the file git-cow removes this worktree, as the squash-merged test shows
+        fs::write(wt.join("notes.txt"), "not committed\n").unwrap();
+
+        assert!(!remove_landed(project.path(), &wt, None).await);
+        assert!(wt.join("notes.txt").exists());
+        assert!(ref_exists(project.path(), "refs/heads/task-9"));
     }
 
     #[tokio::test]
