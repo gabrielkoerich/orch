@@ -27,7 +27,7 @@ use crate::sys::cmd as cmd_mod;
 use crate::sys::home;
 use ::cron::Schedule;
 use anyhow::Context;
-use dashmap::DashSet;
+use dashmap::{DashMap, DashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -348,9 +348,8 @@ pub async fn sandbox_off_for(
     project_dir: &Path,
     task_id: &str,
 ) -> bool {
-    let Ok(states) = store.list_job_states(repo).await else {
-        return false;
-    };
+    let mut states = store.list_job_states(repo).await.unwrap_or_default();
+    overlay_pending_job_states(repo, &mut states);
     let Some(job_id) = states
         .into_iter()
         .find(|s| s.active_task_id.as_deref() == Some(task_id))
@@ -521,6 +520,17 @@ pub async fn tick(
         } else {
             JobState::new(repo, &job.id)
         };
+
+        // Retry a lost post-create write even when the job is not due
+        if let Some(pending) = pending_job_state(repo, &job.id) {
+            state.active_task_id.clone_from(&pending.active_task_id);
+            state.last_task_status.clone_from(&pending.last_task_status);
+            if let Some(s) = store
+                && persist_job_state(s, &pending).await.is_err()
+            {
+                continue;
+            }
+        }
 
         // Check if schedule matches
         let is_due = match &state.last_run {
@@ -731,6 +741,12 @@ pub async fn tick(
 /// Bash jobs this process has spawned and not yet finished, keyed by repo and job id
 static RUNNING_BASH: LazyLock<DashSet<(String, String)>> = LazyLock::new(DashSet::new);
 
+// Created task id waiting for a successful job_state upsert
+static PENDING_JOB_STATE: LazyLock<DashMap<(String, String), JobState>> =
+    LazyLock::new(DashMap::new);
+
+const JOB_STATE_PERSIST_ATTEMPTS: u32 = 2;
+
 /// Releases the in-process slot when the spawned bash job ends
 struct RunningBash {
     key: (String, String),
@@ -861,10 +877,58 @@ async fn run_bash(
     out.map(|r| r.map_err(|e| anyhow::anyhow!("failed to execute `bash`: {e}")))
 }
 
-/// Execute a single job immediately (ignoring schedule and active-task guard).
-///
-/// Updates `state` with the result but does NOT persist to SQLite — caller is
-/// responsible for that.
+fn job_state_key(repo: &str, job_id: &str) -> (String, String) {
+    (repo.to_string(), job_id.to_string())
+}
+
+fn pending_job_state(repo: &str, job_id: &str) -> Option<JobState> {
+    PENDING_JOB_STATE
+        .get(&job_state_key(repo, job_id))
+        .map(|entry| (*entry).clone())
+}
+
+fn overlay_pending_job_states(repo: &str, states: &mut Vec<JobState>) {
+    for entry in PENDING_JOB_STATE.iter() {
+        let (key, pending) = entry.pair();
+        if key.0 != repo {
+            continue;
+        }
+        if let Some(existing) = states.iter_mut().find(|s| s.job_id == key.1) {
+            existing.active_task_id.clone_from(&pending.active_task_id);
+            existing
+                .last_task_status
+                .clone_from(&pending.last_task_status);
+        } else {
+            states.push(pending.clone());
+        }
+    }
+}
+
+async fn persist_job_state(store: &TaskStore, state: &JobState) -> anyhow::Result<()> {
+    let mut last_err = None;
+    for attempt in 1..=JOB_STATE_PERSIST_ATTEMPTS {
+        match store.upsert_job_state(state).await {
+            Ok(()) => {
+                PENDING_JOB_STATE.remove(&job_state_key(&state.repo, &state.job_id));
+                return Ok(());
+            }
+            Err(e) => {
+                tracing::error!(
+                    job_id = %state.job_id,
+                    attempt,
+                    ?e,
+                    "failed to persist job state after execution"
+                );
+                last_err = Some(e);
+            }
+        }
+    }
+    if state.active_task_id.is_some() {
+        PENDING_JOB_STATE.insert(job_state_key(&state.repo, &state.job_id), state.clone());
+    }
+    Err(last_err.expect("job state persist attempted at least once"))
+}
+
 /// Run the job and save its state, whose `active_task_id` is how the runner finds the job
 /// behind a task, for `sandbox: false`
 pub async fn execute_and_save(
@@ -878,14 +942,8 @@ pub async fn execute_and_save(
 ) {
     execute_job(job, state, backend, store, repo, transport, base_dir).await;
 
-    if let Some(s) = store
-        && let Err(e) = s.upsert_job_state(state).await
-    {
-        tracing::error!(
-            job_id = job.id,
-            ?e,
-            "failed to persist job state after execution"
-        );
+    if let Some(s) = store {
+        persist_job_state(s, state).await.ok();
     }
 }
 
@@ -1657,6 +1715,60 @@ jobs:
             .unwrap();
         assert_eq!(after.active_task_id.as_deref(), Some("internal:1"));
         assert_eq!(after.last_run, None, "the job must not run again");
+    }
+
+    #[tokio::test]
+    async fn tick_does_not_create_another_task_when_job_state_write_fails() {
+        let tmp = tempdir().unwrap();
+        let cfg = write_config(
+            tmp.path(),
+            r#"
+jobs:
+  - id: mail
+    schedule: "* * * * *"
+    sandbox: false
+    task:
+      title: Mail
+      body: body
+"#,
+        );
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let repo = "issue-4228/lost-persist";
+        store.fail_next_job_state_writes(8);
+
+        tick_with_store(&cfg, &store, repo).await;
+
+        let tasks = store.list_all_internal(repo).await.unwrap();
+        assert_eq!(tasks.len(), 1, "first tick should create one task");
+        let task_id = format!("internal:{}", tasks[0].id);
+        let saved = store
+            .get_job_state(repo, "mail")
+            .await
+            .unwrap()
+            .expect("last_run written before execute");
+        assert_eq!(
+            saved.active_task_id, None,
+            "the created id must not be in SQLite after the upsert failed"
+        );
+        assert!(
+            sandbox_off_for(&store, repo, tmp.path(), &task_id).await,
+            "sandbox:false must still match the created task"
+        );
+
+        let mut state = saved;
+        let past = chrono::Utc::now() - chrono::Duration::minutes(2);
+        state.last_run = Some(past.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        store.upsert_job_state(&state).await.unwrap();
+
+        tick_with_store(&cfg, &store, repo).await;
+
+        let tasks = store.list_all_internal(repo).await.unwrap();
+        assert_eq!(
+            tasks.len(),
+            1,
+            "next period must not create another task while persist is outstanding"
+        );
+        assert!(sandbox_off_for(&store, repo, tmp.path(), &task_id).await);
     }
 
     #[test]
