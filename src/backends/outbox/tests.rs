@@ -212,6 +212,20 @@ async fn leader_of(members: &BTreeMap<NodeId, Member>) -> NodeId {
     panic!("no leader elected");
 }
 
+// A new leader can win its vote before the other voter answers its first heartbeat
+async fn majority_leader_of(members: &BTreeMap<NodeId, Member>) -> NodeId {
+    for _ in 0..100 {
+        let id = leader_of(members).await;
+        if members[&id].node.ensure_majority().await.is_ok() {
+            return id;
+        }
+
+        time::sleep(Duration::from_millis(50)).await;
+    }
+
+    panic!("no leader with a majority");
+}
+
 #[tokio::test]
 async fn without_a_cluster_the_backend_gets_the_same_calls() {
     let store = TaskStore::open_memory().await.unwrap();
@@ -324,7 +338,7 @@ async fn a_pending_row_survives_a_leader_change_and_runs_once() {
     }
 
     members.remove(&first).unwrap().node.stop().await;
-    let second = leader_of(&members).await;
+    let second = majority_leader_of(&members).await;
     assert_ne!(first, second);
     let recorder = Arc::new(Recorder::default());
     let targets = Fake(Arc::clone(&recorder));
