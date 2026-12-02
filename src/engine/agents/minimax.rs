@@ -327,4 +327,15 @@ not json
 not json"#;
         assert_eq!(extract_stream_usage(raw), (None, None));
     }
+
+    #[test]
+    fn minimax_stream_fallback_cuts_the_summary_at_500_bytes() {
+        let runner = MiniMaxClaudeRunner::new("minimax");
+        let text = "é".repeat(400);
+        let raw = format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{text}"}}]}}}}"#
+        );
+        let parsed = runner.parse_response(&raw).unwrap();
+        assert_eq!(parsed.response.summary, "é".repeat(250));
+    }
 }
