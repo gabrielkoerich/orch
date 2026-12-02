@@ -21,13 +21,13 @@ The design and its trade-offs are in `docs/specs/2026-10-26-multi-machine-cluste
 - Assigning tasks to machines. In a cluster today only the leader dispatches agents. A learner or a follower tends its own sessions and nothing else. Keep the machine that runs your agents as a voter that can lead, and do not make it a learner yet.
 - Sending pull request writes from a non-leader to the leader: opening a pull request, reviews, check runs and pull request comments. A follower still sends them itself. Label changes and issue comments already reach the leader through the outbox, see [GitHub writes](#github-writes).
 - Recovery and shutdown limited to the tasks a machine owns.
-- Channels on the leader only. Every machine with a `channels` section polls its bots, and Telegram lets one client poll a bot at a time, so two machines would split the messages between them. Keep `channels` in the config of one machine.
+- Live streaming to a channel of a session on another machine. Only the leader runs the channels, so `orch stream` output reaches Telegram or Discord for the leader's own sessions only.
 
 ## Requirements
 
 - [Tailscale](https://tailscale.com) on every machine, with the `tailscale` CLI on `PATH`. Nodes find each other through `tailscale status`, and the cluster listens only on the machine's Tailscale address.
 - The same orch version on every machine, except during an upgrade. See [Upgrades](#upgrades).
-- On a machine that can lead: the GitHub token, the agent CLIs and the checkouts of your projects, as on a single machine today.
+- On a machine that can lead: the GitHub token, the agent CLIs, the checkouts of your projects and the `channels` section, as on a single machine today.
 
 ## Roles
 
@@ -171,6 +171,12 @@ The leader sends the pending rows once per sync, before it syncs any project. A 
 Other writes check the majority on the leader and go straight to GitHub: new issues and sub-issues, issue dependencies, reactions, status label creation and the project board. A follower sends them itself, and a machine that knows no leader refuses them. A new issue skips the outbox because the caller needs its number, and a retry with no caller would open a second issue. Pull request writes (opening, reviews, check runs, pull request comments, branch updates) do not check yet.
 
 Without a `cluster` section the backend is not wrapped: writes go straight to GitHub with no row and no check.
+
+## Channels
+
+Only the leader runs Telegram, Discord and Slack. It polls the bots, holds the Discord websocket and sends the notifications. Telegram lets one client poll a bot at a time, so two machines polling one bot would split its messages.
+
+Every machine that can lead needs the same `channels` section. Each machine checks every second whether it leads. A machine that becomes leader starts its channels, and a machine that loses the lead stops them and closes the Discord websocket. A follower drops the messages it would send. A witness never leads, so it never starts them. Channel subscriptions are in the replicated state, so a new leader sends to the same chats.
 
 ## Upgrades
 

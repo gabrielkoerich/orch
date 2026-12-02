@@ -3,7 +3,7 @@
 //! Uses the Telegram Bot API to receive commands and stream agent output.
 
 use super::access::Access;
-use super::{Channel, IncomingMessage, OutgoingMessage, html_escape};
+use super::{Channel, IncomingMessage, OutgoingMessage, Poller, html_escape};
 use anyhow::Context;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -81,6 +81,7 @@ pub struct TelegramChannel {
     pub chat_id: Option<String>,
     pub allowed_user_ids: Vec<String>,
     pub offset: Arc<Mutex<i64>>,
+    poller: Poller,
 }
 
 impl Debug for TelegramChannel {
@@ -150,6 +151,7 @@ impl TelegramChannel {
             chat_id,
             allowed_user_ids: Vec::new(),
             offset: Arc::new(Mutex::new(0)),
+            poller: Poller::default(),
         })
     }
 
@@ -366,9 +368,10 @@ impl Channel for TelegramChannel {
             chat_id,
             allowed_user_ids,
             offset: Arc::clone(&offset),
+            poller: Poller::default(),
         };
 
-        tokio::spawn(async move {
+        let poll = tokio::spawn(async move {
             const POLL_BACKOFF_BASE: Duration = Duration::from_secs(5);
             const POLL_BACKOFF_CAP: Duration = Duration::from_secs(60);
             let mut backoff = POLL_BACKOFF_BASE;
@@ -513,8 +516,13 @@ impl Channel for TelegramChannel {
                 }
             }
         });
+        self.poller.set(&poll);
 
         Ok(rx)
+    }
+
+    async fn stop(&self) {
+        self.poller.stop();
     }
 
     async fn send(&self, msg: &OutgoingMessage) -> anyhow::Result<()> {

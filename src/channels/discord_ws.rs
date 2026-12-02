@@ -9,7 +9,7 @@
 //!   on disconnect: resume with session_id+seq, or re-identify from scratch
 
 use super::access::Access;
-use super::{Channel, IncomingMessage, OutgoingMessage};
+use super::{Channel, IncomingMessage, OutgoingMessage, Poller};
 use anyhow::Context;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -62,6 +62,7 @@ pub struct DiscordGateway {
     shard_id: u64,
     shard_count: u64,
     access: Access,
+    poller: Poller,
 }
 
 impl Debug for DiscordGateway {
@@ -97,6 +98,7 @@ impl DiscordGateway {
             shard_id,
             shard_count,
             access: Access::default(),
+            poller: Poller::default(),
         })
     }
 
@@ -196,11 +198,16 @@ impl Channel for DiscordGateway {
 
         tracing::info!(shard_id, shard_count, "discord gateway starting");
 
-        tokio::spawn(async move {
+        let gateway = tokio::spawn(async move {
             run_gateway(token, shard_id, shard_count, tx, client, access).await;
         });
+        self.poller.set(&gateway);
 
         Ok(rx)
+    }
+
+    async fn stop(&self) {
+        self.poller.stop();
     }
 
     async fn send(&self, msg: &OutgoingMessage) -> anyhow::Result<()> {

@@ -18,7 +18,7 @@
 //! - `channels:read` — health check
 
 use super::access::Access;
-use super::{Channel, IncomingMessage, OutgoingMessage};
+use super::{Channel, IncomingMessage, OutgoingMessage, Poller};
 use anyhow::Context;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -43,6 +43,7 @@ pub struct SlackChannel {
     /// Cursor tracking the latest message timestamp seen (Slack uses `ts` as cursor).
     pub last_ts: Arc<Mutex<Option<String>>>,
     access: Access,
+    poller: Poller,
 }
 
 impl Debug for SlackChannel {
@@ -104,6 +105,7 @@ impl SlackChannel {
             channel_id,
             last_ts: Arc::new(Mutex::new(None)),
             access: Access::default(),
+            poller: Poller::default(),
         })
     }
 
@@ -334,7 +336,7 @@ impl Channel for SlackChannel {
             "slack channel started"
         );
 
-        tokio::spawn(async move {
+        let poll = tokio::spawn(async move {
             let polling_interval = Duration::from_secs(5);
 
             loop {
@@ -346,6 +348,7 @@ impl Channel for SlackChannel {
                     channel_id: Some(channel_id.clone()),
                     last_ts: Arc::clone(&last_ts),
                     access: access.clone(),
+                    poller: Poller::default(),
                 };
 
                 // Snapshot the cursor once so all pagination pages use the same lower bound.
@@ -372,8 +375,13 @@ impl Channel for SlackChannel {
                 }
             }
         });
+        self.poller.set(&poll);
 
         Ok(rx)
+    }
+
+    async fn stop(&self) {
+        self.poller.stop();
     }
 
     async fn send(&self, msg: &OutgoingMessage) -> anyhow::Result<()> {
