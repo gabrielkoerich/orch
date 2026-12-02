@@ -8,6 +8,7 @@ use super::*;
 use crate::engine::ci::{
     CI_FAILURE_AUTO_MERGE_STAGE, CI_FAILURE_BEFORE_REVIEW_STAGE, ci_failure_limit_reason,
 };
+use crate::engine::review::approval::approved_sha_key;
 use crate::engine::router::Router;
 use crate::engine::router::RouterConfig;
 use crate::github::token::ENV_LOCK;
@@ -1101,18 +1102,29 @@ async fn global_rebroadcast_sweep_recovers_task_from_inactive_repo() {
 /// Runs `try_unblock_ci_failure_task` against a mock GitHub that reports the
 /// given PR state, for a task blocked on a CI failure with PR #7
 async fn ci_failure_unblock_with_pr(state: &str, merged: bool) -> (Task, bool) {
-    ci_failure_unblock(state, merged, "CI failure limit reached during auto-merge").await
+    ci_failure_unblock(
+        state,
+        merged,
+        "CI failure limit reached during auto-merge",
+        true,
+    )
+    .await
 }
 
 async fn ci_failure_unblock_open_with_reason(reason: &str) -> (Task, bool) {
-    ci_failure_unblock("open", false, reason).await
+    ci_failure_unblock("open", false, reason, false).await
 }
 
 #[expect(
     clippy::await_holding_lock,
     reason = "the env lock stays held across the awaits so tests do not race on GH_TOKEN"
 )]
-async fn ci_failure_unblock(state: &str, merged: bool, block_reason: &str) -> (Task, bool) {
+async fn ci_failure_unblock(
+    state: &str,
+    merged: bool,
+    block_reason: &str,
+    approved: bool,
+) -> (Task, bool) {
     let _env_guard = ENV_LOCK.lock().unwrap();
     // SAFETY: nextest runs each test in its own process, so no other test touches the environment
     unsafe { env::set_var("GH_TOKEN", "test_token") };
@@ -1168,6 +1180,12 @@ async fn ci_failure_unblock(state: &str, merged: bool, block_reason: &str) -> (T
         .await
         .unwrap();
     let task = store.get(id).await.unwrap();
+    if approved {
+        store
+            .kv_set(&approved_sha_key("o/r", "900", 7), "abc")
+            .await
+            .unwrap();
+    }
 
     let unblocked = try_unblock_ci_failure_task(
         &gh,
@@ -1219,6 +1237,11 @@ async fn ci_failure_recovery_skips_an_open_pr_with_no_approving_review() {
         task.auto_unblock_count, 0,
         "unreviewed PRs must not arm auto-merge or count a recovery attempt"
     );
+    assert!(
+        !task.auto_unblock_last_at.is_empty(),
+        "the skip must stamp the cooldown so the PR is not fetched on every tick"
+    );
+    assert!(!ci_failure_unblock_cooldown_elapsed(&task));
 }
 
 #[serial(cooldown_state)]
