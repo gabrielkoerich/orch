@@ -12,6 +12,7 @@ import "./config";
 import "./day";
 import "./home";
 import "./inbox";
+import "./nodes";
 import "./stats";
 import "./usage";
 import { MENU, menuButton, REFRESH, stageBar, stageLegend, taskLine } from "./shared";
@@ -24,7 +25,7 @@ type Side = "chat" | "activity" | "config";
 type TaskTab = "overview" | "output" | "timeline";
 type Theme = "system" | "light" | "dark";
 
-type Page = "home" | "inbox" | "day" | "usage" | "stats" | "logs" | "activity" | "settings";
+type Page = "home" | "inbox" | "day" | "usage" | "stats" | "nodes" | "logs" | "activity" | "settings";
 
 interface Route {
   repo: string | null;
@@ -33,7 +34,7 @@ interface Route {
   compose?: boolean;
 }
 
-const PAGES: Page[] = ["home", "inbox", "day", "usage", "stats", "logs", "activity", "settings"];
+const PAGES: Page[] = ["home", "inbox", "day", "usage", "stats", "nodes", "logs", "activity", "settings"];
 
 // #/owner/repo, #/owner/repo/42, or a page such as #/logs
 function parseRoute(): Route {
@@ -511,6 +512,8 @@ export class OrchApp extends LitElement {
         return html`<orch-usage class="page-host"></orch-usage>`;
       case "stats":
         return html`<orch-stats class="page-host"></orch-stats>`;
+      case "nodes":
+        return html`<orch-nodes class="page-host"></orch-nodes>`;
       case "logs":
         return this.renderLogs();
       case "activity":
@@ -545,6 +548,7 @@ export class OrchApp extends LitElement {
         ${this.navLink("activity", "◷", "Activity")}
         ${this.navLink("stats", "▤", "Statistics")}
         ${this.navLink("usage", "◔", "Usage")}
+        ${this.navLink("nodes", "◇", "Nodes")}
 
         <div class="side-section">
           <div class="side-label side-label-row">Projects
