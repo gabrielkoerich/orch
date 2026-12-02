@@ -29,6 +29,7 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 // AtomicBool/Ordering removed — shutdown is now immediate (reset tasks + break)
 use super::channel_handler;
+use super::registry;
 use super::startup::{
     check_and_notify_upgrade, fetch_latest_release_version, init_project_engines,
     open_shared_store, read_project_channel_config, reconcile_startup_estimates,
@@ -51,6 +52,7 @@ use crate::engine::{
 use crate::github::app;
 use crate::security::secret_ref;
 use crate::store::cluster::local;
+use crate::store::cluster::registry as cluster_registry;
 use crate::sys::home;
 use crate::sys::suspend as engine_suspend;
 use crate::sys::suspend::SuspendDetector;
@@ -1281,10 +1283,18 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
         });
     }
 
+    // When this node last wrote its registry entry. None writes it on the next tick
+    let mut registry_written: Option<Instant> = None;
+
     loop {
         tokio::select! {
             _ = interval.tick() => {
                 let tick_start = Instant::now();
+
+                if clustered && registry_written.is_none_or(|at| at.elapsed() >= cluster_registry::HEARTBEAT) {
+                    registry_written = Some(Instant::now());
+                    registry::publish(&store, &active_repos, &router, config.max_parallel).await;
+                }
 
                 // Detect a host suspend/resume gap once per iteration, in one place.
                 // The watchdog and stuck-task recovery both read from this instead of
@@ -1355,6 +1365,20 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                     Some(&transport),
                     &active_repos,
                     &auto_merge_in_flight,
+                ).await;
+
+                // A cluster node starts the runs the leader assigned to it
+                tick::worker::run_assigned(
+                    &project_engines,
+                    tick::worker::Worker {
+                        tmux: &tmux,
+                        capture: &capture_for_tick,
+                        semaphore: &semaphore,
+                        review_semaphore: &review_semaphore,
+                        router: &router,
+                        weight_tx: &weight_tx,
+                        dispatching: &dispatching,
+                    },
                 ).await;
 
                 // Drain pending weight signals after tick processing so the router
@@ -1631,6 +1655,9 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                         &dispatching,
                     ).await;
 
+                    // The registry entry carries the projects, agents and slots, so write it now
+                    registry_written = None;
+
                     tracing::info!(
                         tick = ?config.tick_interval,
                         sync = ?config.sync_interval,
@@ -1662,6 +1689,10 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                         for engine in &project_engines {
                             if let Ok(tasks) = engine.task_manager.list_external_by_status(Status::InProgress).await {
                                 for task in &tasks {
+                                    // A run on another node keeps going while this one stops
+                                    if engine.store.runs_elsewhere_by_ref(&engine.repo, &task.id.0).await {
+                                        continue;
+                                    }
                                     if let Err(e) = engine.task_manager.update_task_status(&task.id, Status::Routed).await {
                                         tracing::warn!(task_id = task.id.0, ?e, "failed to reset task on shutdown");
                                     } else {
@@ -1688,7 +1719,7 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                             }
                             // Also reset internal in_progress tasks
                             if let Ok(tasks) = engine.store.list_internal_by_status(&engine.repo, TaskStatus::InProgress).await {
-                                for task in &tasks {
+                                for task in tasks.iter().filter(|t| !engine.store.runs_elsewhere(t)) {
                                     let task_id = format!("internal:{}", task.id);
                                     if let Err(e) = engine.task_manager.update_task_status(
                                         &ExternalId(task_id.clone()),
@@ -1718,6 +1749,9 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                             // Reset in_review tasks — review agent sessions die on shutdown
                             if let Ok(tasks) = engine.task_manager.list_external_by_status(Status::InReview).await {
                                 for task in &tasks {
+                                    if engine.store.runs_elsewhere_by_ref(&engine.repo, &task.id.0).await {
+                                        continue;
+                                    }
                                     if let Err(e) = engine.task_manager.update_task_status(&task.id, Status::NeedsReview).await {
                                         tracing::warn!(task_id = task.id.0, ?e, "failed to reset in_review task on shutdown");
                                     } else {
@@ -1744,7 +1778,7 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                             }
                             // Also reset internal in_review tasks
                             if let Ok(tasks) = engine.store.list_internal_by_status(&engine.repo, TaskStatus::InReview).await {
-                                for task in &tasks {
+                                for task in tasks.iter().filter(|t| !engine.store.runs_elsewhere(t)) {
                                     let task_id = format!("internal:{}", task.id);
                                     if let Err(e) = engine.task_manager.update_task_status(
                                         &ExternalId(task_id.clone()),

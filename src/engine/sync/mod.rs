@@ -737,11 +737,16 @@ pub(crate) async fn sync_tick(
             .map(|s| s.name)
             .collect();
 
-        for (_stored, external) in &in_progress_tasks {
+        for (stored, external) in &in_progress_tasks {
             // A task is only considered stale if it has been in InProgress for > 5 minutes.
             const MIN_STALE_MINUTES: i64 = 5;
 
             let task_id = &external.id.0;
+
+            // Another node runs it, so the local sessions say nothing about it
+            if store.runs_elsewhere(stored) {
+                continue;
+            }
 
             // Skip tasks currently being processed by the main tick (dispatch + agent flow).
             let dispatch_key = format!("{repo}/{task_id}");

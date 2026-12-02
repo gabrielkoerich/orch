@@ -626,6 +626,7 @@ async fn route_round_robin_basic() {
         review_rr_index: 0,
         router_pool: vec![],
         pool_index: 0,
+        host_agents: None,
     };
 
     let task = create_test_task("1", "Test task", vec![]);
@@ -663,6 +664,7 @@ async fn route_uses_label_override() {
         review_rr_index: 0,
         router_pool: vec![],
         pool_index: 0,
+        host_agents: None,
     };
 
     let task = create_test_task("1", "Test", vec!["agent:claude".to_string()]);
@@ -752,6 +754,7 @@ async fn router_reload_preserves_structure() {
         review_rr_index: 0,
         router_pool: vec![],
         pool_index: 0,
+        host_agents: None,
     };
 
     // Reload — should re-read config and remain valid
@@ -802,6 +805,7 @@ async fn route_weighted_round_robin_basic() {
         review_rr_index: 0,
         router_pool: vec![],
         pool_index: 0,
+        host_agents: None,
     };
 
     let task = create_test_task("1", "Test task", vec![]);
@@ -846,6 +850,7 @@ async fn route_weighted_round_robin_respects_label_override() {
         review_rr_index: 0,
         router_pool: vec![],
         pool_index: 0,
+        host_agents: None,
     };
 
     // Label override should take precedence over weighted routing
@@ -949,6 +954,7 @@ fn review_rr_index_advances() {
         review_rr_index: 0,
         router_pool: vec![],
         pool_index: 0,
+        host_agents: None,
     };
 
     let a1 = router.next_round_robin_agent(&[], "medium").unwrap();
@@ -992,6 +998,7 @@ fn review_rr_fallback_with_cooled_agent() {
         review_rr_index: 2,
         router_pool: vec![],
         pool_index: 0,
+        host_agents: None,
     };
 
     // All candidates excluded — should fall back to first candidate, not None
@@ -1037,6 +1044,7 @@ fn review_rr_index_uses_candidates_len_not_available_len() {
         review_rr_index: 0,
         router_pool: vec![],
         pool_index: 0,
+        host_agents: None,
     };
 
     // With the bug: index advances modulo 3 (available_agents.len()), so the
@@ -1102,6 +1110,7 @@ async fn last_agent_tracks_routing() {
         review_rr_index: 0,
         router_pool: vec![],
         pool_index: 0,
+        host_agents: None,
     };
 
     assert!(router.last_agent.is_none());

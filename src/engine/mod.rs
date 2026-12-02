@@ -122,11 +122,13 @@ pub(crate) async fn reset_orphaned_reviews(
     tmux: &TmuxManager,
 ) -> usize {
     // The store holds external and internal tasks, the second list is the legacy internal table
+    // A review another node runs keeps its own session there
     let mut ids: Vec<ExternalId> = store
         .list_by_status(repo, TaskStatus::InReview)
         .await
         .unwrap_or_default()
         .iter()
+        .filter(|t| !store.runs_elsewhere(t))
         .map(|t| engine_tasks::store_task_to_external(t).id)
         .collect();
     if let Ok(legacy) = task_manager

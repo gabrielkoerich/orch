@@ -2,6 +2,7 @@
 
 pub mod channel_handler;
 pub mod control;
+pub(super) mod registry;
 pub mod relay;
 pub(super) mod serve;
 pub(super) mod startup;

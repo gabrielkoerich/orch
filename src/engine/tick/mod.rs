@@ -13,9 +13,11 @@
 //! once; only routing is serial, because it holds the router write lock. Store-wide work
 //! (`tick_global_sweeps`, `reconcile_dependencies`) runs once per tick, not once per project.
 
+pub(crate) mod assign;
 mod dispatch;
 mod recovery;
 pub mod repo_context;
+pub(crate) mod worker;
 
 use crate::store::UpsertExternal;
 
@@ -666,6 +668,7 @@ pub(crate) async fn route_new_tasks_global(
         }
         let ext_task = tasks::store_task_to_external(task);
         let task_start = Instant::now();
+        router.set_host_agents(assign::host_agents(store, &task.repo).await);
         match router.route(&ext_task, store, &task.repo).await {
             Ok(result) => {
                 tracing::debug!(
@@ -975,8 +978,8 @@ pub(crate) async fn tick_before_routing(
     }
     phases.push(("sessions", at.elapsed().as_millis()));
 
-    // Every node tends its own sessions, only the leader decides. Followers dispatch once
-    // tasks are assigned to nodes
+    // Every node tends its own sessions, only the leader decides. A follower starts the runs the
+    // leader assigns it, see `worker`
     if !store.is_leader() {
         super::log_phase_timings("tick.pre_routing", repo, &phases);
         return;
@@ -1202,6 +1205,7 @@ pub(crate) async fn tick_all(
         let mut routing_quota = RoutingTickQuota::new(router_config::max_tasks_per_routing_tick());
         for engine in engines {
             let at = Instant::now();
+            router_guard.set_host_agents(assign::host_agents(&engine.store, &engine.repo).await);
             REPO_CONTEXT
                 .scope(engine.repo.clone(), async {
                     if let Err(e) = tick_route_tasks(
@@ -1233,6 +1237,7 @@ pub(crate) async fn tick_all(
         {
             tracing::warn!(err = %e, "global new-task routing sweep failed");
         }
+        router_guard.set_host_agents(None);
     }
 
     let dispatch_mode = dispatch_mode_from_router(&*router.read().await);
@@ -1322,3 +1327,6 @@ mod recovery_tests;
 
 #[cfg(test)]
 mod dispatch_tests;
+
+#[cfg(test)]
+mod assign_tests;

@@ -1,5 +1,6 @@
 //! Dispatch of routed tasks to agents
 
+use super::assign::{self, Assignment, Placement};
 use super::display_status_for;
 use crate::backends::github::GitHubBackend;
 use crate::backends::outbox;
@@ -30,7 +31,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time;
 
 const COOLED_PIN_WAIT_PREFIX: &str = "waiting for cooled ";
@@ -133,6 +134,11 @@ async fn dispatch_tasks_for_repo(
 ) -> anyhow::Result<()> {
     if dispatchable.is_empty() {
         tracing::debug!(count = 0, "dispatchable tasks found");
+        return Ok(());
+    }
+
+    // In a cluster only the leader dispatches. A worker starts what it is assigned, see `worker`
+    if !store.is_leader() {
         return Ok(());
     }
 
@@ -260,6 +266,21 @@ async fn dispatch_tasks_for_repo(
             }
         }
 
+        // In a cluster the leader picks the node that runs it
+        let agent = route_result.as_ref().map(|r| r.agent.as_str());
+        let assignment = match assign::place(store, repo, agent, TaskStatus::InProgress).await {
+            Placement::Single => None,
+            Placement::Here(a) => Some(a),
+            Placement::There(a) => {
+                assign_elsewhere(task_manager, &task.id, &a).await;
+                continue; // dispatch_guard drops here, removing the key
+            }
+            Placement::Waiting => {
+                assign::note_waiting(store, repo, &task_id).await;
+                continue; // dispatch_guard drops here, removing the key
+            }
+        };
+
         // Check if already running (has active session)
         let session_name = tmux.session_name(repo, &task_id);
         if tmux
@@ -281,191 +302,252 @@ async fn dispatch_tasks_for_repo(
         };
 
         // Mark in_progress BEFORE spawning to prevent double dispatch.
-        let set_in_progress_result = task_manager
-            .update_task_status(&task.id, Status::InProgress)
-            .await;
+        let set_in_progress_result = match &assignment {
+            None => {
+                task_manager
+                    .update_task_status(&task.id, Status::InProgress)
+                    .await
+            }
+            Some(a) => {
+                task_manager
+                    .update_task_status_and_result(&task.id, Status::InProgress, &a.fields())
+                    .await
+            }
+        };
         if let Err(e) = set_in_progress_result {
             tracing::error!(task_id, ?e, "failed to set in_progress, skipping dispatch");
             drop(permit);
             continue; // dispatch_guard drops here, removing the key
         }
         tracing::info!(task_id, "dispatching task");
+        let run = Run {
+            backend: Arc::clone(backend),
+            tmux: Arc::clone(tmux),
+            runner: Arc::clone(runner),
+            capture: Arc::clone(capture),
+            task_manager: Arc::clone(task_manager),
+            weight_tx: weight_tx.clone(),
+            store: Arc::clone(store),
+            repo: repo.to_string(),
+        };
+        start_run(run, task, route_result, dispatch_guard, permit).await;
+    }
+    Ok(())
+}
 
-        // Register session for capture
-        capture
-            .register_session(repo, &task_id, &session_name)
-            .await;
+/// What a task run needs from the engine, on the leader and on a worker alike
+pub(super) struct Run {
+    pub(super) backend: Arc<dyn ExternalBackend>,
+    pub(super) tmux: Arc<TmuxManager>,
+    pub(super) runner: Arc<TaskRunner>,
+    pub(super) capture: Arc<CaptureService>,
+    pub(super) task_manager: Arc<TaskManager>,
+    pub(super) weight_tx: mpsc::Sender<WeightSignal>,
+    pub(super) store: Arc<TaskStore>,
+    pub(super) repo: String,
+}
 
-        // Dispatch task
-        let runner = Arc::clone(runner);
-        let backend = Arc::clone(backend);
-        let tmux = Arc::clone(tmux);
-        let capture = Arc::clone(capture);
-        let task_id_for_cleanup = task_id.clone();
-        let task_owned = task;
-        let weight_tx = weight_tx.clone();
-        let repo_owned = repo.to_string();
-        let task_manager_for_spawn = Arc::clone(task_manager);
-        let store_for_spawn = Arc::clone(store);
+/// Start the agent for a task already in `in_progress` and apply its result when it ends. The
+/// guard and the permit are held until then
+pub(super) async fn start_run(
+    run: Run,
+    task: ExternalTask,
+    route_result: Option<RouteResult>,
+    dispatch_guard: DispatchGuard,
+    permit: OwnedSemaphorePermit,
+) {
+    let Run {
+        backend,
+        tmux,
+        runner,
+        capture,
+        task_manager,
+        weight_tx,
+        store,
+        repo,
+    } = run;
+    let task_id = task.id.0.clone();
+    let session_name = tmux.session_name(&repo, &task_id);
 
-        let repo_ctx = repo_owned.clone();
-        tokio::spawn(REPO_CONTEXT.scope(repo_ctx, async move {
-            let _dispatch_guard = dispatch_guard; // released on drop (normal or panic)
-            let dispatch_start = Instant::now();
-            match runner
-                .run_with_context(&task_owned, &backend, &tmux, route_result.as_ref())
-                .await
-            {
-                Ok(signal) => {
-                    tracing::info!(task_id, "task runner completed");
+    // Register session for capture
+    capture
+        .register_session(&repo, &task_id, &session_name)
+        .await;
 
-                    let duration = dispatch_start.elapsed().as_secs_f64();
+    let task_id_for_cleanup = task_id.clone();
+    let task_owned = task;
+    let repo_owned = repo;
+    let task_manager_for_spawn = task_manager;
+    let store_for_spawn = store;
 
-                    // Derive a display status from the weight signal.
-                    // When review agent is enabled, successful tasks go through
-                    // review before being marked done — UNLESS the response
-                    // handler already marked the task done (no-op tasks with
-                    // no PR and no commits should not enter the review cycle).
-                    let enable_review = config::get("workflow.enable_review_agent")
-                        .map_or(true, |v| v != "false");
-                    // Only a successful run can reach the no-PR shortcut, so only then read the PR.
-                    let has_pr = if enable_review && matches!(signal, WeightSignal::Success { .. })
-                    {
-                        match store_for_spawn.resolve_task_id(&repo_owned, &task_id).await {
-                            Ok(Some(store_id)) => match store_for_spawn.get(store_id).await {
-                                Ok(t) => t.pr_number.is_some(),
-                                Err(e) => {
-                                    tracing::warn!(task_id, err = %e, "store.get() failed — defaulting to needs_review");
-                                    true
-                                }
-                            },
-                            Ok(None) => false,
+    let repo_ctx = repo_owned.clone();
+    tokio::spawn(REPO_CONTEXT.scope(repo_ctx, async move {
+        let _dispatch_guard = dispatch_guard; // released on drop (normal or panic)
+        let dispatch_start = Instant::now();
+        match runner
+            .run_with_context(&task_owned, &backend, &tmux, route_result.as_ref())
+            .await
+        {
+            Ok(signal) => {
+                tracing::info!(task_id, "task runner completed");
+
+                let duration = dispatch_start.elapsed().as_secs_f64();
+
+                // Derive a display status from the weight signal.
+                // When review agent is enabled, successful tasks go through
+                // review before being marked done — UNLESS the response
+                // handler already marked the task done (no-op tasks with
+                // no PR and no commits should not enter the review cycle).
+                let enable_review = config::get("workflow.enable_review_agent")
+                    .map_or(true, |v| v != "false");
+                // Only a successful run can reach the no-PR shortcut, so only then read the PR.
+                let has_pr = if enable_review && matches!(signal, WeightSignal::Success { .. })
+                {
+                    match store_for_spawn.resolve_task_id(&repo_owned, &task_id).await {
+                        Ok(Some(store_id)) => match store_for_spawn.get(store_id).await {
+                            Ok(t) => t.pr_number.is_some(),
                             Err(e) => {
-                                tracing::warn!(task_id, err = %e, "failed to check PR status — defaulting to needs_review");
+                                tracing::warn!(task_id, err = %e, "store.get() failed — defaulting to needs_review");
                                 true
                             }
-                        }
-                    } else {
-                        false
-                    };
-                    let display_status = display_status_for(&signal, enable_review, has_pr);
-
-                    if display_status == "done" {
-                        tracing::info!(
-                            task_id,
-                            "marking done: the run succeeded with no PR to review"
-                        );
-                    }
-                    tracing::info!(task_id, display_status, "task run finished, applying status");
-
-                    // Send weight signal back to the router
-                    let _ = weight_tx.send(signal).await;
-
-                    // All tasks: if needs_review, trigger the review agent.
-                    // Status updates go through task_manager so internal tasks
-                    // hit SQLite while external tasks hit GitHub labels.
-                    if display_status == "needs_review" {
-                        // Transition to NeedsReview — emits event so the review subscriber
-                        // fires with the correct duration before the review agent starts.
-                        if let Err(e) = task_manager_for_spawn
-                            .update_task_status_with_duration(
-                                &ExternalId(task_id.clone()),
-                                Status::NeedsReview,
-                                Some(duration),
-                            )
-                            .await
-                        {
-                            tracing::error!(task_id, err = %e, "update_task_status(NeedsReview) failed — task may be stuck");
-                        }
-                        // Review agent dispatch is handled by the event-driven subscriber.
-                    } else {
-                        // done, blocked, or new (rate-limited): update status directly.
-                        let final_status = match display_status {
-                            "done" => Status::Done,
-                            "blocked" => Status::Blocked,
-                            _ => Status::New,
-                        };
-                        if let Err(e) = task_manager_for_spawn
-                            .update_task_status_with_duration(
-                                &ExternalId(task_id.clone()),
-                                final_status,
-                                Some(duration),
-                            )
-                            .await
-                        {
-                            tracing::warn!(task_id, ?e, "failed to update task status after completion");
+                        },
+                        Ok(None) => false,
+                        Err(e) => {
+                            tracing::warn!(task_id, err = %e, "failed to check PR status — defaulting to needs_review");
+                            true
                         }
                     }
+                } else {
+                    false
+                };
+                let display_status = display_status_for(&signal, enable_review, has_pr);
+
+                if display_status == "done" {
+                    tracing::info!(
+                        task_id,
+                        "marking done: the run succeeded with no PR to review"
+                    );
                 }
-                Err(e) => {
-                    tracing::error!(task_id, ?e, "task runner failed");
-                    let duration = dispatch_start.elapsed().as_secs_f64();
-                    if e.downcast_ref::<NoProjectDir>().is_some() {
-                        // The run failed before any agent started, so nothing exists to review
-                        block_task_without_project(
-                            &task_manager_for_spawn,
-                            &store_for_spawn,
-                            &repo_owned,
-                            &task_id,
+                tracing::info!(task_id, display_status, "task run finished, applying status");
+
+                // Send weight signal back to the router
+                let _ = weight_tx.send(signal).await;
+
+                // All tasks: if needs_review, trigger the review agent.
+                // Status updates go through task_manager so internal tasks
+                // hit SQLite while external tasks hit GitHub labels.
+                if display_status == "needs_review" {
+                    // Transition to NeedsReview — emits event so the review subscriber
+                    // fires with the correct duration before the review agent starts.
+                    if let Err(e) = task_manager_for_spawn
+                        .update_task_status_with_duration(
+                            &ExternalId(task_id.clone()),
+                            Status::NeedsReview,
+                            Some(duration),
                         )
-                        .await;
-                    } else if is_internal_id(&task_id) {
-                        // Internal tasks have no GitHub issue to comment on.
-                        if let Err(ue) = task_manager_for_spawn
-                            .update_task_status_with_duration(
-                                &ExternalId(task_id.clone()),
-                                Status::NeedsReview,
-                                Some(duration),
-                            )
-                            .await
-                        {
-                            tracing::error!(task_id, err = %ue, "update_task_status(NeedsReview) failed — task may be stuck");
-                        }
-                    } else {
-                        // Post comment (best-effort)
-                        if let Err(comment_err) = backend
-                            .post_comment(
-                                &ExternalId(task_id.clone()),
-                                &format!(
-                                    "[{}] error: task runner failed: {e}{}",
-                                    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
-                                    engine::orch_footer()
-                                ),
-                            )
-                            .await
-                        {
-                            tracing::warn!(
-                                task_id,
-                                ?comment_err,
-                                "failed to post error comment to GitHub"
-                            );
-                        }
-                        // Update status immediately to NeedsReview so external tasks
-                        // don't remain stuck in InProgress until the no-session timeout.
-                        // The notify subscriber will send the channel notification with duration.
-                        if let Err(ue) = task_manager_for_spawn
-                            .update_task_status_with_duration(
-                                &ExternalId(task_id.clone()),
-                                Status::NeedsReview,
-                                Some(duration),
-                            )
-                            .await
-                        {
-                            tracing::error!(task_id, err = %ue, "update_task_status(NeedsReview) failed — task may be stuck");
-                        }
+                        .await
+                    {
+                        tracing::error!(task_id, err = %e, "update_task_status(NeedsReview) failed — task may be stuck");
+                    }
+                    // Review agent dispatch is handled by the event-driven subscriber.
+                } else {
+                    // done, blocked, or new (rate-limited): update status directly.
+                    let final_status = match display_status {
+                        "done" => Status::Done,
+                        "blocked" => Status::Blocked,
+                        _ => Status::New,
+                    };
+                    if let Err(e) = task_manager_for_spawn
+                        .update_task_status_with_duration(
+                            &ExternalId(task_id.clone()),
+                            final_status,
+                            Some(duration),
+                        )
+                        .await
+                    {
+                        tracing::warn!(task_id, ?e, "failed to update task status after completion");
                     }
                 }
             }
+            Err(e) => {
+                tracing::error!(task_id, ?e, "task runner failed");
+                let duration = dispatch_start.elapsed().as_secs_f64();
+                if e.downcast_ref::<NoProjectDir>().is_some() {
+                    // The run failed before any agent started, so nothing exists to review
+                    block_task_without_project(
+                        &task_manager_for_spawn,
+                        &store_for_spawn,
+                        &repo_owned,
+                        &task_id,
+                    )
+                    .await;
+                } else if is_internal_id(&task_id) {
+                    // Internal tasks have no GitHub issue to comment on.
+                    if let Err(ue) = task_manager_for_spawn
+                        .update_task_status_with_duration(
+                            &ExternalId(task_id.clone()),
+                            Status::NeedsReview,
+                            Some(duration),
+                        )
+                        .await
+                    {
+                        tracing::error!(task_id, err = %ue, "update_task_status(NeedsReview) failed — task may be stuck");
+                    }
+                } else {
+                    // Post comment (best-effort)
+                    if let Err(comment_err) = backend
+                        .post_comment(
+                            &ExternalId(task_id.clone()),
+                            &format!(
+                                "[{}] error: task runner failed: {e}{}",
+                                chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+                                engine::orch_footer()
+                            ),
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            task_id,
+                            ?comment_err,
+                            "failed to post error comment to GitHub"
+                        );
+                    }
+                    // Update status immediately to NeedsReview so external tasks
+                    // don't remain stuck in InProgress until the no-session timeout.
+                    // The notify subscriber will send the channel notification with duration.
+                    if let Err(ue) = task_manager_for_spawn
+                        .update_task_status_with_duration(
+                            &ExternalId(task_id.clone()),
+                            Status::NeedsReview,
+                            Some(duration),
+                        )
+                        .await
+                    {
+                        tracing::error!(task_id, err = %ue, "update_task_status(NeedsReview) failed — task may be stuck");
+                    }
+                }
+            }
+        }
 
-            // Unregister session from capture
-            capture.unregister_session(&repo_owned, &task_id_for_cleanup).await;
+        // Unregister session from capture
+        capture.unregister_session(&repo_owned, &task_id_for_cleanup).await;
 
-            // Release the semaphore permit
-            drop(permit);
-            // _dispatch_guard drops here, removing the key from the dispatching set.
-        }));
+        // Release the semaphore permit
+        drop(permit);
+        // _dispatch_guard drops here, removing the key from the dispatching set.
+    }));
+}
+
+/// Hand a routed task to another node: one command moves it to `in_progress` with the owner and
+/// the term, and that node's worker starts it
+async fn assign_elsewhere(task_manager: &TaskManager, task_id: &ExternalId, a: &Assignment) {
+    tracing::info!(task_id = %task_id.0, node = %a.node, term = a.term, "assigning task to node");
+    if let Err(e) = task_manager
+        .update_task_status_and_result(task_id, Status::InProgress, &a.fields())
+        .await
+    {
+        tracing::error!(task_id = %task_id.0, node = %a.node, err = %e, "failed to assign task");
     }
-    Ok(())
 }
 
 /// Block a task whose repo has no project directory. Nothing exists to review, so
@@ -684,8 +766,9 @@ pub(crate) async fn dispatch_routed_tasks_global(
         let runner = Arc::new(TaskRunner::new(repo.clone()).with_store(Arc::clone(store)));
 
         // Without a project directory the runner bails before any agent starts, so
-        // block now instead of taking a dispatch slot first
-        if let Err(e) = runner.resolve_project_dir().await
+        // block now instead of taking a dispatch slot first. In a cluster another node may host it
+        if store.node().is_none()
+            && let Err(e) = runner.resolve_project_dir().await
             && e.downcast_ref::<NoProjectDir>().is_some()
         {
             tracing::warn!(repo = %repo, count = tasks.len(), "global sweep: repo has no project directory, blocking its routed tasks");

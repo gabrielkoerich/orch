@@ -33,6 +33,7 @@ use crate::sys::cmd_cache;
 pub use config::{RouterConfig, parse_pool_entry};
 use llm::{LlmRouter, TIMEOUT_PREFIX};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
@@ -233,6 +234,9 @@ pub struct Router {
     pub(crate) router_pool: Vec<(String, String)>,
     /// Current round-robin index into router_pool
     pub(crate) pool_index: usize,
+    /// In a cluster, the agents an online host of the repo being routed can run. None routes to
+    /// any agent, as on one machine
+    pub(crate) host_agents: Option<HashSet<String>>,
 }
 
 impl Debug for Router {
@@ -247,6 +251,7 @@ impl Debug for Router {
             .field("review_rr_index", &self.review_rr_index)
             .field("router_pool", &self.router_pool)
             .field("pool_index", &self.pool_index)
+            .field("host_agents", &self.host_agents)
             .finish_non_exhaustive()
     }
 }
@@ -305,6 +310,7 @@ impl Router {
             review_rr_index: 0,
             router_pool,
             pool_index: 0,
+            host_agents: None,
         }
     }
 
@@ -334,6 +340,7 @@ impl Router {
             review_rr_index: 0,
             router_pool,
             pool_index: 0,
+            host_agents: None,
         }
     }
 
@@ -521,8 +528,22 @@ impl Router {
             .all(|comp| self.config.has_available_model_for_complexity(agent, comp))
     }
 
+    /// Restrict routing to the agents an online host of the next repo can run, see `host_agents`
+    pub fn set_host_agents(&mut self, agents: Option<HashSet<String>>) {
+        self.host_agents = agents;
+    }
+
     fn agent_is_routable(&self, agent: &str, complexity: &str) -> bool {
         if !self.is_agent_available(agent) {
+            return false;
+        }
+
+        if self
+            .host_agents
+            .as_ref()
+            .is_some_and(|a| !a.contains(agent))
+        {
+            tracing::debug!(agent, "agent skipped: no online host of the repo has it");
             return false;
         }
         if is_agent_in_cooldown(agent) {
