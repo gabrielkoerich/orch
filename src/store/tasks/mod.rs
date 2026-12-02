@@ -2,6 +2,7 @@
 pub(crate) mod apply;
 mod cli_ref;
 mod fields;
+mod owner;
 mod queries;
 mod runs;
 
@@ -35,10 +36,10 @@ pub(crate) const TASK_COLS: &str = "id, external_id, repo, origin, title, body, 
     memory, delegations, created_at, updated_at, \
      review_invocations, needs_review_refires, push_failures, auto_unblock_count, auto_unblock_last_at, \
      ci_recovery_count, auto_unblock_last_reason, no_code_reroutes, network_retries, no_code_last_agent, \
-     owner_node, timeout_retries";
+     owner_node, timeout_retries, owner_term";
 
 /// Number of columns in TASK_COLS (used for diagnostic verification).
-pub(crate) const TASK_COLS_COUNT: usize = 61;
+pub(crate) const TASK_COLS_COUNT: usize = 62;
 
 /// Explicit column list for `SELECT` queries on the `task_runs` table.
 const TASK_RUN_COLS: &str = "id, task_id, attempt, run_type, agent, model, command, prompt, env_vars, \
@@ -62,6 +63,7 @@ const ALLOWED_FIELDS: &[&str] = &[
     "worktree",
     "worktree_cleaned",
     "owner_node",
+    "owner_term",
     "summary",
     "last_error",
     "parent_id",
@@ -243,6 +245,9 @@ pub struct Task {
     /// The node that runs the task, None until one starts it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_node: Option<String>,
+    /// The leader's term when it assigned the task to `owner_node`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_term: Option<i64>,
     pub summary: String,
     pub last_error: String,
     pub parent_id: Option<i64>,
@@ -1019,6 +1024,7 @@ impl TaskStore {
             worktree: row.try_get("worktree").unwrap_or_default(),
             worktree_cleaned: row.try_get::<i32, _>("worktree_cleaned").unwrap_or(0) != 0,
             owner_node: row.try_get("owner_node").unwrap_or(None),
+            owner_term: row.try_get("owner_term").unwrap_or(None),
             summary: row.try_get("summary").unwrap_or_default(),
             last_error: row.try_get("last_error").unwrap_or_default(),
             parent_id: row.try_get("parent_id").unwrap_or(None),

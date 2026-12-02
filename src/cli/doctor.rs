@@ -1357,6 +1357,7 @@ mod tests {
             worktree: String::new(),
             worktree_cleaned: false,
             owner_node: None,
+            owner_term: None,
             summary: String::new(),
             last_error: String::new(),
             parent_id: None,

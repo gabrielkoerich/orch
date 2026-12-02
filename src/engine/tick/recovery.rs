@@ -160,6 +160,15 @@ impl InProgressStuck<'_> {
         session_task_id: &str,
         updated_at: &str,
     ) -> Option<StuckTaskTiming> {
+        // Another node runs it, so this node's tmux view says nothing about it
+        if self
+            .store
+            .runs_elsewhere_by_ref(repo, session_task_id)
+            .await
+        {
+            return None;
+        }
+
         let (since, task_config) = in_progress_stuck_clock(
             self.store,
             repo,
@@ -972,6 +981,11 @@ pub(crate) async fn tick_recover_stuck_tasks(
             );
             continue;
         };
+
+        // Another node runs the review, so this node's tmux view says nothing about it
+        if store.runs_elsewhere(task) {
+            continue;
+        }
 
         // The dispatch flow owns a task while it holds the guard
         if dispatching.contains_key(&format!("{repo}/{task_id}")) {

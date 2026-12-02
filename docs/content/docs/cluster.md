@@ -18,9 +18,11 @@ The design and its trade-offs are in `docs/specs/2026-10-26-multi-machine-cluste
 
 ## Not built yet
 
-- Assigning tasks to machines. In a cluster today only the leader dispatches agents. A learner or a follower tends its own sessions and nothing else. Keep the machine that runs your agents as a voter that can lead, and do not make it a learner yet.
-- Sending pull request writes from a non-leader to the leader: opening a pull request, reviews, check runs and pull request comments. A follower still sends them itself. Label changes and issue comments already reach the leader through the outbox, see [GitHub writes](#github-writes).
-- Recovery and shutdown limited to the tasks a machine owns.
+- Leases. A run on another machine is not recovered when that machine goes away: the task stays `in_progress` on it until it comes back, and the leader's stuck check skips it. Silence detection covers only the leader's own sessions.
+- Moving a task to another machine (`orch task move`).
+- Polling the projects other machines host. The leader syncs GitHub for the projects in its own config. A task for a project only another machine hosts gets there from the CLI or from a leader that also lists it.
+- Leader work that needs a checkout: the branch rebase before a review and before a merge, and `bash` jobs, still run on the leader.
+- Sending pull request writes from a non-leader to the leader: opening a pull request, reviews, check runs and pull request comments. A worker still sends them itself. Label changes and issue comments already reach the leader through the outbox, see [GitHub writes](#github-writes).
 - Live streaming to a channel of a session on another machine. Only the leader runs the channels, so `orch stream` output reaches Telegram or Discord for the leader's own sessions only.
 
 ## Requirements
@@ -35,9 +37,9 @@ The design and its trade-offs are in `docs/specs/2026-10-26-multi-machine-cluste
 |---|---|---|---|---|
 | Voter | yes | yes | yes | always on, token, agents, checkouts |
 | Witness | yes | no | no | always on, a few MB of disk. A small VPS or a home server works |
-| Learner | no | no | yes, once assignment lands | nothing extra, it can sleep |
+| Learner | no | no | yes | nothing extra, it can sleep |
 
-A decision needs a majority of voters, so voters must be machines that stay on. A machine that sleeps, like a laptop, should be a learner.
+A decision needs a majority of voters, so voters must be machines that stay on. A machine that sleeps, like a laptop, should be a learner. While it sleeps, the others keep routing and running every project they host, and only tasks for projects that machine alone hosts wait.
 
 ## How the leader is chosen
 
@@ -54,7 +56,7 @@ So to keep the leader on two always-on machines, make them the two voters that c
 | Machines | Setup | Failover |
 |---|---|---|
 | 1 | no `cluster` section | none, as before |
-| 2 | one voter and one learner | none. The learner adds capacity once assignment lands |
+| 2 | one voter and one learner | none. The learner adds capacity |
 | 2 + witness | two voters and a witness | either voter can fail |
 | 3 or more always on | three voters, the rest learners | one voter can fail. Five voters survive two |
 
@@ -137,11 +139,43 @@ node-c               100.64.0.3:7420        voter    0.110.0    needs upgrade to
 
 A witness shows as a voter. `VERSION` is `-` for a machine that did not answer. `orch nodes` prints the members of the cluster as this machine's service sees them, so the service must be running.
 
+## Where tasks run
+
+The leader decides which machine runs each task and each review. Every machine runs its own share.
+
+Each machine writes an entry to the node registry in the replicated state: its node name, the projects in its config, the agent CLIs its config lists and finds on `PATH`, `engine.max_parallel` and its version. It writes the entry on start, after a config reload and every 30 seconds. An entry older than 90 seconds marks the machine offline. The entry stays, so its projects stay known.
+
+When the leader dispatches a routed task, it picks a machine that:
+
+- is online and is not a witness,
+- has the task's project in its config,
+- has the agent the router picked,
+- runs fewer than `engine.max_parallel` tasks. Reviews count against their own `engine.max_parallel`.
+
+The machine with the most free slots wins, then the leader itself, then the lowest name. The leader writes `owner_node` and its Raft term with the move to `in_progress` (or `in_review` for a review), in one replicated write.
+
+Each machine checks the replicated state on every tick for runs assigned to it that it does not run yet, and starts them in tmux through the same runner as on one machine. It reports the result through Raft like any other write. A machine that already started a run from one term rejects an assignment from an older term: it moves the task back to `routed` (or `needs_review`) and the current leader assigns it again. Any status change clears the owner.
+
+The router only offers agents that an online machine with the project has. When no machine with the project is online, routing goes on, and the task stays `routed` with `waiting for a node with <owner/repo>` in its last error. It burns no attempt, and the next tick tries again. A review with no machine to run it stays in `needs_review`.
+
+The leader's stuck-task check and its restart and shutdown resets skip runs owned by another machine, because its tmux sessions say nothing about them. A task with no owner runs on the leader.
+
+`orch nodes` also lists each machine's state, the number of task and review runs it has, its projects and those runs. A project only one machine hosts has no failover and is marked `*`:
+
+```
+NODE                 STATE    RUNNING  PROJECTS
+node-a               online   1        owner/app, owner/site*
+  owner/app#42 in_progress
+node-b               online   0        owner/app
+node-c               witness  0
+* hosted on one node only, no failover
+```
+
 ## When a machine goes down
 
 | Failure | Effect |
 |---|---|
-| A learner stops | Nothing else changes |
+| A learner stops | Its runs wait for it. New tasks go to other machines with the project |
 | One voter stops | The others keep the majority. If it was the leader, another voter that can lead takes over |
 | The voters are split by the network | Only the side with a majority decides |
 | No majority | No new decisions. Running agents continue, and decisions resume when a majority is back |

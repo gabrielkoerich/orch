@@ -23,6 +23,7 @@ use crate::engine::tasks;
 use crate::engine::tasks::TaskManager;
 use crate::engine::tasks::dispatch_guard::DispatchGuard;
 use crate::engine::tasks::events::TaskEvent;
+use crate::engine::tick::assign::{self, Placement};
 use crate::engine::tick::repo_context::REPO_CONTEXT;
 use crate::github::http::GhHttp;
 use crate::store;
@@ -36,7 +37,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::time;
 
 enum ReviewOutcome {
@@ -84,6 +85,11 @@ pub fn spawn(
                     let enable_review =
                         config::get("workflow.enable_review_agent").map_or(true, |v| v != "false");
                     if !enable_review {
+                        continue;
+                    }
+
+                    // In a cluster only the leader starts a review, the sync sweep re-fires it there
+                    if !store.is_leader() {
                         continue;
                     }
 
@@ -256,6 +262,34 @@ pub fn spawn(
                         continue;
                     }
 
+                    // In a cluster the leader picks the node that runs the review
+                    let assignment = match assign::place(&store, &repo, None, TaskStatus::InReview)
+                        .await
+                    {
+                        Placement::Single => None,
+                        Placement::Here(a) => Some(a),
+                        Placement::There(a) => {
+                            tracing::info!(task_id, node = %a.node, term = a.term, "assigning review to node");
+                            if let Err(e) = task_manager
+                                .update_task_status_and_result(
+                                    &task.id,
+                                    Status::InReview,
+                                    &a.fields(),
+                                )
+                                .await
+                            {
+                                tracing::warn!(task_id, err = %e, "failed to assign the review");
+                            }
+                            continue;
+                        }
+                        Placement::Waiting => {
+                            // Waiting for a node is no failure, so it must not use up the refires
+                            tracing::info!(task_id, "no online node can review the task, it waits");
+                            reset_refires(&store, &repo, task_id).await;
+                            continue;
+                        }
+                    };
+
                     // Try to acquire a semaphore permit.
                     let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
                         tracing::debug!(
@@ -266,375 +300,40 @@ pub fn spawn(
                     };
 
                     // Transition to InReview — this IS the atomic guard against duplicates.
-                    if let Err(e) = task_manager
-                        .update_task_status(&task.id, Status::InReview)
-                        .await
-                    {
+                    let moved = match &assignment {
+                        None => {
+                            task_manager
+                                .update_task_status(&task.id, Status::InReview)
+                                .await
+                        }
+                        Some(a) => {
+                            task_manager
+                                .update_task_status_and_result(
+                                    &task.id,
+                                    Status::InReview,
+                                    &a.fields(),
+                                )
+                                .await
+                        }
+                    };
+                    if let Err(e) = moved {
                         tracing::warn!(task_id, err = %e, "failed to transition to InReview");
                         drop(permit);
                         continue;
                     }
 
-                    let backend_c = Arc::clone(&backend);
-                    let task_manager_c = Arc::clone(&task_manager);
-                    let tmux_c = Arc::clone(&tmux);
-                    let router_c = Arc::clone(&router);
-                    let store_c = Arc::clone(&store);
-                    let repo_s = repo.clone();
-                    tokio::spawn(REPO_CONTEXT.scope(repo_s.clone(), async move {
-                        let _dispatch_guard = dispatch_guard; // released on drop (normal or panic)
-                        let tid = task.id.0.clone();
-
-                        // Re-check agent routability inside the spawned task. A concurrent
-                        // review that ran between the outer dispatch check and now may have
-                        // set a cooldown — bail early rather than burning a review run
-                        // against a rate-limited agent.
-                        let pre_check_all_cooled = {
-                            let r = router_c.read().await;
-                            r.review_agents_all_cooled()
-                        };
-                        if pre_check_all_cooled {
-                            tracing::info!(
-                                task_id = tid,
-                                "all agents cooled at review spawn time — resetting to needs_review for sync to re-fire"
-                            );
-                            if let Err(e) = task_manager_c
-                                .update_task_status(
-                                    &ExternalId(tid.clone()),
-                                    Status::NeedsReview,
-                                )
-                                .await
-                            {
-                                tracing::error!(task_id = %tid, err = %e, "pre-check: update_task_status(NeedsReview) failed — task may be stuck in InReview");
-                            }
-                            drop(permit);
-                            return;
-                        }
-
-                        let outcome = match Box::pin(review_and_merge(
-                            &task,
-                            &backend_c,
-                            &tmux_c,
-                            &repo_s,
-                            &router_c,
-                            &task_manager_c,
-                            &store_c,
-                        ))
-                        .await
-                        {
-                            Ok(ReviewDecision::Blocked(reason)) => {
-                                tracing::error!(
-                                    task_id = tid,
-                                    reason,
-                                    "review gate blocked after repeated failures — marking task blocked"
-                                );
-                                ReviewOutcome::Block(format!(
-                                    "review gate blocked after repeated failures: {reason}"
-                                ))
-                            }
-                            Ok(ReviewDecision::Failed(reason)) => {
-                                classify_review_failure(
-                                    &store_c, &repo_s, &tid, &reason, "review agent",
-                                )
-                                .await
-                            }
-                            Err(e) => {
-                                let reason = format!("{e:#}");
-                                classify_review_failure(
-                                    &store_c, &repo_s, &tid, &reason, "review_and_merge",
-                                )
-                                .await
-                            }
-                            Ok(ReviewDecision::Approve { .. }) => {
-                                // On approval we clear transient failure counters
-                                // but preserve the `review_cycles` counter which
-                                // tracks how many times the PR has requested
-                                // changes and is used as a circuit-breaker.
-                                store::store_reset_failure_counters(
-                                    &Some(Arc::clone(&store_c)),
-                                    &repo_s,
-                                    &tid,
-                                )
-                                .await;
-                                // Also reset needs_review_refires so the sync backoff doesn't persist across a successful review
-                                if let Err(e) = store::store_set_result(
-                                    &Some(Arc::clone(&store_c)),
-                                    &repo_s,
-                                    &tid,
-                                    &[("needs_review_refires", serde_json::json!(0))],
-                                )
-                                .await
-                                {
-                                    tracing::warn!(task_id = %tid, err = %e, "failed to write needs_review_refires to store");
-                                }
-
-                                // Approval only means the code looks good, the merge is the
-                                // completion signal. review_open_prs merges Approved tasks and
-                                // moves them to Done
-                                ReviewOutcome::Approved
-                            }
-                            Ok(ReviewDecision::Rerouted) => {
-                                // Task was re-routed because there was no PR and no commits.
-                                // Do NOT reset failure counters — no_code_reroutes must accumulate
-                                // so the max_reroute_attempts safety limit can be reached.
-                                ReviewOutcome::Ok
-                            }
-                            Ok(ReviewDecision::Skipped) => {
-                                // Skipped indicates there's nothing to review (no PR etc.).
-                                // Clear transient failure counters but preserve review_cycles.
-                                store::store_reset_failure_counters(
-                                    &Some(Arc::clone(&store_c)),
-                                    &repo_s,
-                                    &tid,
-                                )
-                                .await;
-                                if let Err(e) = store::store_set_result(
-                                    &Some(Arc::clone(&store_c)),
-                                    &repo_s,
-                                    &tid,
-                                    &[("needs_review_refires", serde_json::json!(0))],
-                                )
-                                .await
-                                {
-                                    tracing::warn!(task_id = %tid, err = %e, "failed to write needs_review_refires to store");
-                                }
-                                ReviewOutcome::Ok
-                            }
-                            Ok(ReviewDecision::RequestChanges { .. }) => {
-                                // handle_review_changes already incremented review_cycles —
-                                // only reset transient per-attempt counters.
-                                store::store_reset_failure_counters(
-                                    &Some(Arc::clone(&store_c)),
-                                    &repo_s,
-                                    &tid,
-                                )
-                                .await;
-                                if let Err(e) = store::store_set_result(
-                                    &Some(Arc::clone(&store_c)),
-                                    &repo_s,
-                                    &tid,
-                                    &[("needs_review_refires", serde_json::json!(0))],
-                                )
-                                .await
-                                {
-                                    tracing::warn!(task_id = %tid, err = %e, "failed to write needs_review_refires to store");
-                                }
-                                ReviewOutcome::Ok
-                            }
-                        };
-                        // Freshness guard: re-fetch the task's current status before applying
-                        // any outcome transitions. A concurrent path (e.g. PR merge, manual
-                        // close, or another review cycle) may have already moved the task out
-                        // of `in_review`. If so, discard the stale outcome rather than
-                        // overwriting the newer state.
-                        //
-                        // IMPORTANT: Distinguish between DB errors and legitimate status changes.
-                        // A DB lookup failure should NOT be treated as "task moved out of in_review"
-                        // — we should retain the review outcome rather than discarding it on
-                        // transient errors.
-                        let fetched: Result<Option<(TaskStatus, Option<String>)>, anyhow::Error> = async {
-                            let id = match store_c.resolve_task_id(&repo_s, &tid).await {
-                                Ok(Some(id)) => id,
-                                Ok(None) => return Ok(None), // Task doesn't exist — treat as missing
-                                Err(e) => return Err(e),      // DB error — propagate, don't discard
-                            };
-                            let task = store_c.get(id).await?;
-                            Ok(Some((task.status, task.block_reason)))
-                        }
-                        .await;
-
-                        let (current_status, current_block_reason) = match fetched {
-                            Ok(Some((status, block_reason))) => (Some(status), block_reason),
-                            Ok(None) => {
-                                // Task doesn't exist in store — treat as not in_review
-                                (None, None)
-                            }
-                            Err(e) => {
-                                // DB error — log and keep the review outcome instead of discarding
-                                tracing::error!(
-                                    task_id = tid,
-                                    error = %e,
-                                    "review outcome retained — DB lookup failed, not treating as stale"
-                                );
-                                // Skip the stale outcome check and proceed with the outcome
-                                // by treating it as if the task is still InReview
-                                (Some(TaskStatus::InReview), None)
-                            }
-                        };
-
-                        if !matches!(current_status, Some(TaskStatus::InReview)) {
-                            let ci_blocked = matches!(
-                                current_status,
-                                Some(TaskStatus::Blocked)
-                            ) && current_block_reason
-                                .as_deref()
-                                .is_some_and(|r| r.contains("CI failure limit"));
-                            let expected = ci_blocked
-                                || matches!(
-                                    current_status,
-                                    Some(TaskStatus::Done | TaskStatus::Approved |
-TaskStatus::Routed | TaskStatus::New)
-                                );
-                            if expected {
-                                tracing::debug!(
-                                    task_id = tid,
-                                    current_status = current_status.as_ref().map_or("unknown", store_tasks::TaskStatus::as_str),
-                                    "review outcome discarded — task transitioned away from in_review (expected)"
-                                );
-                            } else {
-                                tracing::warn!(
-                                    task_id = tid,
-                                    current_status = current_status.as_ref().map_or("unknown", store_tasks::TaskStatus::as_str),
-                                    "review outcome discarded — task is no longer in_review (stale review agent result)"
-                                );
-                            }
-
-                            // Kill the orphaned review session
-                            let stale_session = tmux_c.session_name(&repo_s, &format!("{tid}-review"));
-                            if let Err(e) = tmux_c.kill_session(&stale_session).await {
-                                tracing::debug!(task_id = tid, error = %e, "failed to kill stale review session");
-                            }
-
-                            drop(permit);
-                            return;
-                        }
-
-                        match outcome {
-                            ReviewOutcome::Reset => {
-                                // Kill any stale tmux review session before resetting — the
-                                // session may still be alive if the agent hit a rate limit,
-                                // if two concurrent reviewers raced and the loser's spawn
-                                // failed with "duplicate session", or if review_and_merge
-                                // returned an error before reaching its own cleanup.
-                                // Killing a non-existent session is a harmless no-op.
-                                let stale_session =
-                                    tmux_c.session_name(&repo_s, &format!("{tid}-review"));
-                                tmux_c.kill_session(&stale_session).await.ok();
-                                // Backoff before re-queuing to prevent rapid spin
-                                // if the review agent keeps failing instantly.
-                                time::sleep(Duration::from_secs(10)).await;
-                                if let Err(e) = task_manager_c
-                                    .update_task_status(
-                                        &ExternalId(tid.clone()),
-                                        Status::NeedsReview,
-                                    )
-                                    .await
-                                {
-                                    tracing::error!(task_id = %tid, err = %e, "update_task_status(NeedsReview) failed — task may be stuck in InReview");
-                                }
-                            }
-                            ReviewOutcome::Reroute => {
-                                // Merge conflict or similar — route back to the
-                                // task agent so it can fix the issue.
-                                let stale_session =
-                                    tmux_c.session_name(&repo_s, &format!("{tid}-review"));
-                                tmux_c.kill_session(&stale_session).await.ok();
-                                tracing::info!(
-                                    task_id = tid,
-                                    "re-routing to task agent to resolve merge conflict"
-                                );
-                                if let Err(e) = task_manager_c
-                                    .update_task_status(
-                                        &ExternalId(tid.clone()),
-                                        Status::Routed,
-                                    )
-                                    .await
-                                {
-                                    tracing::error!(task_id = %tid, err = %e, "update_task_status(Routed) failed");
-                                }
-                            }
-                            ReviewOutcome::Approved | ReviewOutcome::RetryMerge => {
-                                // The review is over, so its session goes. The merge may have
-                                // landed already, or CI sent the task back, so only in_review moves
-                                let stale_session =
-                                    tmux_c.session_name(&repo_s, &format!("{tid}-review"));
-                                tmux_c.kill_session(&stale_session).await.ok();
-                                match task_manager_c
-                                    .update_task_status_if(
-                                        &ExternalId(tid.clone()),
-                                        Status::Approved,
-                                        Status::InReview,
-                                    )
-                                    .await
-                                {
-                                    Ok(true) => tracing::info!(
-                                        task_id = tid,
-                                        "approval received, task approved until the PR is merged"
-                                    ),
-                                    Ok(false) => tracing::debug!(
-                                        task_id = tid,
-                                        "approval received after the task left in_review"
-                                    ),
-                                    Err(e) => tracing::error!(
-                                        task_id = %tid,
-                                        err = %e,
-                                        "update_task_status_if(Approved) failed, task may be stuck in in_review"
-                                    ),
-                                }
-                            }
-                            ReviewOutcome::RateLimited => {
-                                // Kill stale tmux session — same as Reset.
-                                let stale_session =
-                                    tmux_c.session_name(&repo_s, &format!("{tid}-review"));
-                                tmux_c.kill_session(&stale_session).await.ok();
-
-                                // Compute wait duration: if any agent is available right now,
-                                // use a short backoff (30 s). If every agent is cooled, sleep
-                                // until the earliest cooldown expires so we don't spin.
-                                let wait_secs = {
-                                    let r = router_c.read().await;
-                                    if r.healthy_agent_count("review") > 0 {
-                                        30u64
-                                    } else {
-                                        let now = chrono::Utc::now().timestamp();
-                                        r.earliest_cooldown_until(Some("review"))
-                                            .map_or(AGENT_COOLDOWN_SECS as u64, |until| u64::try_from((until - now).max(1)).unwrap_or(1))
-                                    }
-                                };
-                                tracing::info!(
-                                    task_id = tid,
-                                    wait_secs,
-                                    "deferring review retry due to agent rate limit cooldown"
-                                );
-                                time::sleep(Duration::from_secs(wait_secs)).await;
-                                if let Err(e) = task_manager_c
-                                    .update_task_status(
-                                        &ExternalId(tid.clone()),
-                                        Status::NeedsReview,
-                                    )
-                                    .await
-                                {
-                                    tracing::error!(task_id = %tid, err = %e, "update_task_status(NeedsReview) failed after rate limit backoff — task may be stuck in InReview");
-                                }
-                            }
-                             ReviewOutcome::Block(reason) => {
-                                 // Persist block_reason BEFORE transitioning to Blocked to avoid
-                                 // a race where auto_unblock sees a blocked task without a reason
-                                 // and immediately unblocks it.
-                                 let fields = [
-                                     (
-                                         "block_reason",
-                                         serde_json::json!("review agent blocked — exceeded failure threshold"),
-                                     ),
-                                     ("last_error", serde_json::json!(reason)),
-                                 ];
-                                 if let Err(e) = task_manager_c
-                                     .update_task_status_and_result(
-                                         &ExternalId(tid.clone()),
-                                         Status::Blocked,
-                                         &fields,
-                                     )
-                                     .await
-                                 {
-                                     tracing::error!(task_id = %tid, err = %e, "update_task_status_and_result(Blocked) failed — task may be stuck in InReview");
-                                 }
-                             }
-                            ReviewOutcome::Ok => {}
-                        }
-
-                        drop(permit);
-                        // _dispatch_guard dropped here — releases the per-task lock.
-                    }));
+                    let run = ReviewRun {
+                        backend: Arc::clone(&backend),
+                        tmux: Arc::clone(&tmux),
+                        router: Arc::clone(&router),
+                        task_manager: Arc::clone(&task_manager),
+                        store: Arc::clone(&store),
+                        repo: repo.clone(),
+                    };
+                    tokio::spawn(
+                        REPO_CONTEXT
+                            .scope(repo.clone(), run_review(run, task, dispatch_guard, permit)),
+                    );
 
                     // Small delay between dispatches to allow cooldowns from
                     // early failures to propagate before subsequent reviews are
@@ -653,6 +352,346 @@ TaskStatus::Routed | TaskStatus::New)
             }
         }
     });
+}
+
+/// What a review run needs from the engine, on the leader and on a worker alike
+pub(crate) struct ReviewRun {
+    pub(crate) backend: Arc<dyn ExternalBackend>,
+    pub(crate) tmux: Arc<TmuxManager>,
+    pub(crate) router: Arc<RwLock<Router>>,
+    pub(crate) task_manager: Arc<TaskManager>,
+    pub(crate) store: Arc<TaskStore>,
+    pub(crate) repo: String,
+}
+
+/// Run the review of a task already in `in_review` and apply its outcome. The guard and the
+/// permit are held until then
+pub(crate) async fn run_review(
+    run: ReviewRun,
+    task: ExternalTask,
+    dispatch_guard: DispatchGuard,
+    permit: OwnedSemaphorePermit,
+) {
+    let ReviewRun {
+        backend: backend_c,
+        tmux: tmux_c,
+        router: router_c,
+        task_manager: task_manager_c,
+        store: store_c,
+        repo: repo_s,
+    } = run;
+    let _dispatch_guard = dispatch_guard; // released on drop (normal or panic)
+    let tid = task.id.0.clone();
+
+    // Re-check agent routability inside the spawned task. A concurrent
+    // review that ran between the outer dispatch check and now may have
+    // set a cooldown — bail early rather than burning a review run
+    // against a rate-limited agent.
+    let pre_check_all_cooled = {
+        let r = router_c.read().await;
+        r.review_agents_all_cooled()
+    };
+    if pre_check_all_cooled {
+        tracing::info!(
+            task_id = tid,
+            "all agents cooled at review spawn time — resetting to needs_review for sync to re-fire"
+        );
+        if let Err(e) = task_manager_c
+            .update_task_status(&ExternalId(tid.clone()), Status::NeedsReview)
+            .await
+        {
+            tracing::error!(task_id = %tid, err = %e, "pre-check: update_task_status(NeedsReview) failed — task may be stuck in InReview");
+        }
+        drop(permit);
+        return;
+    }
+
+    let outcome = match Box::pin(review_and_merge(
+        &task,
+        &backend_c,
+        &tmux_c,
+        &repo_s,
+        &router_c,
+        &task_manager_c,
+        &store_c,
+    ))
+    .await
+    {
+        Ok(ReviewDecision::Blocked(reason)) => {
+            tracing::error!(
+                task_id = tid,
+                reason,
+                "review gate blocked after repeated failures — marking task blocked"
+            );
+            ReviewOutcome::Block(format!(
+                "review gate blocked after repeated failures: {reason}"
+            ))
+        }
+        Ok(ReviewDecision::Failed(reason)) => {
+            classify_review_failure(&store_c, &repo_s, &tid, &reason, "review agent").await
+        }
+        Err(e) => {
+            let reason = format!("{e:#}");
+            classify_review_failure(&store_c, &repo_s, &tid, &reason, "review_and_merge").await
+        }
+        Ok(ReviewDecision::Approve { .. }) => {
+            // On approval we clear transient failure counters
+            // but preserve the `review_cycles` counter which
+            // tracks how many times the PR has requested
+            // changes and is used as a circuit-breaker.
+            store::store_reset_failure_counters(&Some(Arc::clone(&store_c)), &repo_s, &tid).await;
+            // Also reset needs_review_refires so the sync backoff doesn't persist across a successful review
+            if let Err(e) = store::store_set_result(
+                &Some(Arc::clone(&store_c)),
+                &repo_s,
+                &tid,
+                &[("needs_review_refires", serde_json::json!(0))],
+            )
+            .await
+            {
+                tracing::warn!(task_id = %tid, err = %e, "failed to write needs_review_refires to store");
+            }
+
+            // Approval only means the code looks good, the merge is the
+            // completion signal. review_open_prs merges Approved tasks and
+            // moves them to Done
+            ReviewOutcome::Approved
+        }
+        Ok(ReviewDecision::Rerouted) => {
+            // Task was re-routed because there was no PR and no commits.
+            // Do NOT reset failure counters — no_code_reroutes must accumulate
+            // so the max_reroute_attempts safety limit can be reached.
+            ReviewOutcome::Ok
+        }
+        Ok(ReviewDecision::Skipped) => {
+            // Skipped indicates there's nothing to review (no PR etc.).
+            // Clear transient failure counters but preserve review_cycles.
+            store::store_reset_failure_counters(&Some(Arc::clone(&store_c)), &repo_s, &tid).await;
+            if let Err(e) = store::store_set_result(
+                &Some(Arc::clone(&store_c)),
+                &repo_s,
+                &tid,
+                &[("needs_review_refires", serde_json::json!(0))],
+            )
+            .await
+            {
+                tracing::warn!(task_id = %tid, err = %e, "failed to write needs_review_refires to store");
+            }
+            ReviewOutcome::Ok
+        }
+        Ok(ReviewDecision::RequestChanges { .. }) => {
+            // handle_review_changes already incremented review_cycles —
+            // only reset transient per-attempt counters.
+            store::store_reset_failure_counters(&Some(Arc::clone(&store_c)), &repo_s, &tid).await;
+            if let Err(e) = store::store_set_result(
+                &Some(Arc::clone(&store_c)),
+                &repo_s,
+                &tid,
+                &[("needs_review_refires", serde_json::json!(0))],
+            )
+            .await
+            {
+                tracing::warn!(task_id = %tid, err = %e, "failed to write needs_review_refires to store");
+            }
+            ReviewOutcome::Ok
+        }
+    };
+    // Freshness guard: re-fetch the task's current status before applying
+    // any outcome transitions. A concurrent path (e.g. PR merge, manual
+    // close, or another review cycle) may have already moved the task out
+    // of `in_review`. If so, discard the stale outcome rather than
+    // overwriting the newer state.
+    //
+    // IMPORTANT: Distinguish between DB errors and legitimate status changes.
+    // A DB lookup failure should NOT be treated as "task moved out of in_review"
+    // — we should retain the review outcome rather than discarding it on
+    // transient errors.
+    let fetched: Result<Option<(TaskStatus, Option<String>)>, anyhow::Error> = async {
+        let id = match store_c.resolve_task_id(&repo_s, &tid).await {
+            Ok(Some(id)) => id,
+            Ok(None) => return Ok(None), // Task doesn't exist — treat as missing
+            Err(e) => return Err(e),     // DB error — propagate, don't discard
+        };
+        let task = store_c.get(id).await?;
+        Ok(Some((task.status, task.block_reason)))
+    }
+    .await;
+
+    let (current_status, current_block_reason) = match fetched {
+        Ok(Some((status, block_reason))) => (Some(status), block_reason),
+        Ok(None) => {
+            // Task doesn't exist in store — treat as not in_review
+            (None, None)
+        }
+        Err(e) => {
+            // DB error — log and keep the review outcome instead of discarding
+            tracing::error!(
+                task_id = tid,
+                error = %e,
+                "review outcome retained — DB lookup failed, not treating as stale"
+            );
+            // Skip the stale outcome check and proceed with the outcome
+            // by treating it as if the task is still InReview
+            (Some(TaskStatus::InReview), None)
+        }
+    };
+
+    if !matches!(current_status, Some(TaskStatus::InReview)) {
+        let ci_blocked = matches!(current_status, Some(TaskStatus::Blocked))
+            && current_block_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("CI failure limit"));
+        let expected = ci_blocked
+            || matches!(
+                current_status,
+                Some(
+                    TaskStatus::Done | TaskStatus::Approved | TaskStatus::Routed | TaskStatus::New
+                )
+            );
+        if expected {
+            tracing::debug!(
+                task_id = tid,
+                current_status = current_status
+                    .as_ref()
+                    .map_or("unknown", store_tasks::TaskStatus::as_str),
+                "review outcome discarded — task transitioned away from in_review (expected)"
+            );
+        } else {
+            tracing::warn!(
+                task_id = tid,
+                current_status = current_status
+                    .as_ref()
+                    .map_or("unknown", store_tasks::TaskStatus::as_str),
+                "review outcome discarded — task is no longer in_review (stale review agent result)"
+            );
+        }
+
+        // Kill the orphaned review session
+        let stale_session = tmux_c.session_name(&repo_s, &format!("{tid}-review"));
+        if let Err(e) = tmux_c.kill_session(&stale_session).await {
+            tracing::debug!(task_id = tid, error = %e, "failed to kill stale review session");
+        }
+
+        drop(permit);
+        return;
+    }
+
+    match outcome {
+        ReviewOutcome::Reset => {
+            // Kill any stale tmux review session before resetting — the
+            // session may still be alive if the agent hit a rate limit,
+            // if two concurrent reviewers raced and the loser's spawn
+            // failed with "duplicate session", or if review_and_merge
+            // returned an error before reaching its own cleanup.
+            // Killing a non-existent session is a harmless no-op.
+            let stale_session = tmux_c.session_name(&repo_s, &format!("{tid}-review"));
+            tmux_c.kill_session(&stale_session).await.ok();
+            // Backoff before re-queuing to prevent rapid spin
+            // if the review agent keeps failing instantly.
+            time::sleep(Duration::from_secs(10)).await;
+            if let Err(e) = task_manager_c
+                .update_task_status(&ExternalId(tid.clone()), Status::NeedsReview)
+                .await
+            {
+                tracing::error!(task_id = %tid, err = %e, "update_task_status(NeedsReview) failed — task may be stuck in InReview");
+            }
+        }
+        ReviewOutcome::Reroute => {
+            // Merge conflict or similar — route back to the
+            // task agent so it can fix the issue.
+            let stale_session = tmux_c.session_name(&repo_s, &format!("{tid}-review"));
+            tmux_c.kill_session(&stale_session).await.ok();
+            tracing::info!(
+                task_id = tid,
+                "re-routing to task agent to resolve merge conflict"
+            );
+            if let Err(e) = task_manager_c
+                .update_task_status(&ExternalId(tid.clone()), Status::Routed)
+                .await
+            {
+                tracing::error!(task_id = %tid, err = %e, "update_task_status(Routed) failed");
+            }
+        }
+        ReviewOutcome::Approved | ReviewOutcome::RetryMerge => {
+            // The review is over, so its session goes. The merge may have
+            // landed already, or CI sent the task back, so only in_review moves
+            let stale_session = tmux_c.session_name(&repo_s, &format!("{tid}-review"));
+            tmux_c.kill_session(&stale_session).await.ok();
+            match task_manager_c
+                .update_task_status_if(&ExternalId(tid.clone()), Status::Approved, Status::InReview)
+                .await
+            {
+                Ok(true) => tracing::info!(
+                    task_id = tid,
+                    "approval received, task approved until the PR is merged"
+                ),
+                Ok(false) => tracing::debug!(
+                    task_id = tid,
+                    "approval received after the task left in_review"
+                ),
+                Err(e) => tracing::error!(
+                    task_id = %tid,
+                    err = %e,
+                    "update_task_status_if(Approved) failed, task may be stuck in in_review"
+                ),
+            }
+        }
+        ReviewOutcome::RateLimited => {
+            // Kill stale tmux session — same as Reset.
+            let stale_session = tmux_c.session_name(&repo_s, &format!("{tid}-review"));
+            tmux_c.kill_session(&stale_session).await.ok();
+
+            // Compute wait duration: if any agent is available right now,
+            // use a short backoff (30 s). If every agent is cooled, sleep
+            // until the earliest cooldown expires so we don't spin.
+            let wait_secs = {
+                let r = router_c.read().await;
+                if r.healthy_agent_count("review") > 0 {
+                    30u64
+                } else {
+                    let now = chrono::Utc::now().timestamp();
+                    r.earliest_cooldown_until(Some("review"))
+                        .map_or(AGENT_COOLDOWN_SECS as u64, |until| {
+                            u64::try_from((until - now).max(1)).unwrap_or(1)
+                        })
+                }
+            };
+            tracing::info!(
+                task_id = tid,
+                wait_secs,
+                "deferring review retry due to agent rate limit cooldown"
+            );
+            time::sleep(Duration::from_secs(wait_secs)).await;
+            if let Err(e) = task_manager_c
+                .update_task_status(&ExternalId(tid.clone()), Status::NeedsReview)
+                .await
+            {
+                tracing::error!(task_id = %tid, err = %e, "update_task_status(NeedsReview) failed after rate limit backoff — task may be stuck in InReview");
+            }
+        }
+        ReviewOutcome::Block(reason) => {
+            // Persist block_reason BEFORE transitioning to Blocked to avoid
+            // a race where auto_unblock sees a blocked task without a reason
+            // and immediately unblocks it.
+            let fields = [
+                (
+                    "block_reason",
+                    serde_json::json!("review agent blocked — exceeded failure threshold"),
+                ),
+                ("last_error", serde_json::json!(reason)),
+            ];
+            if let Err(e) = task_manager_c
+                .update_task_status_and_result(&ExternalId(tid.clone()), Status::Blocked, &fields)
+                .await
+            {
+                tracing::error!(task_id = %tid, err = %e, "update_task_status_and_result(Blocked) failed — task may be stuck in InReview");
+            }
+        }
+        ReviewOutcome::Ok => {}
+    }
+
+    drop(permit);
+    // _dispatch_guard dropped here — releases the per-task lock.
 }
 
 /**
