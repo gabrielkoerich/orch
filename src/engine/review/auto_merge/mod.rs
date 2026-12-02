@@ -45,12 +45,15 @@ use crate::store::{
     opt_store_get_task, store_increment, store_reset_failure_counters, store_set_result,
 };
 use crate::sys::tmux::TmuxManager;
+#[cfg(test)]
+pub(crate) use rebase::rebase_on_host;
 use rebase::{
-    MergeFailureClass, WorktreeRebaseOutcome, attempt_worktree_rebase_and_force_push,
-    bring_branch_up_to_date, classify_merge_failure, handle_pr_rebase_recovery,
-    poll_mergeable_until,
+    MergeFailureClass, bring_branch_up_to_date, classify_merge_failure, handle_pr_rebase_recovery,
+    poll_mergeable_until, rebase_task_branch,
 };
-pub(crate) use rebase::{is_pr_behind, prepare_branch_for_review};
+pub(crate) use rebase::{
+    WorktreeRebaseOutcome, is_pr_behind, prepare_branch_for_review, rebase_here,
+};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
@@ -502,15 +505,8 @@ pub(crate) async fn auto_merge_pr(
                             "CI failed while PR is behind base branch — attempting automatic rebase recovery"
                         );
 
-                        let worktree_path =
-                            opt_store_get_task(&Some(Arc::clone(store)), repo, &task.id.0)
-                                .await
-                                .map(|t| t.worktree)
-                                .filter(|wt| !wt.is_empty());
-
-                        match attempt_worktree_rebase_and_force_push(&task.id.0, worktree_path)
-                            .await
-                        {
+                        let outcome = rebase_task_branch(store, repo, &task.id.0, pr_number).await;
+                        match outcome {
                             WorktreeRebaseOutcome::RebasedAndPushed => {
                                 if let Err(e) = store_set_result(
                                     &Some(Arc::clone(store)),
@@ -678,6 +674,14 @@ pub(crate) async fn auto_merge_pr(
                                     task_id = task.id.0,
                                     reason = %reason,
                                     "behind-branch fetch failed transiently, leaving the task in place"
+                                );
+                                return Ok(());
+                            }
+                            WorktreeRebaseOutcome::Waiting(reason) => {
+                                tracing::info!(
+                                    task_id = task.id.0,
+                                    reason = %reason,
+                                    "behind-branch rebase waits for a node with the repo"
                                 );
                                 return Ok(());
                             }

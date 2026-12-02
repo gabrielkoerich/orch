@@ -28,6 +28,7 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 // AtomicBool/Ordering removed — shutdown is now immediate (reset tasks + break)
 use super::channel_handler;
+use super::cluster_projects::Contents;
 use super::registry;
 use super::shutdown;
 use super::startup::{
@@ -44,9 +45,9 @@ use crate::channels::transport;
 use crate::cooldown as engine_cooldown;
 use crate::engine::tasks::events;
 use crate::engine::{
-    EngineConfig, EngineRef, ProjectEngine, RATE_LIMITED_UNTIL_KEY, format_rate_limited_until,
-    reset_orphaned_reviews, spawn_sync_pass, start_relay_client, subscribers, sync_project_engines,
-    tick,
+    EngineConfig, EngineRef, ProjectEngine, RATE_LIMITED_UNTIL_KEY, Shared,
+    format_rate_limited_until, hosted_repos, reset_orphaned_reviews, spawn_sync_pass,
+    start_relay_client, subscribers, sync_cluster_projects, sync_project_engines, tick,
 };
 use crate::github::app;
 use crate::security::secret_ref;
@@ -1285,6 +1286,18 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
 
     // When this node last wrote its registry entry. None writes it on the next tick
     let mut registry_written: Option<Instant> = None;
+    // Reads the `.orch.yml` of the projects other nodes host. None on one machine
+    let contents: Option<Arc<dyn Contents>> = if clustered {
+        match GhHttp::new() {
+            Ok(gh) => Some(Arc::new(gh)),
+            Err(e) => {
+                tracing::warn!(err = %e, "no GitHub client, the projects other nodes host keep the global settings");
+                None
+            }
+        }
+    } else {
+        None
+    };
     // When this node last renewed the leases on its runs
     let mut leases_renewed: Option<Instant> = None;
 
@@ -1295,7 +1308,23 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
 
                 if clustered && registry_written.is_none_or(|at| at.elapsed() >= cluster_registry::HEARTBEAT) {
                     registry_written = Some(Instant::now());
-                    registry::publish(&store, &active_repos, &router, config.max_parallel).await;
+                    registry::publish(&store, &hosted_repos(&project_engines), &router, config.max_parallel).await;
+                    sync_cluster_projects(
+                        &store,
+                        &mut project_engines,
+                        &mut active_repos,
+                        Shared {
+                            event_bus: &event_bus,
+                            tmux: &tmux,
+                            capture: &capture_for_tick,
+                            semaphore: &semaphore,
+                            review_semaphore: &review_semaphore,
+                            weight_tx: &weight_tx,
+                            router: &router,
+                            dispatching: &dispatching,
+                        },
+                        contents.as_ref(),
+                    ).await;
                 }
 
                 let lease = Lease::load();
@@ -1653,14 +1682,16 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                         &store,
                         &mut project_engines,
                         &mut active_repos,
-                        &event_bus,
-                        &tmux,
-                        &capture_for_tick,
-                        &semaphore,
-                        &review_semaphore,
-                        &weight_tx,
-                        &router,
-                        &dispatching,
+                        Shared {
+                            event_bus: &event_bus,
+                            tmux: &tmux,
+                            capture: &capture_for_tick,
+                            semaphore: &semaphore,
+                            review_semaphore: &review_semaphore,
+                            weight_tx: &weight_tx,
+                            router: &router,
+                            dispatching: &dispatching,
+                        },
                     ).await;
 
                     // The registry entry carries the projects, agents and slots, so write it now

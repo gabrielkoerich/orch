@@ -595,6 +595,7 @@ async fn startup_conflict_fixture(
     let engine = ProjectEngine {
         repo: "owner/repo".to_string(),
         project_dir: project_dir.clone(),
+        hosted: true,
         backend: Arc::clone(&backend),
         task_manager: Arc::new(TaskManager::with_store(
             backend,

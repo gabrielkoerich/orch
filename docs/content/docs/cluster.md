@@ -20,8 +20,6 @@ The design and its trade-offs are in `docs/specs/2026-10-26-multi-machine-cluste
 
 - Silence detection and the stuck timeout of a live session on another machine. The leader checks only its own sessions, and a run with a valid lease counts as alive.
 - Moving a task to another machine (`orch task move`).
-- Polling the projects other machines host. The leader syncs GitHub for the projects in its own config. A task for a project only another machine hosts gets there from the CLI or from a leader that also lists it.
-- Leader work that needs a checkout: the branch rebase before a review and before a merge, and `bash` jobs, still run on the leader.
 - Sending pull request writes from a non-leader to the leader: opening a pull request, reviews, check runs and pull request comments. A worker still sends them itself. Label changes and issue comments already reach the leader through the outbox, see [GitHub writes](#github-writes).
 - Live streaming to a channel of a session on another machine. Only the leader runs the channels, so `orch stream` output reaches Telegram or Discord for the leader's own sessions only.
 
@@ -29,15 +27,17 @@ The design and its trade-offs are in `docs/specs/2026-10-26-multi-machine-cluste
 
 - [Tailscale](https://tailscale.com) on every machine, with the `tailscale` CLI on `PATH`. Nodes find each other through `tailscale status`, and the cluster listens only on the machine's Tailscale address.
 - The same orch version on every machine, except during an upgrade. See [Upgrades](#upgrades).
-- On a machine that can lead: the GitHub token, the agent CLIs, the checkouts of your projects and the `channels` section, as on a single machine today.
+- On a machine that can lead: the GitHub token and the `channels` section. An agent CLI lets it route with the LLM, without one routing falls back to `router.fallback_executor`. It needs no checkout, see [Projects other machines host](#projects-other-machines-host).
+- On a machine that runs agents: the agent CLIs and a checkout of each project it should run, listed under `projects:` as on a single machine.
 
 ## Roles
 
 | Role | Votes | Can lead | Runs agents | Needs |
 |---|---|---|---|---|
-| Voter | yes | yes | yes | always on, token, agents, checkouts |
+| Voter | yes | yes | yes, for the projects it hosts | always on, token. Agents and checkouts for the projects it runs |
+| Coordinator | yes | yes | no | a voter with no project in its config. Always on, token |
 | Witness | yes | no | no | always on, a few MB of disk. A small VPS or a home server works |
-| Learner | no | no | yes | nothing extra, it can sleep |
+| Learner | no | no | yes, for the projects it hosts | nothing extra, it can sleep |
 
 A decision needs a majority of voters, so voters must be machines that stay on. A machine that sleeps, like a laptop, should be a learner. While it sleeps, the others keep routing and running every project they host, and only tasks for projects that machine alone hosts wait.
 
@@ -161,6 +161,29 @@ Each machine checks the replicated state on every tick for runs assigned to it t
 The router only offers agents that an online machine with the project has. When no machine with the project is online, routing goes on, and the task stays `routed` with `waiting for a node with <owner/repo>` in its last error. It burns no attempt, and the next tick tries again. A review with no machine to run it stays in `needs_review`.
 
 A task with no owner runs on the leader.
+
+## Projects other machines host
+
+The cluster's projects are every project in the node registry, offline machines included. The leader polls GitHub, ingests issues, routes, reviews and merges for all of them, whether or not it has a checkout. A machine that hosts no project can lead.
+
+For a project it does not host, the leader reads `.orch.yml` from the default branch through the GitHub contents API. It refreshes the file every 30 seconds while it leads, with the ETag of the last answer, so an unchanged file costs no rate limit. The copy is in `~/.orch/state/cluster/projects/<owner>/<repo>/`. A file that does not parse keeps the last good one. A leader that hosts the project reads its own checkout, as before. Without a `cluster` section orch makes no such call.
+
+Leader work that needs a checkout goes to a machine that hosts the project, the online one with the lowest name:
+
+| Work | Where it comes from |
+|---|---|
+| Rebase and force push of the PR branch | A branch behind or conflicting with its base before a review, a merge conflict, red CI on a branch that is behind |
+| Local `shipcheck run` | A review whose PR head has no CI run yet |
+| `bash` jobs | The job scheduler |
+
+The leader writes the request to the replicated state, the machine runs it in its checkout, writes the result back, and the leader goes on with it on a later pass. When no machine with the project is online, the work waits: the task shows `waiting for a node with <owner/repo>` in its last error, and a `bash` job shows it as its last status. No counter changes and no attempt is used. The next tick asks again.
+
+Costs:
+
+- A change to `.orch.yml` reaches the cluster once it is merged to the default branch, for a leader that does not host the project.
+- The leader reads only `.orch.yml`. A job with a `task.prompt` file or in `prompts/jobs/` runs only while a machine that hosts the project leads.
+- A project hosted on one machine has no failover for its agent runs, its rebases and its `bash` jobs.
+- The task worktree is on the machine that ran the task. With two machines hosting a project, a rebase can go to the one without it. That machine reports it, and the leader merges the base in on GitHub or routes the task back to its agent, as on one machine.
 
 ## Leases
 

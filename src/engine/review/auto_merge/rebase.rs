@@ -1,6 +1,9 @@
 //! Bringing a PR branch up to date and recovering a failed rebase
 
+use crate::engine::chore::{self, Ask, Outcome, Request};
 use crate::engine::review::approval;
+use crate::engine::tick::assign;
+use serde::{Deserialize, Serialize};
 
 use super::MAX_MERGE_CONFLICT_RETRIES;
 use crate::backends::{ExternalTask, Status};
@@ -27,8 +30,8 @@ pub(super) fn is_ssh_agent_fetch_failure(stderr: &str) -> bool {
         || lower.contains("communication with agent failed")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum WorktreeRebaseOutcome {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum WorktreeRebaseOutcome {
     RebasedAndPushed,
     RebaseConflict(String),
     PushFailed(String),
@@ -36,6 +39,8 @@ pub(super) enum WorktreeRebaseOutcome {
     /// Fetch timed out, GitHub was unreachable, or a ref lock blocked the fetch
     Transient(String),
     Unavailable(String),
+    /// A node that hosts the repo runs the rebase, or none is online. The next pass asks again
+    Waiting(String),
 }
 
 fn is_transient_fetch_failure(stderr: &str) -> bool {
@@ -107,15 +112,34 @@ pub(super) async fn bring_branch_up_to_date(
     store: &Arc<TaskStore>,
 ) {
     let task_id = task.id.0.as_str();
-    let worktree = worktree_matching_pr(task_id, repo, pr_number, pr, store).await;
+    // A host carries the approval itself, since that needs the worktree
+    let elsewhere = rebase_on_host(store, repo, task_id, pr_number, true).await;
+    let here = elsewhere.is_none();
+    let outcome = if let Some(outcome) = elsewhere {
+        outcome
+    } else {
+        let worktree = worktree_matching_pr(task_id, repo, pr_number, pr, store).await;
+        attempt_worktree_rebase_and_force_push(task_id, worktree).await
+    };
 
-    match attempt_worktree_rebase_and_force_push(task_id, worktree.clone()).await {
+    match outcome {
         WorktreeRebaseOutcome::RebasedAndPushed => {
-            approval::carry_approval_after_rebase(store, gh, repo, task_id, pr, pr_number).await;
+            if here {
+                approval::carry_approval_after_rebase(store, gh, repo, task_id, pr, pr_number)
+                    .await;
+            }
             tracing::info!(
                 task_id,
                 pr_number,
                 "rebased the branch onto its base, checks run again"
+            );
+        }
+        WorktreeRebaseOutcome::Waiting(reason) => {
+            tracing::info!(
+                task_id,
+                pr_number,
+                reason,
+                "the rebase waits for a node with the repo"
             );
         }
         outcome => {
@@ -188,8 +212,14 @@ pub(crate) async fn prepare_branch_for_review(
         return false;
     }
 
-    let worktree = worktree_matching_pr(task_id, repo, pr_number, &pr, store).await;
-    let context = match attempt_worktree_rebase_and_force_push(task_id, worktree).await {
+    let outcome =
+        if let Some(outcome) = rebase_on_host(store, repo, task_id, pr_number, false).await {
+            outcome
+        } else {
+            let worktree = worktree_matching_pr(task_id, repo, pr_number, &pr, store).await;
+            attempt_worktree_rebase_and_force_push(task_id, worktree).await
+        };
+    let context = match outcome {
         WorktreeRebaseOutcome::RebasedAndPushed => {
             tracing::info!(
                 task_id,
@@ -205,6 +235,10 @@ pub(crate) async fn prepare_branch_for_review(
                 reason = %reason,
                 "transient fetch failure before review, waiting for the next tick"
             );
+            return false;
+        }
+        WorktreeRebaseOutcome::Waiting(reason) => {
+            tracing::info!(task_id, pr_number, reason = %reason, "the rebase before review waits");
             return false;
         }
         WorktreeRebaseOutcome::RebaseConflict(_) => {
@@ -251,6 +285,82 @@ pub(crate) async fn prepare_branch_for_review(
         tracing::error!(task_id, err = %e, "failed to route back a task that conflicts with its base");
     }
     false
+}
+
+/**
+ * The rebase on a node that hosts the repo, when this node does not. None runs it here: one
+ * machine, or a leader that hosts the repo. A wait for a host shows on the task and changes no
+ * counter. `carry` carries the approval to the rebased head on that node
+ **/
+pub(crate) async fn rebase_on_host(
+    store: &Arc<TaskStore>,
+    repo: &str,
+    task_id: &str,
+    pr_number: u64,
+    carry: bool,
+) -> Option<WorktreeRebaseOutcome> {
+    let request = Request::Rebase {
+        task_id: task_id.to_string(),
+        pr_number,
+        carry,
+    };
+    match chore::ask(store, repo, request).await {
+        Ask::Here => None,
+        Ask::Done(Outcome::Rebase { outcome }) => Some(outcome),
+        Ask::Done(other) => Some(WorktreeRebaseOutcome::Unavailable(format!(
+            "a rebase row came back with {other:?}"
+        ))),
+        Ask::Pending(node) => Some(WorktreeRebaseOutcome::Waiting(format!(
+            "the rebase runs on {node}"
+        ))),
+        Ask::Waiting => {
+            assign::note_waiting(store, repo, task_id).await;
+            Some(WorktreeRebaseOutcome::Waiting(chore::waiting_note(repo)))
+        }
+    }
+}
+
+/// Rebase the task worktree as stored, here or on a node that hosts the repo
+pub(super) async fn rebase_task_branch(
+    store: &Arc<TaskStore>,
+    repo: &str,
+    task_id: &str,
+    pr_number: u64,
+) -> WorktreeRebaseOutcome {
+    if let Some(outcome) = rebase_on_host(store, repo, task_id, pr_number, false).await {
+        return outcome;
+    }
+
+    let worktree_path = opt_store_get_task(&Some(Arc::clone(store)), repo, task_id)
+        .await
+        .map(|t| t.worktree)
+        .filter(|wt| !wt.is_empty());
+    attempt_worktree_rebase_and_force_push(task_id, worktree_path).await
+}
+
+/// The rebase a leader handed to this node, which hosts the repo
+pub(crate) async fn rebase_here(
+    store: &Arc<TaskStore>,
+    repo: &str,
+    task_id: &str,
+    pr_number: u64,
+    carry: bool,
+) -> WorktreeRebaseOutcome {
+    let gh = match GhHttp::new() {
+        Ok(gh) => gh,
+        Err(e) => return WorktreeRebaseOutcome::Transient(format!("no GitHub client: {e}")),
+    };
+    let pr = match gh.get_pr(repo, pr_number).await {
+        Ok(pr) => pr,
+        Err(e) => return WorktreeRebaseOutcome::Transient(format!("cannot read the PR: {e}")),
+    };
+    let worktree = worktree_matching_pr(task_id, repo, pr_number, &pr, store).await;
+    let outcome = attempt_worktree_rebase_and_force_push(task_id, worktree).await;
+    if carry && outcome == WorktreeRebaseOutcome::RebasedAndPushed {
+        approval::carry_approval_after_rebase(store, &gh, repo, task_id, &pr, pr_number).await;
+    }
+
+    outcome
 }
 
 pub(crate) fn is_pr_behind(pr: &GitHubPullRequest) -> bool {
@@ -463,11 +573,7 @@ pub(super) async fn handle_pr_rebase_recovery(
         return Ok(());
     }
 
-    let worktree_path = opt_store_get_task(&Some(Arc::clone(store)), repo, &task.id.0)
-        .await
-        .map(|t| t.worktree)
-        .filter(|wt| !wt.is_empty());
-    let outcome = attempt_worktree_rebase_and_force_push(&task.id.0, worktree_path).await;
+    let outcome = rebase_task_branch(store, repo, &task.id.0, pr_number).await;
     apply_rebase_recovery_outcome(
         outcome,
         task,
@@ -651,6 +757,10 @@ pub(super) async fn apply_rebase_recovery_outcome(
                 reason = %reason,
                 "merge rebase fetch failed transiently, leaving the task in place"
             );
+            return Ok(());
+        }
+        WorktreeRebaseOutcome::Waiting(reason) => {
+            tracing::info!(task_id = task.id.0, reason = %reason, "the merge rebase waits");
             return Ok(());
         }
         WorktreeRebaseOutcome::Unavailable(reason) => {

@@ -13,6 +13,7 @@
 //! main event loop (`serve()`).
 
 pub mod agents;
+pub(crate) mod chore;
 pub mod ci;
 pub mod git;
 pub mod review;
@@ -28,6 +29,7 @@ use crate::backends::{ExternalBackend, ExternalId};
 use crate::channels::capture::CaptureService;
 use crate::config;
 use crate::engine::router::{Router, RouterConfig};
+use crate::engine::service::cluster_projects;
 /// Standard Orch attribution footer for issue bodies, PR bodies, and comments.
 ///
 /// Append to every user-visible string posted to GitHub so activity is
@@ -59,6 +61,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
+use tokio::fs;
 use tokio::sync::broadcast::Sender;
 use tokio::sync::{Notify, RwLock, Semaphore, mpsc};
 use tokio::task;
@@ -97,7 +100,10 @@ type EngineRef = (
 #[derive(Clone)]
 pub struct ProjectEngine {
     pub repo: String,
+    /// The checkout, or for a project only other nodes host the directory with its `.orch.yml`
     pub project_dir: PathBuf,
+    /// False for a project only other nodes of the cluster host
+    pub hosted: bool,
     pub backend: Arc<dyn ExternalBackend>,
     pub task_manager: Arc<TaskManager>,
     pub runner: Arc<runner::TaskRunner>,
@@ -109,6 +115,7 @@ impl Debug for ProjectEngine {
         f.debug_struct("ProjectEngine")
             .field("repo", &self.repo)
             .field("project_dir", &self.project_dir)
+            .field("hosted", &self.hosted)
             .finish_non_exhaustive()
     }
 }
@@ -670,6 +677,7 @@ async fn connect_project_engine(
     project_dir: PathBuf,
     store: Arc<TaskStore>,
     event_tx: Option<Sender<events::TaskEvent>>,
+    hosted: bool,
 ) -> anyhow::Result<ProjectEngine> {
     let backend: Arc<dyn ExternalBackend> = Arc::new(GitHubBackend::new(repo.clone())?);
     let backend = outbox::wrap(backend, &store, &repo);
@@ -697,6 +705,7 @@ async fn connect_project_engine(
     Ok(ProjectEngine {
         repo,
         project_dir,
+        hosted,
         backend,
         task_manager,
         runner,
@@ -730,27 +739,74 @@ fn diff_configured_projects(
     (added, removed)
 }
 
+/// The engine handles every project's subscribers share
+#[derive(Clone, Copy)]
+pub(crate) struct Shared<'a> {
+    pub(crate) event_bus: &'a events::EventBus,
+    pub(crate) tmux: &'a Arc<TmuxManager>,
+    pub(crate) capture: &'a Arc<CaptureService>,
+    pub(crate) semaphore: &'a Arc<Semaphore>,
+    pub(crate) review_semaphore: &'a Arc<Semaphore>,
+    pub(crate) weight_tx: &'a mpsc::Sender<WeightSignal>,
+    pub(crate) router: &'a Arc<RwLock<Router>>,
+    pub(crate) dispatching: &'a Arc<dashmap::DashMap<String, String>>,
+}
+
+/// Start the dispatch, review and unblock subscribers of a project added after startup
+fn spawn_project_subscribers(engine: &ProjectEngine, shared: Shared<'_>) {
+    subscribers::dispatch::spawn(
+        shared.event_bus.subscribe(),
+        Arc::clone(&engine.backend),
+        Arc::clone(shared.tmux),
+        Arc::clone(&engine.runner),
+        Arc::clone(shared.capture),
+        Arc::clone(shared.semaphore),
+        Arc::clone(&engine.task_manager),
+        shared.weight_tx.clone(),
+        Arc::clone(shared.router),
+        Arc::clone(shared.dispatching),
+        Arc::clone(&engine.store),
+        engine.repo.clone(),
+    );
+    subscribers::review::spawn(
+        shared.event_bus.subscribe(),
+        Arc::clone(&engine.backend),
+        Arc::clone(shared.tmux),
+        Arc::clone(shared.review_semaphore),
+        Arc::clone(&engine.task_manager),
+        Arc::clone(shared.router),
+        Arc::clone(shared.dispatching),
+        Arc::clone(&engine.store),
+        engine.repo.clone(),
+    );
+    subscribers::unblock::spawn(
+        shared.event_bus.subscribe(),
+        Arc::clone(&engine.backend),
+        Arc::clone(&engine.task_manager),
+        Arc::clone(&engine.store),
+        engine.repo.clone(),
+    );
+}
+
+/// The repos this node has a checkout of
+pub(crate) fn hosted_repos(project_engines: &[ProjectEngine]) -> HashSet<String> {
+    project_engines
+        .iter()
+        .filter(|e| e.hosted)
+        .map(|e| e.repo.clone())
+        .collect()
+}
+
 /// Pick up projects added to `projects:` since startup, and report the ones
 /// that were removed.
 ///
 /// A removed project keeps running until the next restart: its subscriber
 /// tasks and any agent it already dispatched outlive the config read
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a new project engine needs every shared engine handle"
-)]
 async fn sync_project_engines(
     store: &Arc<TaskStore>,
     project_engines: &mut Vec<ProjectEngine>,
     active_repos: &mut HashSet<String>,
-    event_bus: &events::EventBus,
-    tmux: &Arc<TmuxManager>,
-    capture: &Arc<CaptureService>,
-    semaphore: &Arc<Semaphore>,
-    review_semaphore: &Arc<Semaphore>,
-    weight_tx: &mpsc::Sender<WeightSignal>,
-    router: &Arc<RwLock<Router>>,
-    dispatching: &Arc<dashmap::DashMap<String, String>>,
+    shared: Shared<'_>,
 ) {
     let configured = match config::get_projects_with_paths() {
         Ok(p) if !p.is_empty() => p,
@@ -760,7 +816,7 @@ async fn sync_project_engines(
             return;
         }
     };
-    let (added, removed) = diff_configured_projects(&configured, active_repos);
+    let (added, removed) = diff_configured_projects(&configured, &hosted_repos(project_engines));
     for repo in removed {
         tracing::info!(
             repo = %repo,
@@ -770,11 +826,20 @@ async fn sync_project_engines(
 
     for (repo, project_dir) in added {
         config::watch(&project_dir.join(".orch.yml"));
+        // A project this node served for another node now has a checkout here
+        if let Some(engine) = project_engines.iter_mut().find(|e| e.repo == repo) {
+            engine.project_dir = project_dir;
+            engine.hosted = true;
+            tracing::info!(repo = %repo, "project added from config, now hosted here");
+            continue;
+        }
+
         let engine = match connect_project_engine(
             repo.clone(),
             project_dir,
             Arc::clone(store),
-            Some(event_bus.sender()),
+            Some(shared.event_bus.sender()),
+            true,
         )
         .await
         {
@@ -791,42 +856,82 @@ async fn sync_project_engines(
             }
         };
 
-        subscribers::dispatch::spawn(
-            event_bus.subscribe(),
-            Arc::clone(&engine.backend),
-            Arc::clone(tmux),
-            Arc::clone(&engine.runner),
-            Arc::clone(capture),
-            Arc::clone(semaphore),
-            Arc::clone(&engine.task_manager),
-            weight_tx.clone(),
-            Arc::clone(router),
-            Arc::clone(dispatching),
-            Arc::clone(&engine.store),
-            engine.repo.clone(),
-        );
-        subscribers::review::spawn(
-            event_bus.subscribe(),
-            Arc::clone(&engine.backend),
-            Arc::clone(tmux),
-            Arc::clone(review_semaphore),
-            Arc::clone(&engine.task_manager),
-            Arc::clone(router),
-            Arc::clone(dispatching),
-            Arc::clone(&engine.store),
-            engine.repo.clone(),
-        );
-        subscribers::unblock::spawn(
-            event_bus.subscribe(),
-            Arc::clone(&engine.backend),
-            Arc::clone(&engine.task_manager),
-            Arc::clone(&engine.store),
-            engine.repo.clone(),
-        );
-
+        spawn_project_subscribers(&engine, shared);
         active_repos.insert(repo.clone());
         project_engines.push(engine);
         tracing::info!(repo = %repo, "project added from config, now syncing");
+    }
+}
+
+/**
+ * Serve the projects other nodes of the cluster host and this node does not, offline nodes
+ * included, so the leader polls, ingests and routes for every project. Their `.orch.yml` comes from
+ * the default branch, refreshed in the background while this node leads. Nothing on one machine
+ **/
+pub(crate) async fn sync_cluster_projects(
+    store: &Arc<TaskStore>,
+    project_engines: &mut Vec<ProjectEngine>,
+    active_repos: &mut HashSet<String>,
+    shared: Shared<'_>,
+    contents: Option<&Arc<dyn cluster_projects::Contents>>,
+) {
+    // A witness never leads and runs nothing, so it serves no project
+    if config::get_global("cluster.witness").is_ok_and(|w| w == "true") {
+        return;
+    }
+
+    let remote = cluster_projects::remote_projects(store, &hosted_repos(project_engines)).await;
+    if remote.is_empty() {
+        return;
+    }
+
+    let mut dirs = Vec::with_capacity(remote.len());
+    for repo in &remote {
+        match cluster_projects::config_dir(repo) {
+            Ok(dir) => dirs.push((repo.clone(), dir)),
+            Err(e) => tracing::warn!(repo = %repo, err = %e, "skipping a cluster project"),
+        }
+    }
+
+    if store.is_leader()
+        && let Some(contents) = contents
+    {
+        let contents = Arc::clone(contents);
+        let refresh = dirs.clone();
+        tokio::spawn(async move {
+            cluster_projects::refresh_all(contents.as_ref(), &refresh).await;
+        });
+    }
+
+    for (repo, dir) in dirs {
+        if active_repos.contains(&repo) {
+            continue;
+        }
+
+        if let Err(e) = fs::create_dir_all(&dir).await {
+            tracing::warn!(repo = %repo, err = %e, "cannot create the directory for a cluster project's config");
+            continue;
+        }
+
+        let engine = match connect_project_engine(
+            repo.clone(),
+            dir,
+            Arc::clone(store),
+            Some(shared.event_bus.sender()),
+            false,
+        )
+        .await
+        {
+            Ok(engine) => engine,
+            Err(e) => {
+                tracing::warn!(repo = %repo, err = %e, "cannot serve a project another node hosts");
+                continue;
+            }
+        };
+        spawn_project_subscribers(&engine, shared);
+        active_repos.insert(repo.clone());
+        project_engines.push(engine);
+        tracing::info!(repo = %repo, "serving a project another node hosts");
     }
 }
 

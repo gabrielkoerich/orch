@@ -1,5 +1,6 @@
 //! Reacts to NeedsReview events — spawns review agent immediately.
 
+use crate::engine::chore;
 use crate::engine::ci;
 
 use crate::backends::{ExternalBackend, ExternalId, ExternalTask, Status};
@@ -768,21 +769,25 @@ async fn ci_allows_review(
         }
         Ok(CiGate::Wait) => "CI still running on the PR head, review waits",
         // The reviewer runs shipcheck when no check ran, so orch runs it first, outside the review's limit
-        Ok(CiGate::NotStarted { waited_out }) => match local_ci_worktree(repo, worktree).await {
-            Some(wt) => match shipcheck::prerun(&wt).await {
-                Prerun::Ready => return true,
-                Prerun::Running => "shipcheck running on the PR head, review waits",
-            },
-            None if waited_out => {
-                tracing::warn!(
-                    task_id,
-                    pr_number,
-                    "no CI ran on the PR head, starting the review anyway"
-                );
-                return true;
+        Ok(CiGate::NotStarted { waited_out }) => {
+            match local_shipcheck(store, repo, task_id, worktree).await {
+                LocalShipcheck::Ready => return true,
+                LocalShipcheck::Running => "shipcheck running on the PR head, review waits",
+                LocalShipcheck::Elsewhere => {
+                    "shipcheck asked of a node with the repo, review waits"
+                }
+                LocalShipcheck::Waiting => "waiting for a node with the repo to run shipcheck",
+                LocalShipcheck::None if waited_out => {
+                    tracing::warn!(
+                        task_id,
+                        pr_number,
+                        "no CI ran on the PR head, starting the review anyway"
+                    );
+                    return true;
+                }
+                LocalShipcheck::None => "no CI started on the PR head yet, review waits",
             }
-            None => "no CI started on the PR head yet, review waits",
-        },
+        }
     };
 
     tracing::info!(task_id, pr_number, "{hold}");
@@ -870,8 +875,48 @@ async fn reset_refires(store: &Arc<TaskStore>, repo: &str, task_id: &str) {
     }
 }
 
+/// The local shipcheck run before a review, here or on a node that hosts the repo
+enum LocalShipcheck {
+    Ready,
+    Running,
+    /// A host was asked, its answer comes on a later pass
+    Elsewhere,
+    /// No online node hosts the repo
+    Waiting,
+    /// No worktree with shipcheck
+    None,
+}
+
+async fn local_shipcheck(
+    store: &Arc<TaskStore>,
+    repo: &str,
+    task_id: &str,
+    worktree: Option<PathBuf>,
+) -> LocalShipcheck {
+    let request = chore::Request::Shipcheck {
+        task_id: task_id.to_string(),
+    };
+    match chore::ask(store, repo, request).await {
+        chore::Ask::Here => match local_ci_worktree(repo, worktree).await {
+            Some(wt) => match shipcheck::prerun(&wt).await {
+                Prerun::Ready => LocalShipcheck::Ready,
+                Prerun::Running => LocalShipcheck::Running,
+            },
+            None => LocalShipcheck::None,
+        },
+        chore::Ask::Done(chore::Outcome::Shipcheck { ready: true }) => LocalShipcheck::Ready,
+        chore::Ask::Done(chore::Outcome::Shipcheck { ready: false }) => LocalShipcheck::Running,
+        chore::Ask::Done(_) => LocalShipcheck::None,
+        chore::Ask::Pending(_) => LocalShipcheck::Elsewhere,
+        chore::Ask::Waiting => {
+            assign::note_waiting(store, repo, task_id).await;
+            LocalShipcheck::Waiting
+        }
+    }
+}
+
 /// The task worktree, when the reviewer there would run `shipcheck run`
-async fn local_ci_worktree(repo: &str, worktree: Option<PathBuf>) -> Option<PathBuf> {
+pub(crate) async fn local_ci_worktree(repo: &str, worktree: Option<PathBuf>) -> Option<PathBuf> {
     let wt = worktree?;
     let sandboxed = review::review_sandboxed(repo);
     let shipcheck = Shipcheck::detect(&wt)

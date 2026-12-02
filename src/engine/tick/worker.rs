@@ -11,6 +11,7 @@ use super::ProjectEngine;
 use super::dispatch::{Run, start_run};
 use crate::backends::Status;
 use crate::channels::capture::CaptureService;
+use crate::engine::chore::{self, Checkout, Execute};
 use crate::engine::router::{Router, get_route_result};
 use crate::engine::runner::WeightSignal;
 use crate::engine::subscribers::review::{ReviewRun, run_review};
@@ -35,9 +36,21 @@ pub(crate) struct Worker<'a> {
 
 /// Start every run assigned to this node that is not running yet. Does nothing on one machine
 pub(crate) async fn run_assigned(engines: &[ProjectEngine], worker: Worker<'_>) {
-    let Some(node) = engines.first().and_then(|e| e.store.node()).cloned() else {
+    let Some(store) = engines.first().map(|e| &e.store) else {
         return;
     };
+    let Some(node) = store.node().cloned() else {
+        return;
+    };
+    // Leader work that needs a checkout of a project this node hosts
+    let checkout: Arc<dyn Execute> = Arc::new(Checkout {
+        dirs: engines
+            .iter()
+            .filter(|e| e.hosted)
+            .map(|e| (e.repo.clone(), e.project_dir.clone()))
+            .collect(),
+    });
+    chore::run_assigned(store, &checkout).await;
     for engine in engines {
         REPO_CONTEXT
             .scope(engine.repo.clone(), async {

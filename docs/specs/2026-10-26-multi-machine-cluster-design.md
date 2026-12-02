@@ -155,12 +155,30 @@ The global `config.yml` lists local checkouts. Each project's settings are in it
 
 - On start and on config reload, each node writes `{node, projects, agents, max_parallel}` to the node registry. An offline node keeps its entry, marked offline, so its projects stay in the cluster.
 - The cluster's projects are the union of those lists. The leader polls only those.
-- The leader reads `.orch.yml` from the default branch through the GitHub contents API, with an ETag. A 304 response does not count against the rate limit. Every leader decides from the same commit, and a coordinator needs no clone. Rejected: bare clones in `~/.orch/projects/` on every node that can lead, which add a fetch loop per project on coordinators.
+- For a project it does not host, the leader reads `.orch.yml` from the default branch through the GitHub contents API, with an ETag. A 304 response does not count against the rate limit. A coordinator needs no clone. Rejected: bare clones in `~/.orch/projects/` on every node that can lead, which add a fetch loop per project on coordinators.
+- A leader that hosts a project keeps reading its local `.orch.yml`. Chosen because one machine and a cluster whose leader hosts every project then make no extra GitHub call and behave as before. Rejected: reading every project from GitHub, which gives every leader the same file but adds a call per project and a dependency on GitHub for a single machine. Cost: a leader whose checkout lags the default branch decides from its own copy until it pulls.
+- The file is kept in `~/.orch/state/cluster/projects/<owner>/<repo>/.orch.yml` with its ETag next to it, refreshed every 30 seconds while the node leads. The engine uses that directory as the project directory, so every setting lookup works unchanged. A file that does not parse keeps the last good one. Only `.orch.yml` is read: `prompts/jobs/*.md` and `task.prompt` files of such a project are not on the leader, and a job that needs one is reported invalid there.
 - A task goes only to a node that has its repo, has the agent the router picked, and has a free slot. The eligible agents are an input to routing (`src/engine/router/`), so the router does not pick an agent no host can run.
 - When no eligible node is online, the task stays `routed` and shows "waiting for a node with owner/repo". It does not burn attempts.
-- Leader work that needs a working tree, like the auto-merge rebase and force push (`attempt_worktree_rebase_and_force_push` in `src/engine/review/auto_merge/rebase.rs:297`) and `bash` jobs, is assigned to an eligible node like an agent run.
+- Leader work that needs a working tree goes to a node that hosts the project: the rebase and force push of a PR branch (`rebase_on_host` in `src/engine/review/auto_merge/rebase.rs`, used before a review, before a merge and after red CI on a branch that is behind), the local shipcheck run before a review, and `bash` jobs. The code is `src/engine/chore.rs`.
 
-A project hosted on one machine has no failover. `orch nodes` lists those projects. A later option is a per-node setting to clone any cluster project on demand, for nodes that have the toolchains.
+| Piece | How |
+|---|---|
+| Row | A replicated kv row `chore:<repo>#<kind>#<subject>` holding the node, the leader's term, the request and the outcome. No migration |
+| Placement | This node when it hosts the repo or has no registry entry yet. Otherwise the online, non-witness host with the lowest name, so every leader picks the same one |
+| Worker | Each tick a node starts the rows assigned to it that have no outcome, in the background, and writes the outcome into the row while the row is still its own |
+| Leader | Reads the outcome on a later pass and deletes the row, so it is used once. A row whose node went offline goes to another host. A row nobody collected for 24 hours is dropped |
+| Wait | With no online host, nothing is written. The task shows "waiting for a node with <repo>" and no counter changes. A `bash` job keeps its schedule, so the next tick tries again. No timer and no repo-wide marker |
+| Rebase | The host checks that the task worktree sits on the PR head, rebases, force pushes, and before a review or merge carries the approval to the new head, since that needs the worktree. A host without the worktree answers `Unavailable` and the leader falls back as on one machine |
+
+Rejected: a new Raft command per kind of work. A kv row reuses the replicated store as it is, and the work is rare.
+
+Costs:
+
+- The worktree lives on the node that ran the task, and the registry does not record which one. With two hosts of a project the rebase can go to the one without the worktree, which then falls back to GitHub's update-branch or routes the task back to its agent.
+- Each piece of delegated work costs three Raft writes. A shipcheck that runs for a while asks again on every pass until it reports a result.
+
+A project hosted on one machine has no failover, for its agent runs, its rebases or its `bash` jobs. `orch nodes` lists those projects. A later option is a per-node setting to clone any cluster project on demand, for nodes that have the toolchains.
 
 ## Progress records
 
