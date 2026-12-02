@@ -43,6 +43,7 @@ use crate::channels::notification;
 use crate::channels::notification::TaskNotification;
 use crate::channels::transport;
 use crate::cooldown as engine_cooldown;
+use crate::engine::service::redeliver;
 use crate::engine::service::schedule::{Reaction, SyncSchedule};
 use crate::engine::tasks::events;
 use crate::engine::{
@@ -1479,6 +1480,10 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                             &sync_in_progress,
                             if schedule.reconciling() { "reconcile" } else { "periodic" },
                         );
+                        // GitHub never retries a webhook the relay lost, so ask for it again
+                        if schedule.reconciling() && store.is_leader() {
+                            redeliver::spawn(&store);
+                        }
                         // Records sync *schedule* time (not completion). This prevents
                         // re-entering the sync branch every tick while one is in flight
                         schedule.ran(Instant::now());
