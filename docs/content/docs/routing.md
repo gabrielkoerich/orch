@@ -85,6 +85,16 @@ Outside the `agents:` list the agent's name is the process: in `model_map`, in a
 
 Only `claude` can be wrapped today. The codex, opencode and grok runners have their binary name fixed.
 
+Some models behind a Claude Code wrapper end their stream with no `result` line. For Claude itself a missing `result` line means the run was killed, so orch retries it. List an agent under `workflow.done_without_result` and orch reads such a stream as a finished run, with the last assistant text as the summary. The worktree check that follows every run still routes the task again when nothing changed.
+
+```yaml
+workflow:
+  done_without_result:
+    - kimi
+```
+
+The rejected alternative was to treat every stream with no `result` line as done, which would mark a killed Claude run as finished.
+
 ## Complexity-Based Model Selection
 
 The router assigns a `complexity` level (`simple`, `medium`, `complex`) which maps to agent-specific models:

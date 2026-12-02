@@ -44,6 +44,8 @@
 //! - "rate limit" / "429" — standard rate limiting
 //! - "context_length_exceeded" — context overflow
 
+mod no_result;
+
 use std::path::PathBuf;
 
 use tokio::process::Command;
@@ -62,13 +64,60 @@ use crate::engine::agents::parser;
 pub struct ClaudeRunner {
     /// The agent binary name, `claude` or a wrapper's
     binary: String,
+    /// Read a stream with no result line as a finished run, see [`no_result`]
+    done_without_result: bool,
 }
 
 impl ClaudeRunner {
     pub fn new(agent_name: &str) -> Self {
         Self {
             binary: agent_name.to_string(),
+            done_without_result: false,
         }
+    }
+
+    /// Set from `workflow.done_without_result`, for a wrapped model that writes no result line
+    #[must_use]
+    pub fn done_without_result(mut self, on: bool) -> Self {
+        self.done_without_result = on;
+        self
+    }
+
+    fn parse_strict(raw: &str) -> Result<ParsedResponse, AgentError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(AgentError::InvalidResponse { raw: String::new() });
+        }
+
+        // For NDJSON (--output-format stream-json): find the best result line and its
+        // token count. For single-line JSON (--output-format json), returns None.
+        if let Some((result_line, tokens)) = find_ndjson_result_line(trimmed) {
+            let result = Self::parse_envelope(result_line)?;
+            // If the envelope parse preserved meaningful tokens, use those.
+            // Otherwise, fall back to the tokens from find_ndjson_result_line
+            // (which selected the best result line by token count — issue #1387).
+            let input_tokens = result.input_tokens.or(tokens.map(|(i, _)| i));
+            let output_tokens = result.output_tokens.or(tokens.map(|(_, o)| o));
+            if input_tokens != result.input_tokens || output_tokens != result.output_tokens {
+                return Ok(ParsedResponse {
+                    input_tokens,
+                    output_tokens,
+                    ..result
+                });
+            }
+            return Ok(result);
+        }
+
+        // Fallback: treat the whole string as the envelope (e.g. pretty-printed JSON)
+        Self::parse_envelope(trimmed)
+    }
+
+    fn extract_strict(raw: &str) -> Result<String, AgentError> {
+        // Empty input: return empty string (not an error), matching historical behavior.
+        if raw.trim().is_empty() {
+            return Ok(String::new());
+        }
+        extract_stream_json_result_text(raw)
     }
 
     /// Parse the Claude `--output-format json` envelope.
@@ -359,11 +408,16 @@ impl AgentRunner for ClaudeRunner {
     }
 
     fn extract_text(&self, raw: &str) -> Result<String, super::AgentError> {
-        // Empty input: return empty string (not an error), matching historical behavior.
-        if raw.trim().is_empty() {
-            return Ok(String::new());
+        let strict = Self::extract_strict(raw);
+        if !self.done_without_result {
+            return strict;
         }
-        extract_stream_json_result_text(raw)
+        match strict {
+            Ok(text) if !text.is_empty() => Ok(text),
+            _ => no_result::last_assistant_text(raw).ok_or_else(|| AgentError::InvalidResponse {
+                raw: raw.chars().take(300).collect(),
+            }),
+        }
     }
 
     fn build_command(
@@ -466,32 +520,12 @@ impl AgentRunner for ClaudeRunner {
     }
 
     fn parse_response(&self, raw: &str) -> Result<ParsedResponse, AgentError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(AgentError::InvalidResponse { raw: String::new() });
-        }
-
-        // For NDJSON (--output-format stream-json): find the best result line and its
-        // token count. For single-line JSON (--output-format json), returns None.
-        if let Some((result_line, tokens)) = find_ndjson_result_line(trimmed) {
-            let result = Self::parse_envelope(result_line)?;
-            // If the envelope parse preserved meaningful tokens, use those.
-            // Otherwise, fall back to the tokens from find_ndjson_result_line
-            // (which selected the best result line by token count — issue #1387).
-            let input_tokens = result.input_tokens.or(tokens.map(|(i, _)| i));
-            let output_tokens = result.output_tokens.or(tokens.map(|(_, o)| o));
-            if input_tokens != result.input_tokens || output_tokens != result.output_tokens {
-                return Ok(ParsedResponse {
-                    input_tokens,
-                    output_tokens,
-                    ..result
-                });
+        match Self::parse_strict(raw) {
+            Err(_) if self.done_without_result && !raw.trim().is_empty() => {
+                Ok(no_result::response_from_stream(raw.trim()))
             }
-            return Ok(result);
+            parsed => parsed,
         }
-
-        // Fallback: treat the whole string as the envelope (e.g. pretty-printed JSON)
-        Self::parse_envelope(trimmed)
     }
 
     fn classify_error(&self, exit_code: i32, stdout: &str, stderr: &str) -> AgentError {

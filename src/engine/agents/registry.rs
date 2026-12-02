@@ -7,6 +7,7 @@ use super::claude::ClaudeRunner;
 use super::codex::CodexRunner;
 use super::grok::GrokRunner;
 use super::opencode::OpenCodeRunner;
+use crate::config;
 use crate::engine;
 use std::path::{Path, PathBuf};
 
@@ -106,7 +107,7 @@ impl AgentSpec {
 
     fn runner(&self, binary: &str) -> Box<dyn AgentRunner> {
         match self.cli {
-            Cli::Claude => Box::new(ClaudeRunner::new(binary)),
+            Cli::Claude => Box::new(claude_runner(binary)),
             Cli::Codex => Box::new(CodexRunner),
             Cli::OpenCode => Box::new(OpenCodeRunner::new()),
             Cli::Grok => Box::new(GrokRunner),
@@ -171,7 +172,15 @@ pub fn runner(name: &str) -> Box<dyn AgentRunner> {
         agent = name,
         "unknown agent, using claude-compatible runner"
     );
-    Box::new(ClaudeRunner::new(name))
+    Box::new(claude_runner(name))
+}
+
+/// The Claude Code runner for `binary`, lenient about a missing result line when the config
+/// lists the agent under `workflow.done_without_result`
+fn claude_runner(binary: &str) -> ClaudeRunner {
+    let lenient = config::get_list("workflow.done_without_result")
+        .is_ok_and(|agents| agents.iter().any(|agent| agent == binary));
+    ClaudeRunner::new(binary).done_without_result(lenient)
 }
 
 #[cfg(test)]

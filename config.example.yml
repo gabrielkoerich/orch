@@ -11,6 +11,10 @@ agents:
   # - claude:kimi  # the `kimi` script, driven as Claude Code
 
 workflow:
+  # Agents whose stream may end with no result line, read as a finished run.
+  # For a model behind a Claude Code wrapper that never writes the line.
+  # done_without_result:
+  #   - kimi
   # Task timeout in seconds (default and minimum: 1800).
   # timeout_seconds: 1800
   # Per-complexity overrides, floored at timeout_seconds. Simple tasks use timeout_seconds.
