@@ -11,41 +11,66 @@ use chrono::{DateTime, Utc};
 use cron::Schedule;
 use std::str::FromStr;
 
-/// Normalize day-of-week field: standard cron allows 0 for Sunday, but the
-/// `cron` crate only accepts 1-7 (1=Mon, 7=Sun). Replace standalone `0` with `7`.
-pub fn normalize_dow(expression: &str) -> String {
+/**
+ * Parse a 5-field expression or an alias. The `cron` crate takes seconds first and a year last,
+ * so the fields get `0` and `*` around them
+ **/
+pub fn schedule(expression: &str) -> anyhow::Result<Schedule> {
+    let expanded =
+        expand_alias(expression).with_context(|| format!("invalid cron alias: {expression}"))?;
+    let fields = cron_crate_dow(&expanded)
+        .with_context(|| format!("invalid cron expression: {expression}"))?;
+    Schedule::from_str(&format!("0 {fields} *"))
+        .with_context(|| format!("invalid cron expression: {expression}"))
+}
+
+/**
+ * Rewrite the day of week field for the `cron` crate, which counts Sunday to Saturday as 1 to 7.
+ * Crontab counts them 0 to 6 and also takes 7 as Sunday, so a number passed as written runs one
+ * day early. Names, `*` and `?` mean the same days in both and stay as they are. Text that is
+ * not 5 fields comes back unchanged
+ **/
+fn cron_crate_dow(expression: &str) -> anyhow::Result<String> {
     let fields: Vec<&str> = expression.split_whitespace().collect();
-    if fields.len() != 5 {
-        return expression.to_string();
+    let [minute, hour, dom, month, dow] = fields[..] else {
+        return Ok(expression.to_string());
+    };
+    let mut parts = Vec::new();
+    for part in dow.split(',') {
+        if !part.starts_with(|ch: char| ch.is_ascii_digit()) {
+            parts.push(part.to_string());
+            continue;
+        }
+        let days = crontab_days(part).with_context(|| format!("invalid day of week: {part}"))?;
+        parts.extend(days.iter().map(|day| (day + 1).to_string()));
     }
-    let dow = fields[4];
-    // Replace 0 with 7 in the DOW field, handling ranges/lists.
-    // Examples: "0" → "7", "0,3" → "7,3", "0-5" → "1-5,7" (split: Mon-Fri + Sunday)
-    // Ranges starting at 0 cannot be expressed as a single contiguous range in the
-    // cron crate (Sun=7 > Sat=6), so we split: "0-N" → "1-N,7".
-    let normalized_dow = dow
-        .split(',')
-        .map(|part| {
-            if part == "0" {
-                "7".to_string()
-            } else if let Some(rest) = part.strip_prefix("0-") {
-                if rest == "0" {
-                    // 0-0 means only Sunday — same as plain 0
-                    "7".to_string()
-                } else {
-                    // 0-N (N > 0): split into Mon-N plus Sunday
-                    format!("1-{rest},7")
-                }
-            } else {
-                part.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "{} {} {} {} {}",
-        fields[0], fields[1], fields[2], fields[3], normalized_dow
-    )
+    Ok(format!("{minute} {hour} {dom} {month} {}", parts.join(",")))
+}
+
+/// The days one numeric part names, as crontab numbers 0 to 6. `None` for a number over 7,
+/// a range that runs backwards or a step of 0
+fn crontab_days(part: &str) -> Option<Vec<u8>> {
+    let (range, step) = match part.split_once('/') {
+        Some((range, step)) => (range, Some(step.parse::<usize>().ok()?)),
+        None => (part, None),
+    };
+    let (lo, hi) = if let Some((lo, hi)) = range.split_once('-') {
+        (lo.parse::<u8>().ok()?, hi.parse::<u8>().ok()?)
+    } else {
+        let day = range.parse::<u8>().ok()?;
+        // `3/2` runs from day 3 to the end of the week
+        (day, if step.is_some() { day.max(6) } else { day })
+    };
+    if lo > hi || hi > 7 || step == Some(0) {
+        return None;
+    }
+    let mut days = Vec::new();
+    for day in (lo..=hi).step_by(step.unwrap_or(1)).map(|day| day % 7) {
+        if !days.contains(&day) {
+            days.push(day);
+        }
+    }
+    Some(days)
 }
 
 /// Expand cron alias strings (like `@hourly`, `@daily 9:30`) into standard
@@ -152,19 +177,7 @@ fn check_range(value: u8, field: &str, alias: &str, lo: u8, hi: u8) -> anyhow::R
 ///
 /// Returns `true` if the cron fired, `false` otherwise.
 pub fn check(expression: &str, since: Option<&str>) -> anyhow::Result<bool> {
-    // cron crate expects 7-field expressions (sec min hour dom mon dow year)
-    // We accept 5-field (min hour dom mon dow) and wrap with "0" seconds + "*" year.
-    //
-    // The cron crate uses 1-7 for DOW where 1=Mon and 7=Sun (ISO weekday
-    // ordering, with Sunday mapped to 7 instead of 0). Standard cron accepts
-    // 0-7 where both 0 and 7 mean Sunday. Normalize DOW=0 → DOW=7.
-    let expanded =
-        expand_alias(expression).with_context(|| format!("invalid cron alias: {expression}"))?;
-    let normalized = normalize_dow(&expanded);
-    let full_expr = format!("0 {normalized} *");
-
-    let schedule = Schedule::from_str(&full_expr)
-        .with_context(|| format!("invalid cron expression: {expression}"))?;
+    let schedule = schedule(expression)?;
 
     let now = Utc::now();
 
@@ -216,13 +229,10 @@ fn parse_timestamp(s: &str) -> anyhow::Result<DateTime<Utc>> {
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
-
     use super::*;
     use chrono::Datelike;
     use chrono::TimeZone;
     use chrono::Timelike;
-    use cron::Schedule;
 
     #[test]
     fn every_minute_matches_now() {
@@ -313,71 +323,69 @@ mod tests {
         assert!(result.is_ok(), "DOW range 0-4 should parse: {result:?}");
     }
 
-    #[test]
-    fn normalize_dow_range_zero_to_five_includes_sunday() {
-        // "0-5" must normalize to "1-5,7": Mon-Fri (1-5) + Sunday (7)
-        let normalized = normalize_dow("0 9 * * 0-5");
-        assert!(
-            normalized.ends_with("1-5,7"),
-            "Expected DOW field to be '1-5,7' but got: {normalized}"
-        );
+    /// The crontab day numbers `expression` runs on in one week, Sunday is 0
+    fn days_of(expression: &str) -> Vec<u32> {
+        // 2026-03-22 is a Sunday
+        let week =
+            Utc.with_ymd_and_hms(2026, 3, 22, 0, 0, 0).unwrap() - chrono::Duration::seconds(1);
+        let mut days: Vec<u32> = schedule(expression)
+            .unwrap()
+            .after(&week)
+            .take_while(|at| *at < week + chrono::Duration::days(7))
+            .map(|at| at.weekday().num_days_from_sunday())
+            .collect();
+        days.dedup();
+        days
     }
 
     #[test]
-    fn normalize_dow_range_zero_to_four_includes_sunday() {
-        // "0-4" must normalize to "1-4,7": Mon-Thu (1-4) + Sunday (7)
-        let normalized = normalize_dow("0 9 * * 0-4");
-        assert!(
-            normalized.ends_with("1-4,7"),
-            "Expected DOW field to be '1-4,7' but got: {normalized}"
-        );
+    fn each_day_of_week_number_runs_on_its_day() {
+        for number in 0..=7 {
+            assert_eq!(
+                days_of(&format!("0 9 * * {number}")),
+                [number % 7],
+                "day of week {number}"
+            );
+        }
     }
 
     #[test]
-    fn normalize_dow_range_zero_to_zero_only_sunday() {
-        // "0-0" means only Sunday; should normalize to "7" (not invalid "1-0,7")
-        let normalized = normalize_dow("0 9 * * 0-0");
-        assert!(
-            normalized.ends_with('7'),
-            "Expected DOW field to be '7' but got: {normalized}"
-        );
+    fn day_of_week_ranges_lists_and_names_run_on_their_days() {
+        for (dow, days) in [
+            ("1-5", vec![1, 2, 3, 4, 5]),
+            ("MON-FRI", vec![1, 2, 3, 4, 5]),
+            ("0-5", vec![0, 1, 2, 3, 4, 5]),
+            ("0-4", vec![0, 1, 2, 3, 4]),
+            ("5-7", vec![0, 5, 6]),
+            ("0-6", vec![0, 1, 2, 3, 4, 5, 6]),
+            ("0-7", vec![0, 1, 2, 3, 4, 5, 6]),
+            ("0-0", vec![0]),
+            ("0,3", vec![0, 3]),
+            ("SUN,3", vec![0, 3]),
+            ("1-5/2", vec![1, 3, 5]),
+            ("3/2", vec![3, 5]),
+            ("*/2", vec![0, 2, 4, 6]),
+            ("*", vec![0, 1, 2, 3, 4, 5, 6]),
+        ] {
+            assert_eq!(
+                days_of(&format!("0 9 * * {dow}")),
+                days,
+                "day of week {dow}"
+            );
+        }
+        assert_eq!(days_of("@weekly 1"), [1]);
+        assert_eq!(days_of("@weekly"), [0]);
     }
 
     #[test]
-    fn dow_range_zero_to_zero_parses() {
-        // "0-0" should be a valid cron expression meaning "only Sunday"
-        let result = check("0 9 * * 0-0", None);
-        assert!(result.is_ok(), "DOW range 0-0 should parse: {result:?}");
-    }
-
-    #[test]
-    fn dow_range_zero_to_six_includes_sunday() {
-        // "0-6" = every day; normalizes to "1-6,7"
-        let normalized = normalize_dow("0 9 * * 0-6");
-        assert!(
-            normalized.ends_with("1-6,7"),
-            "Expected DOW field to be '1-6,7' but got: {normalized}"
-        );
-        // Also verify it parses and fires (every day schedule always matches now)
-        let result = check("0 9 * * 0-6", None);
-        assert!(result.is_ok(), "DOW range 0-6 should parse: {result:?}");
-    }
-
-    #[test]
-    fn dow_range_zero_to_five_fires_on_sunday() {
-        // Normalize and build a 7-field expression, then check that a known Sunday
-        // appears in the schedule's upcoming occurrences.
-        let normalized = normalize_dow("0 9 * * 0-5");
-        let full_expr = format!("0 {normalized} *");
-        let schedule = Schedule::from_str(&full_expr).expect("should parse");
-
-        // Find the next 14 occurrences and verify at least one is a Sunday (weekday 0 in chrono).
-        let base = Utc.with_ymd_and_hms(2026, 3, 23, 0, 0, 0).unwrap(); // Monday
-        let has_sunday = schedule
-            .after(&base)
-            .take(14)
-            .any(|dt| dt.weekday() == chrono::Weekday::Sun);
-        assert!(has_sunday, "Schedule '0 9 * * 0-5' must fire on Sunday");
+    fn a_day_of_week_out_of_range_is_an_error() {
+        for dow in ["8", "0-8", "5-2", "1-5/0", "1-FRI", "3-"] {
+            let err = schedule(&format!("0 9 * * {dow}")).unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                format!("invalid cron expression: 0 9 * * {dow}: invalid day of week: {dow}")
+            );
+        }
     }
 
     // --- expand_alias tests ---
@@ -449,25 +457,12 @@ mod tests {
 
     #[test]
     fn expand_alias_check_integration_daily_9_30() {
-        // @daily 9:30 should produce a valid parseable cron expression
-        let expanded = expand_alias("@daily 9:30").unwrap();
-        let normalized = normalize_dow(&expanded);
-        let full = format!("0 {normalized} *");
-        assert!(
-            Schedule::from_str(&full).is_ok(),
-            "expanded '@daily 9:30' → '{expanded}' should parse"
-        );
+        assert!(schedule("@daily 9:30").is_ok());
     }
 
     #[test]
     fn expand_alias_check_integration_weekly_monday() {
-        let expanded = expand_alias("@weekly 1").unwrap();
-        let normalized = normalize_dow(&expanded);
-        let full = format!("0 {normalized} *");
-        assert!(
-            Schedule::from_str(&full).is_ok(),
-            "expanded '@weekly 1' → '{expanded}' should parse"
-        );
+        assert!(schedule("@weekly 1").is_ok());
     }
 
     // --- expand_alias error cases ---
