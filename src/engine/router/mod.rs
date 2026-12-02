@@ -26,6 +26,7 @@ use crate::cooldown::{
     cooldown_until, is_agent_degraded, is_agent_in_cooldown, is_model_in_cooldown,
     list_degraded_agents, record_agent_success, refresh_degraded_agents, sync_from_kv,
 };
+use crate::engine;
 use crate::engine::agents::opencode;
 use crate::store::WaitingOnDependency;
 use crate::store::{TaskStore, get_task_field_direct, store_log_activity};
@@ -316,6 +317,7 @@ impl Router {
 
     /// Create a router with default configuration loaded from files.
     pub fn from_config() -> Self {
+        engine::warn_invalid_agent_entries();
         Self::new(RouterConfig::from_config())
     }
 
@@ -440,6 +442,7 @@ impl Router {
     /// Async reload that uses async pool expansion to avoid blocking the runtime
     /// when discovering opencode free models.
     pub async fn reload_async(&mut self) {
+        engine::warn_invalid_agent_entries();
         let new_config = RouterConfig::from_config();
         let new_agents = Self::discover_agents(&new_config.agents);
         let new_pool = Self::expand_pool_async(&new_config).await;

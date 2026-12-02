@@ -43,15 +43,13 @@ graph TB
         CL["claude"]
         CO["codex"]
         OC["opencode"]
-        KI["kimi"]
-        MM["minimax"]
         GR["grok"]
     end
 
     subgraph "tmux Sessions"
         T1["orch-repo-42 (claude)"]
         T2["orch-repo-43 (codex)"]
-        T3["orch-repo-42-review (kimi)"]
+        T3["orch-repo-42-review (grok)"]
     end
 
     subgraph "Data"
@@ -91,7 +89,7 @@ graph TB
 
     T1 --> CL
     T2 --> CO
-    T3 --> KI
+    T3 --> GR
 
     SQLITE --> LOCAL_DB
     CONFIG_RS --> YAML

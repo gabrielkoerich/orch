@@ -917,6 +917,8 @@ impl NamedProfile {
 mod tests {
     use super::{MAX_ROUTER_TIMEOUT_SECS, RouterConfig};
     use crate::cooldown;
+    use crate::engine;
+    use crate::engine::agents::registry;
     use serial_test::serial;
     use std::collections::HashMap;
     use std::collections::HashSet;
@@ -1159,6 +1161,35 @@ mod tests {
 
         let config = RouterConfig::from_config();
         assert!((config.self_routing_penalty - 0.5).abs() < f64::EPSILON);
+    }
+
+    #[serial(cooldown_state)]
+    #[test]
+    fn wrapper_entries_and_done_without_result_are_read_from_the_config() {
+        let _lock = cwd_mutex().lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(".orch.yml"),
+            "agents:\n  - claude\n  - claude:kimi\n  - codex:mine\n  - kimi\n\
+             workflow:\n  done_without_result:\n    - kimi\n",
+        )
+        .unwrap();
+        let _guard = CurrentDirGuard::set(dir.path());
+
+        // The wrapper is known by its process name, once, and the invalid entry is dropped
+        assert_eq!(engine::configured_agents(), ["claude", "kimi"]);
+        assert_eq!(RouterConfig::from_config().agents, ["claude", "kimi"]);
+
+        let no_result =
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"done here"}]}}"#;
+        let kimi = registry::runner_from_config("kimi");
+        assert_eq!(kimi.name(), "kimi");
+        assert!(kimi.parse_response(no_result).is_ok());
+        assert!(
+            registry::runner_from_config("claude")
+                .parse_response(no_result)
+                .is_err()
+        );
     }
 
     #[serial(cooldown_state)]

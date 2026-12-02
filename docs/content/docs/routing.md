@@ -85,7 +85,11 @@ Outside the `agents:` list the agent's name is the process: in `model_map`, in a
 
 Only `claude` can be wrapped today. The codex, opencode and grok runners have their binary name fixed.
 
-Some models behind a Claude Code wrapper end their stream with no `result` line. For Claude itself a missing `result` line means the run was killed, so orch retries it. List an agent under `workflow.done_without_result` and orch reads such a stream as a finished run, with the last assistant text as the summary. The worktree check that follows every run still routes the task again when nothing changed.
+A process name is one word, with no `:`, `/` or space. orch skips an entry it cannot route to and logs the reason once when the router loads: `codex:mine` (not wrappable), `claude:codex` (a CLI orch knows, list it as `codex`), `claude:~/bin/kimi` (a path). A name listed twice counts once.
+
+The control chat removes every secret from the agent's environment but the agent's own login. For a wrapper that login is the variable named after its process, in capitals with `_API_KEY`: `claude:kimi` keeps `KIMI_API_KEY`. A wrapper that reads its key under another name must set it inside the script.
+
+Some models behind a Claude Code wrapper end their stream with no `result` line. orch already recovers most of those runs for every agent: it takes the JSON answer from the last assistant message, or reads plain text that clearly says the work is done. What is left is a stream whose last text is vague. For Claude that usually means the run was killed, so orch reports it as interrupted and retries. List an agent under `workflow.done_without_result` and orch reads that last case as a finished run too, with the last assistant text as the summary. The worktree check that follows every run still routes the task again when nothing changed.
 
 ```yaml
 workflow:
