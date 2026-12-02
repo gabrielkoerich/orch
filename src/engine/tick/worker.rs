@@ -19,7 +19,7 @@ use crate::engine::tasks;
 use crate::engine::tasks::dispatch_guard::DispatchGuard;
 use crate::engine::tick::repo_context::REPO_CONTEXT;
 use crate::store::cluster::Node;
-use crate::store::{Task, TaskStatus};
+use crate::store::{Task, TaskStatus, TaskStore};
 use crate::sys::tmux::TmuxManager;
 
 /// The engine state a worker pass needs
@@ -51,6 +51,7 @@ pub(crate) async fn run_assigned(engines: &[ProjectEngine], worker: Worker<'_>) 
             .collect(),
     });
     chore::run_assigned(store, &checkout).await;
+    end_moved_sessions(store, worker.tmux, &node).await;
     for engine in engines {
         REPO_CONTEXT
             .scope(engine.repo.clone(), async {
@@ -58,6 +59,42 @@ pub(crate) async fn run_assigned(engines: &[ProjectEngine], worker: Worker<'_>) 
                 start_reviews(engine, worker, &node).await;
             })
             .await;
+    }
+}
+
+/**
+ * Kill this node's sessions for the tasks `orch task move` gave to another node. The worktree and
+ * the local branch stay, they may hold commits that were never pushed. A node that was offline
+ * does this when it is back
+ **/
+pub(crate) async fn end_moved_sessions(store: &TaskStore, tmux: &TmuxManager, node: &Node) {
+    let ids = match store.moved_from(node.name()).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::warn!(err = %e, "failed to list the tasks that moved away");
+            return;
+        }
+    };
+    'ids: for id in ids {
+        if let Ok(task) = store.get(id).await {
+            let ext = tasks::store_task_to_external(&task);
+            for name in [ext.id.0.clone(), format!("{}-review", ext.id.0)] {
+                let session = tmux.session_name(&task.repo, &name);
+                if !tmux.session_exists(&session).await {
+                    continue;
+                }
+
+                tracing::info!(task_id = %ext.id.0, session, "the task moved to another node, killing its session here");
+                if let Err(e) = tmux.kill_session(&session).await {
+                    tracing::warn!(session, err = %e, "failed to kill the session of a moved task");
+                    continue 'ids;
+                }
+            }
+        }
+
+        if let Err(e) = store.clear_moved(id).await {
+            tracing::warn!(task_id = id, err = %e, "failed to clear the move");
+        }
     }
 }
 

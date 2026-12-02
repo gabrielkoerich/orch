@@ -1,7 +1,9 @@
+use super::owner::MOVED_PREFIX;
 use super::{
     ALLOWED_FIELDS, INCREMENTABLE_FIELDS, MemoryEntry, NewTask, Row, StoreRouteCmd, TaskStatus,
     UpsertExternalCmd, sanitize_activity_details, sql_value_for_task_field,
 };
+use crate::store::kv;
 use crate::store::{Command, Reply};
 use chrono::{DateTime, Duration, Utc};
 use sqlx::SqliteConnection;
@@ -223,6 +225,44 @@ pub(crate) async fn renew_leases(
     .await?
     .rows_affected();
     Ok(renewed)
+}
+
+/**
+ * Give the task to `node` in `routed`, with no term and no lease, so the leader dispatches it there.
+ * `from`, the node that held it, gets a `moved:<id>` row that tells it to end its session. False
+ * when the task is done or waiting
+ **/
+pub(crate) async fn move_to(
+    conn: &mut SqliteConnection,
+    now: &str,
+    id: i64,
+    node: &str,
+    from: Option<&str>,
+) -> anyhow::Result<bool> {
+    let prev = previous(conn, id).await?;
+    let moved = sqlx::query(
+        "UPDATE tasks SET status = 'routed', owner_node = ?, owner_term = NULL, lease_until = NULL,
+             block_reason = NULL, last_error = '', updated_at = ?
+         WHERE id = ? AND status NOT IN ('done', 'waiting')",
+    )
+    .bind(node)
+    .bind(now)
+    .bind(id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        > 0;
+    if !moved {
+        return Ok(false);
+    }
+
+    if let Some(from) = from {
+        kv::set(conn, now, &format!("{MOVED_PREFIX}{id}"), from).await?;
+    }
+
+    let details = serde_json::json!({ "op": "move", "from": from, "to": node });
+    status_change(conn, id, &prev, TaskStatus::Routed, Some(&details)).await?;
+    Ok(true)
 }
 
 fn ensure_allowed(updates: &[(String, serde_json::Value)]) -> anyhow::Result<()> {
@@ -657,6 +697,9 @@ pub(crate) async fn run(
         } => Reply::Bool(release(conn, now, id, &node, term, status).await?),
         Command::TaskRenewLeases { node, secs } => {
             Reply::Count(renew_leases(conn, now, &node, secs).await?)
+        }
+        Command::TaskMove { id, node, from } => {
+            Reply::Bool(move_to(conn, now, id, &node, from.as_deref()).await?)
         }
         Command::TaskMarkCleaned { id } => {
             mark_cleaned(conn, now, id).await?;

@@ -26,6 +26,14 @@ A reviewer has requested changes on your PR. Please address the following feedba
 {{PR_REVIEW_CONTEXT}}
 {{/if}}
 
+{{#if PROGRESS}}
+## Progress So Far
+
+Earlier runs of this task reported these steps with `orch progress`, oldest first. The task branch holds the work as last pushed, and an earlier run may have been on another machine:
+
+{{PROGRESS}}
+{{/if}}
+
 {{#if GIT_DIFF}}
 ## Current Changes (from previous attempt)
 
