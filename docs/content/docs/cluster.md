@@ -19,7 +19,6 @@ The design and its trade-offs are in `docs/specs/2026-10-26-multi-machine-cluste
 ## Not built yet
 
 - Silence detection and the stuck timeout of a live session on another machine. The leader checks only its own sessions, and a run with a valid lease counts as alive.
-- Moving a task to another machine (`orch task move`).
 - Sending pull request writes from a non-leader to the leader: opening a pull request, reviews, check runs and pull request comments. A worker still sends them itself. Label changes and issue comments already reach the leader through the outbox, see [GitHub writes](#github-writes).
 - Live streaming to a channel of a session on another machine. Only the leader runs the channels, so `orch stream` output reaches Telegram or Discord for the leader's own sessions only.
 
@@ -200,7 +199,7 @@ The leader never hands a task with an expired lease to another machine. Work the
 
 Rejected: renewing the lease through `updated_at`, which many writes already touch.
 
-Cost: a machine that never comes back holds its tasks until you move them by hand.
+Cost: a machine that never comes back holds its tasks until you move them with [`orch task move`](#moving-a-task).
 
 `orch nodes` also lists each machine's state, the number of task and review runs it has, its projects and those runs. A project only one machine hosts has no failover and is marked `*`:
 
@@ -212,6 +211,19 @@ node-b               online   0        owner/app
 node-c               witness  0
 * hosted on one node only, no failover
 ```
+
+## Moving a task
+
+`orch task move <id> [node]` hands a task to another machine. It goes through the local service like the other CLI writes, so it works from any machine.
+
+1. With a node, the command checks that the machine hosts the project and has the task's agent, and refuses otherwise. Without one, it picks a machine other than the current owner with the assignment rules of [Where tasks run](#where-tasks-run), and fails when none is online with a free slot.
+2. One Raft command sets the owner, clears the lease and the term, and returns the task to `routed`. The leader dispatches it only on that machine. A task moved to an offline machine waits for it.
+3. The new machine creates its worktree from the task branch as last pushed to origin. The agent's prompt carries the task's `orch progress` records.
+4. The old machine kills its session for the task now, or when it is back if it is offline, and applies nothing from that run. Its worktree and local branch stay, and nothing deletes them. The command prints this: commits made there since the last push exist only on that machine.
+
+A done task is refused, like every other task command. A waiting task and a task with no agent yet are refused too, they have no run to move.
+
+Rejected: moving a task when its lease expires, see [Leases](#leases). Rejected: copying the worktree between machines. The pushed branch is the hand-off point.
 
 ## When a machine goes down
 
