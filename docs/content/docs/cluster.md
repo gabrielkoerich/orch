@@ -20,7 +20,6 @@ The design and its trade-offs are in `docs/specs/2026-10-26-multi-machine-cluste
 
 - Silence detection and the stuck timeout of a live session on another machine. The leader checks only its own sessions, and a run with a valid lease counts as alive.
 - Sending pull request writes from a non-leader to the leader: opening a pull request, reviews, check runs and pull request comments. A worker still sends them itself. Label changes and issue comments already reach the leader through the outbox, see [GitHub writes](#github-writes).
-- Live streaming to a channel of a session on another machine. Only the leader runs the channels, so `orch stream` output reaches Telegram or Discord for the leader's own sessions only.
 
 ## Requirements
 
@@ -140,6 +139,8 @@ node-c               100.64.0.3:7420        voter    0.110.0    needs upgrade to
 
 A witness shows as a voter. `VERSION` is `-` for a machine that did not answer. `orch nodes` prints the members of the cluster as this machine's service sees them, so the service must be running.
 
+The web UI has the same view on its Nodes page: each machine's name, role, state (leader, online, offline, needs upgrade), version, projects and running tasks. It reads from the local service only. Without a `cluster` section the page says that the cluster is off.
+
 ## Where tasks run
 
 The leader decides which machine runs each task and each review. Every machine runs its own share.
@@ -225,6 +226,19 @@ A done task is refused, like every other task command. A waiting task and a task
 
 Rejected: moving a task when its lease expires, see [Leases](#leases). Rejected: copying the worktree between machines. The pushed branch is the hand-off point.
 
+## Session output
+
+Session output stays on the machine that runs the task. It never goes into the Raft log, since it is the heaviest data orch has.
+
+- `orch stream <id>` and `orch task watch <id>` ask the local service. When another machine owns the task, the service fetches the output from that machine over the cluster listener (`GET /cluster/output`) and relays it.
+- `orch stream` with no id shows the sessions of this machine and the running tasks of every other machine.
+- The leader streams a session on another machine to Telegram, Discord and Slack the same way.
+- When the owner is offline, the stream says so and ends. With no id, only that task's output stops.
+
+A machine serves output only for a task in its store, and only to a request that carries the secret. The viewer keeps the file and offset it read up to, so a machine keeps no state per viewer.
+
+Rejected: replicating the output through Raft. Cost: one HTTP request per second per remote session a viewer follows.
+
 ## When a machine goes down
 
 | Failure | Effect |
@@ -307,7 +321,7 @@ Costs:
 
 ## Security
 
-- Every request between machines carries the secret, and the listener binds only to the Tailscale address.
+- Every request between machines carries the secret, and the listener binds only to the Tailscale address. This includes session output, which can hold anything an agent printed.
 - When a machine looks for members, it proves it knows the secret with an HMAC and checks the same proof in the answer, so it never sends the secret to a machine that has not proven it. Both proofs cover the address dialed, and the answer must carry the name Tailscale gives that address, so a host that relays a real member's answer is rejected.
 - Only machines of your own tailnet count. A device shared in from another tailnet is ignored, and a voter name that two machines share stops startup with an error.
 - The CLI reaches its local service on `127.0.0.1` with a token from `~/.orch/state/cluster.port`, a file only your user can read.

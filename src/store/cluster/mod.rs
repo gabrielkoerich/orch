@@ -7,6 +7,7 @@ pub mod discovery;
 pub mod lease;
 pub mod local;
 pub mod network;
+pub mod output;
 pub mod progress;
 pub mod registry;
 mod storage;
@@ -499,7 +500,8 @@ pub async fn start_node_on(
         me,
         cfg.addr.clone(),
         Arc::clone(&versions),
-    );
+    )
+    .merge(output::router(store.clone(), Arc::clone(&secret)));
     let stop = Arc::new(Notify::new());
     let stopped = Arc::clone(&stop);
     tokio::spawn(async move {
