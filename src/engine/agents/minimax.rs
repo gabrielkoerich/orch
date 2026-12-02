@@ -19,10 +19,7 @@ use std::fmt::Debug;
 use std::fmt::Formatter;
 
 use super::claude::ClaudeRunner;
-use super::{
-    AgentError, AgentRunner, ParsedResponse, PermissionRules, StreamEvent,
-    truncate_at_char_boundary,
-};
+use super::{AgentError, AgentRunner, ParsedResponse, PermissionRules, StreamEvent, truncate_str};
 use crate::engine::agents::parser::AgentResponse;
 
 fn assistant_messages(raw: &str) -> impl Iterator<Item = serde_json::Value> + '_ {
@@ -194,10 +191,7 @@ impl AgentRunner for MiniMaxClaudeRunner {
 
         let response = AgentResponse {
             status,
-            summary: {
-                let end = truncate_at_char_boundary(&summary, 500);
-                summary[..end].to_string()
-            },
+            summary: truncate_str(&summary, 500).to_string(),
             accomplished: vec![],
             remaining: vec![],
             files: vec![],
@@ -326,5 +320,16 @@ not json
         let raw = r#"{"type":"system","message":{"usage":{"input_tokens":1,"output_tokens":1}}}
 not json"#;
         assert_eq!(extract_stream_usage(raw), (None, None));
+    }
+
+    #[test]
+    fn minimax_stream_fallback_cuts_the_summary_at_500_bytes() {
+        let runner = MiniMaxClaudeRunner::new("minimax");
+        let text = "é".repeat(400);
+        let raw = format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{text}"}}]}}}}"#
+        );
+        let parsed = runner.parse_response(&raw).unwrap();
+        assert_eq!(parsed.response.summary, "é".repeat(250));
     }
 }

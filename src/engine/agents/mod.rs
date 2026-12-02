@@ -311,8 +311,7 @@ impl Display for AgentError {
                 write!(f, "stale session (session expired): {session_id}")
             }
             Self::InvalidResponse { raw } => {
-                let end = truncate_at_char_boundary(raw, 200);
-                write!(f, "invalid response: {}", &raw[..end])
+                write!(f, "invalid response: {}", truncate_str(raw, 200))
             }
             Self::AgentFailed { message } => write!(f, "agent failed: {message}"),
             Self::NetworkError { message } => write!(f, "network error: {message}"),
@@ -767,8 +766,7 @@ pub fn synthesize_response_from_text(text: &str) -> Option<AgentResponse> {
         return None;
     };
 
-    let summary_end = truncate_at_char_boundary(trimmed, 500);
-    let summary = trimmed[..summary_end].to_string();
+    let summary = truncate_str(trimmed, 500).to_string();
     let error =
         (status == "needs_review").then(|| "agent returned plain text instead of JSON".to_string());
 
@@ -795,6 +793,11 @@ pub fn synthesize_response_from_text(text: &str) -> Option<AgentResponse> {
 /// Quote a string for safe insertion into a POSIX shell command.
 pub(crate) fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// The longest prefix of `s` that is at most `max_bytes` long and ends on a char boundary
+pub fn truncate_str(s: &str, max_bytes: usize) -> &str {
+    &s[..truncate_at_char_boundary(s, max_bytes)]
 }
 
 /// Find the largest byte index <= `max_bytes` that lies on a UTF-8 char

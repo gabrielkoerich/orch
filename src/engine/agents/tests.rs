@@ -1970,3 +1970,40 @@ fn synthesize_rejects_exact_codex_cli_error() {
         "exact codex CLI error from #3197 must not synthesize as agent response"
     );
 }
+
+#[test]
+fn truncate_at_char_boundary_returns_len_when_under_limit() {
+    assert_eq!(truncate_at_char_boundary("abc", 3), 3);
+    assert_eq!(truncate_at_char_boundary("abc", 10), 3);
+    assert_eq!(truncate_at_char_boundary("", 5), 0);
+}
+
+#[test]
+fn truncate_at_char_boundary_snaps_back_inside_a_multibyte_char() {
+    // "é" is two bytes, so byte 1 is inside it
+    assert_eq!(truncate_at_char_boundary("éa", 1), 0);
+    assert_eq!(truncate_at_char_boundary("aé", 2), 1);
+    assert_eq!(truncate_at_char_boundary("aé", 3), 3);
+}
+
+#[test]
+fn invalid_response_display_cuts_raw_at_200_bytes_on_a_char_boundary() {
+    let short = AgentError::InvalidResponse { raw: "oops".into() };
+    assert_eq!(short.to_string(), "invalid response: oops");
+
+    let long = AgentError::InvalidResponse {
+        raw: "é".repeat(150),
+    };
+    assert_eq!(
+        long.to_string(),
+        format!("invalid response: {}", "é".repeat(100))
+    );
+}
+
+#[test]
+fn synthesize_response_cuts_the_summary_at_500_bytes_on_a_char_boundary() {
+    let text = format!("Done. {}", "é".repeat(400));
+    let response = synthesize_response_from_text(&text).expect("should synthesize");
+    assert_eq!(response.summary.len(), 500);
+    assert!(text.starts_with(&response.summary));
+}

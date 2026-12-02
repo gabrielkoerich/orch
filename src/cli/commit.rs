@@ -1,6 +1,6 @@
 use crate::cli;
 use crate::config;
-use crate::engine::agents::truncate_at_char_boundary;
+use crate::engine::agents::truncate_str;
 use crate::engine::git::commit;
 use crate::engine::git::diff::parse_unified_diff_hunks;
 use crate::engine::service::control;
@@ -219,8 +219,7 @@ fn truncate_diff(diff: &str, max_bytes: usize) -> (String, bool) {
     if diff.len() <= max_bytes {
         return (diff.to_string(), false);
     }
-    let cutoff = truncate_at_char_boundary(diff, max_bytes);
-    (diff[..cutoff].to_string(), true)
+    (truncate_str(diff, max_bytes).to_string(), true)
 }
 
 /// Get the combined staged + unstaged + untracked diff scoped to the given paths.

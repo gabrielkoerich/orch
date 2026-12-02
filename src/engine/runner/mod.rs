@@ -383,8 +383,7 @@ fn parse_success_output(
             && result_envelope_completed(raw_stdout)
             && !agent_result.result_text.is_empty()
         {
-            let summary_end = agents::truncate_at_char_boundary(&agent_result.result_text, 500);
-            let summary = agent_result.result_text[..summary_end].to_string();
+            let summary = agents::truncate_str(&agent_result.result_text, 500).to_string();
             tracing::warn!(
                 task_id,
                 agent = agent_name,
