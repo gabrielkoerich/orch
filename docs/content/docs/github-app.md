@@ -177,3 +177,28 @@ Costs:
 
 - A change that sends no event, or whose event is lost, is seen at the next reconciliation pass, up to `engine.reconcile_interval` later. The App has no event for blocked-by links between issues, so a dependency change waits for that pass.
 - More paths reach ingest and the review step, so both must stay safe to run twice for the same item.
+
+### Lost webhooks
+
+GitHub never sends a failed webhook again on its own. When the relay is down, over a limit or answers with an error, that delivery is lost. GitHub keeps the App's delivery log for 3 days and lets the App ask for a delivery again, so orch does that with the App's key (`src/engine/service/redeliver.rs`). The relay holds no App key: with it as a Cloudflare secret, whoever controls that account could act as the App on every repository it is installed on.
+
+With `gh.app.id`, a private key and `relay.url` all set, the leader reads `GET /app/hook/deliveries` in each reconciliation pass, which includes the one on each relay connect. GitHub sends each webhook it asks for to the relay again, and it reaches orch as a normal event.
+
+| Rule | Value |
+|---|---|
+| Read back to | The last read that worked, in the KV key `relay_redeliver_since`. The first read goes back one hour |
+| Pages a read | At most 3 of 100 |
+| Asked for again | A webhook with no 2xx attempt and no attempt marked `redelivery`, so each one is asked for once |
+| Skipped | A webhook the relay refused with 400, 401 or 413, since it would answer the same again |
+| Asked for a read | At most 20, oldest first. When more are left, the next read starts at the first one left |
+| A failed read | Changes nothing and logs one warning. The next pass tries again |
+
+The log shows `asked GitHub to send again webhooks the relay never answered` with the count, never a payload. orch does not retry a webhook until it is stored: one the relay cannot store would be asked for on every read for 3 days.
+
+GitHub's docs do not say that the log lists newest first or that a redelivery keeps the original `guid`. GitHub's own example script relies on both. A page ends the read only when it is newest first and its last entry is older than the starting point, so a log in another order reads all 3 pages.
+
+Costs:
+
+- Up to 3 GitHub requests a read, and one for each webhook asked for again.
+- It does not cover a webhook GitHub never tried to deliver, one older than the read goes back, or one whose single redelivery also fails. The reconciliation pass finds those.
+- A webhook sent again arrives late and after newer events of the same issue or PR. orch reads the item from GitHub for each event, so the order does not matter.

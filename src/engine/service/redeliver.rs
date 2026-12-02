@@ -1,0 +1,427 @@
+//! Asks GitHub to send again the App webhooks the relay never answered with a 2xx. GitHub never
+//! retries a failed delivery, and the relay holds no App key, so orch reads the delivery log
+
+use crate::config;
+use crate::github::app;
+use crate::github::app::{AppAuth, HookDelivery};
+use crate::store::TaskStore;
+use chrono::{DateTime, Duration, Utc};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Time of the last read that worked, where the next read stops
+const SINCE_KEY: &str = "relay_redeliver_since";
+const FIRST_READ: Duration = Duration::hours(1);
+const MAX_PAGES: usize = 3;
+const MAX_REDELIVERIES: usize = 20;
+// The relay would answer the same again: bad payload, bad signature, payload too large
+const REFUSED: [u16; 3] = [400, 401, 413];
+
+// One pass at a time, a reconnect right after a reconciliation pass must not read the log twice
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Starts one pass in the background, the leader calls it in each reconciliation pass
+pub(crate) fn spawn(store: &Arc<TaskStore>) {
+    if RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+
+    let store = Arc::clone(store);
+    tokio::spawn(async move {
+        // The global config only, the same as the relay client
+        let relay_url = config::get_global("relay.url").unwrap_or_default();
+        let app = app::shared();
+        run_if_set_up(app.as_deref(), &relay_url, &store).await;
+        RUNNING.store(false, Ordering::Release);
+    });
+}
+
+/// Runs one pass when the App and the relay are both set up, otherwise makes no request
+pub(crate) async fn run_if_set_up(app: Option<&AppAuth>, relay_url: &str, store: &TaskStore) {
+    let Some(app) = app else {
+        return;
+    };
+
+    if relay_url.trim().is_empty() {
+        return;
+    }
+
+    match run(app, store, Utc::now()).await {
+        Ok(0) => tracing::debug!("no relay webhook to ask GitHub for again"),
+        Ok(asked) => {
+            tracing::info!(
+                asked,
+                "asked GitHub to send again webhooks the relay never answered"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(err = %e, "could not read the GitHub App delivery log, the next pass tries again");
+        }
+    }
+}
+
+/// Reads the delivery log back to the stored time and asks for the lost webhooks, oldest first.
+/// A failed read stores nothing. Returns how many were asked for again
+pub(crate) async fn run(
+    app: &AppAuth,
+    store: &TaskStore,
+    now: DateTime<Utc>,
+) -> anyhow::Result<usize> {
+    let since = store
+        .kv_get(SINCE_KEY)
+        .await?
+        .and_then(|v| DateTime::parse_from_rfc3339(&v).ok())
+        .map_or(now - FIRST_READ, |t| t.with_timezone(&Utc));
+
+    let deliveries = read_log(app, since).await?;
+    let mut lost = lost(&deliveries, since);
+    let next = lost
+        .get(MAX_REDELIVERIES)
+        .map_or(now, |delivery| delivery.delivered_at);
+    lost.truncate(MAX_REDELIVERIES);
+
+    let mut asked = 0;
+    for delivery in &lost {
+        match app.redeliver(delivery.id).await {
+            Ok(()) => asked += 1,
+            Err(e) => {
+                tracing::warn!(err = %e, id = delivery.id, "GitHub refused to send a webhook again, the reconciliation pass covers it");
+            }
+        }
+    }
+
+    store.kv_set(SINCE_KEY, &next.to_rfc3339()).await?;
+    Ok(asked)
+}
+
+/**
+ * GitHub lists the log newest first. A page stops the read only when it is in that order and its
+ * last entry is older than `since`, so a log in another order reads up to `MAX_PAGES`, never less
+ **/
+async fn read_log(app: &AppAuth, since: DateTime<Utc>) -> anyhow::Result<Vec<HookDelivery>> {
+    let mut all = Vec::new();
+    let mut cursor: Option<String> = None;
+
+    for _ in 0..MAX_PAGES {
+        let (page, next) = app.hook_deliveries(cursor.as_deref()).await?;
+        let newest_first = page
+            .windows(2)
+            .all(|pair| pair[0].delivered_at >= pair[1].delivered_at);
+        let reached = newest_first && page.last().is_some_and(|d| d.delivered_at < since);
+        all.extend(page);
+
+        match next {
+            Some(next) if !reached => cursor = Some(next),
+            _ => return Ok(all),
+        }
+    }
+
+    tracing::debug!(
+        pages = MAX_PAGES,
+        "GitHub App delivery log read stopped at the page limit"
+    );
+    Ok(all)
+}
+
+/// The first attempt of each webhook since `since` with no 2xx attempt, no redelivery and no
+/// refusal the relay would repeat, oldest first
+fn lost(deliveries: &[HookDelivery], since: DateTime<Utc>) -> Vec<HookDelivery> {
+    let mut by_guid: HashMap<&str, Vec<&HookDelivery>> = HashMap::new();
+    for delivery in deliveries {
+        by_guid.entry(&delivery.guid).or_default().push(delivery);
+    }
+
+    let mut lost: Vec<HookDelivery> = by_guid
+        .into_values()
+        .filter(|attempts| {
+            attempts.iter().all(|a| {
+                !(200..300).contains(&a.status_code)
+                    && !a.redelivery
+                    && !REFUSED.contains(&a.status_code)
+            })
+        })
+        .filter_map(|attempts| attempts.into_iter().min_by_key(|a| a.delivered_at))
+        .filter(|first| first.delivered_at >= since)
+        .cloned()
+        .collect();
+    lost.sort_by_key(|d| (d.delivered_at, d.id));
+    lost
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::github::app::test_pem;
+    use serde_json::{Value, json};
+    use wiremock::matchers::{method, path, path_regex, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn app(server: &MockServer) -> AppAuth {
+        AppAuth::new("12345".to_string(), test_pem().to_string(), server.uri())
+    }
+
+    fn now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-02T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn delivery(id: u64, guid: &str, minutes_ago: i64, status: u16, redelivery: bool) -> Value {
+        json!({
+            "id": id,
+            "guid": guid,
+            "delivered_at": (now() - Duration::minutes(minutes_ago)).to_rfc3339(),
+            "redelivery": redelivery,
+            "status_code": status,
+            "event": "issues",
+        })
+    }
+
+    async fn log_page(server: &MockServer, page: Vec<Value>) {
+        Mock::given(method("GET"))
+            .and(path("/app/hook/deliveries"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page))
+            .mount(server)
+            .await;
+    }
+
+    async fn accept_redeliveries(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/app/hook/deliveries/\d+/attempts$"))
+            .respond_with(ResponseTemplate::new(202))
+            .mount(server)
+            .await;
+    }
+
+    async fn requests(server: &MockServer, verb: &str) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.method.as_str() == verb)
+            .map(|r| r.url.path().to_string())
+            .collect()
+    }
+
+    async fn asked(server: &MockServer) -> Vec<u64> {
+        requests(server, "POST")
+            .await
+            .iter()
+            .filter_map(|p| {
+                p.trim_start_matches("/app/hook/deliveries/")
+                    .trim_end_matches("/attempts")
+                    .parse()
+                    .ok()
+            })
+            .collect()
+    }
+
+    async fn since(store: &TaskStore) -> Option<String> {
+        store.kv_get(SINCE_KEY).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_failed_delivery_with_no_other_attempt_is_asked_for_again() {
+        let server = MockServer::start().await;
+        log_page(&server, vec![delivery(1, "a", 5, 500, false)]).await;
+        accept_redeliveries(&server).await;
+        let store = TaskStore::open_memory().await.unwrap();
+
+        assert_eq!(run(&app(&server), &store, now()).await.unwrap(), 1);
+        assert_eq!(asked(&server).await, [1]);
+        assert_eq!(since(&store).await, Some(now().to_rfc3339()));
+    }
+
+    #[tokio::test]
+    async fn a_delivery_with_a_2xx_attempt_is_not_asked_for() {
+        let server = MockServer::start().await;
+        log_page(
+            &server,
+            vec![
+                delivery(3, "b", 4, 200, false),
+                delivery(2, "a", 4, 202, false),
+                delivery(1, "a", 5, 500, false),
+            ],
+        )
+        .await;
+        accept_redeliveries(&server).await;
+        let store = TaskStore::open_memory().await.unwrap();
+
+        assert_eq!(run(&app(&server), &store, now()).await.unwrap(), 0);
+        assert!(asked(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_delivery_with_a_redelivery_attempt_is_not_asked_for_whatever_its_status() {
+        let server = MockServer::start().await;
+        log_page(
+            &server,
+            vec![
+                delivery(4, "b", 3, 0, true),
+                delivery(3, "b", 4, 500, false),
+                delivery(2, "a", 4, 503, true),
+                delivery(1, "a", 5, 500, false),
+            ],
+        )
+        .await;
+        accept_redeliveries(&server).await;
+        let store = TaskStore::open_memory().await.unwrap();
+
+        assert_eq!(run(&app(&server), &store, now()).await.unwrap(), 0);
+        assert!(asked(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn deliveries_the_relay_refused_with_400_401_or_413_are_not_asked_for() {
+        let server = MockServer::start().await;
+        log_page(
+            &server,
+            vec![
+                delivery(4, "d", 2, 502, false),
+                delivery(3, "c", 3, 413, false),
+                delivery(2, "b", 4, 401, false),
+                delivery(1, "a", 5, 400, false),
+            ],
+        )
+        .await;
+        accept_redeliveries(&server).await;
+        let store = TaskStore::open_memory().await.unwrap();
+
+        assert_eq!(run(&app(&server), &store, now()).await.unwrap(), 1);
+        assert_eq!(asked(&server).await, [4]);
+    }
+
+    #[tokio::test]
+    async fn the_read_stops_at_the_stored_time() {
+        let server = MockServer::start().await;
+        let next = format!(
+            "<{}/app/hook/deliveries?per_page=100&cursor=v1_2>; rel=\"next\"",
+            server.uri()
+        );
+        Mock::given(method("GET"))
+            .and(path("/app/hook/deliveries"))
+            .and(query_param("cursor", "v1_2"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(vec![delivery(1, "z", 90, 500, false)]),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/app/hook/deliveries"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("link", next.as_str())
+                    .set_body_json(vec![
+                        delivery(3, "b", 5, 500, false),
+                        delivery(2, "a", 40, 500, false),
+                    ]),
+            )
+            .mount(&server)
+            .await;
+        accept_redeliveries(&server).await;
+        let store = TaskStore::open_memory().await.unwrap();
+        store
+            .kv_set(SINCE_KEY, &(now() - Duration::minutes(30)).to_rfc3339())
+            .await
+            .unwrap();
+
+        assert_eq!(run(&app(&server), &store, now()).await.unwrap(), 1);
+        assert_eq!(asked(&server).await, [3]);
+        assert_eq!(
+            requests(&server, "GET").await.len(),
+            1,
+            "the page that reached the stored time is the last"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_log_out_of_order_is_read_to_the_page_limit() {
+        let server = MockServer::start().await;
+        let next = format!(
+            "<{}/app/hook/deliveries?per_page=100&cursor=more>; rel=\"next\"",
+            server.uri()
+        );
+        Mock::given(method("GET"))
+            .and(path("/app/hook/deliveries"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("link", next.as_str())
+                    .set_body_json(vec![
+                        delivery(1, "a", 90, 500, false),
+                        delivery(2, "b", 5, 500, false),
+                    ]),
+            )
+            .mount(&server)
+            .await;
+        accept_redeliveries(&server).await;
+        let store = TaskStore::open_memory().await.unwrap();
+        store
+            .kv_set(SINCE_KEY, &(now() - Duration::minutes(30)).to_rfc3339())
+            .await
+            .unwrap();
+
+        run(&app(&server), &store, now()).await.unwrap();
+        assert_eq!(requests(&server, "GET").await.len(), MAX_PAGES);
+    }
+
+    #[tokio::test]
+    async fn more_than_20_lost_asks_for_the_20_oldest_and_starts_the_next_read_at_the_21st() {
+        let server = MockServer::start().await;
+        let page: Vec<Value> = (1..=25_i64)
+            .rev()
+            .map(|id| delivery(id.unsigned_abs(), &format!("g{id}"), 60 - id, 500, false))
+            .collect();
+        log_page(&server, page).await;
+        accept_redeliveries(&server).await;
+        let store = TaskStore::open_memory().await.unwrap();
+
+        assert_eq!(run(&app(&server), &store, now()).await.unwrap(), 20);
+        assert_eq!(asked(&server).await, (1..=20).collect::<Vec<u64>>());
+        assert_eq!(
+            since(&store).await,
+            Some((now() - Duration::minutes(60 - 21)).to_rfc3339())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_keeps_the_stored_time() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/app/hook/deliveries"))
+            .respond_with(ResponseTemplate::new(502))
+            .mount(&server)
+            .await;
+        accept_redeliveries(&server).await;
+        let store = TaskStore::open_memory().await.unwrap();
+        let stored = (now() - Duration::minutes(10)).to_rfc3339();
+        store.kv_set(SINCE_KEY, &stored).await.unwrap();
+
+        assert!(run(&app(&server), &store, now()).await.is_err());
+        assert_eq!(since(&store).await, Some(stored));
+        assert!(asked(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_the_app_or_the_relay_no_request_is_made() {
+        let server = MockServer::start().await;
+        let store = TaskStore::open_memory().await.unwrap();
+
+        run_if_set_up(Some(&app(&server)), "", &store).await;
+        run_if_set_up(None, "https://relay.example", &store).await;
+
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+        );
+        assert_eq!(since(&store).await, None);
+    }
+}

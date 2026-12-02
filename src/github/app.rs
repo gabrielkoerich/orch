@@ -12,7 +12,7 @@ use chrono::{DateTime, Duration, Utc};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 #[cfg(test)]
 use rand::rngs::OsRng;
-use reqwest::{Client, StatusCode, header};
+use reqwest::{Client, StatusCode, Url, header};
 #[cfg(test)]
 use rsa::pkcs8::EncodePrivateKey;
 #[cfg(test)]
@@ -81,6 +81,18 @@ struct AccessTokenResponse {
 #[derive(Deserialize)]
 struct AppInfo {
     slug: String,
+}
+
+/// One attempt in the App's webhook delivery log. A redelivery keeps the `guid` of the original
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct HookDelivery {
+    pub id: u64,
+    pub guid: String,
+    pub delivered_at: DateTime<Utc>,
+    #[serde(default)]
+    pub redelivery: bool,
+    #[serde(default)]
+    pub status_code: u16,
 }
 
 const REVIEW_CHECK: &str = "orch/review";
@@ -482,6 +494,49 @@ impl AppAuth {
         Ok(hunks)
     }
 
+    /// One page of the App's webhook delivery log and the cursor of the next page
+    pub(crate) async fn hook_deliveries(
+        &self,
+        cursor: Option<&str>,
+    ) -> anyhow::Result<(Vec<HookDelivery>, Option<String>)> {
+        let jwt = sign_jwt(&self.app_id, &self.pem, Utc::now().timestamp())?;
+        let url = format!("{}/app/hook/deliveries", self.api_base);
+        let mut query = vec![("per_page", "100")];
+        if let Some(cursor) = cursor {
+            query.push(("cursor", cursor));
+        }
+        let resp = self
+            .http
+            .get(&url)
+            .query(&query)
+            .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+            .header(header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await
+            .map_err(|err| anyhow::anyhow!("GitHub App request failed to send: {err}"))?;
+        let status = resp.status();
+        let next = resp
+            .headers()
+            .get(header::LINK)
+            .and_then(|v| v.to_str().ok())
+            .and_then(next_cursor);
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            anyhow::bail!("GitHub App API {status}: {}", error_message(&body));
+        }
+        let deliveries = serde_json::from_str(&body)
+            .map_err(|_| anyhow::anyhow!("GitHub App delivery log could not be read"))?;
+        Ok((deliveries, next))
+    }
+
+    /// Ask GitHub to send one delivery of the App's webhook again
+    pub(crate) async fn redeliver(&self, id: u64) -> anyhow::Result<()> {
+        let jwt = sign_jwt(&self.app_id, &self.pem, Utc::now().timestamp())?;
+        let url = format!("{}/app/hook/deliveries/{id}/attempts", self.api_base);
+        self.send(self.http.post(&url), &jwt).await.map(|_| ())
+    }
+
     async fn send(&self, builder: reqwest::RequestBuilder, bearer: &str) -> anyhow::Result<String> {
         let (status, body) = self.send_status(builder, bearer).await?;
         if status.is_success() {
@@ -558,6 +613,17 @@ fn error_entry(entry: &serde_json::Value) -> Option<String> {
     } else {
         format!("{place}: {code}")
     })
+}
+
+/// The `cursor` of the `rel="next"` link in a `Link` header
+fn next_cursor(link: &str) -> Option<String> {
+    let next = link.split(',').find(|part| part.contains("rel=\"next\""))?;
+    let url = next.split(';').next()?.trim().trim_matches(['<', '>']);
+    Url::parse(url)
+        .ok()?
+        .query_pairs()
+        .find(|(key, _)| key == "cursor")
+        .map(|(_, value)| value.into_owned())
 }
 
 fn token_is_fresh(expires_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {

@@ -66,7 +66,7 @@ All runtime configuration lives in `~/.orch/config.yml` (`ORCH_HOME`), unless ov
 | `webhook` | `enabled` | Start the local webhook receiver (HTTP). It needs a readable `webhook.secret`, without one the receiver stays off | `false` |
 | `webhook` | `port` | Webhook listener port | `8080` |
 | `webhook` | `secret` | HMAC secret for verifying GitHub webhook payloads | `""` |
-| `relay` | `url` | orch-relay base URL. orch connects out to `<url>/ws` and acts on the item each GitHub App event names. Without the App set up, each event wakes the full sync. Unset means off | `""` |
+| `relay` | `url` | orch-relay base URL. orch connects out to `<url>/ws` and acts on the item each GitHub App event names. With the App, the leader also asks GitHub to send again the webhooks the relay never answered, see [Lost webhooks](@/docs/github-app.md#lost-webhooks). Without the App set up, each event wakes the full sync. Unset means off | `""` |
 | `relay` | `token` | Bearer token for the relay, a secret value (see [Secret values](#secret-values)) | `""` |
 | `review` | `mode` | `comment` or `app`, see [Review mode](#review-mode). A project's `.orch.yml` overrides the global value | `comment` |
 | `gh.app` | `id` / `private_key` | GitHub App id and its key, `private_key` is a secret value, see [GitHub App](#github-app) | `""` |
