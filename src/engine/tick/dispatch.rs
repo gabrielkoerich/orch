@@ -393,6 +393,7 @@ pub(super) async fn start_run(
     tokio::spawn(REPO_CONTEXT.scope(repo_ctx, async move {
         let _dispatch_guard = dispatch_guard; // released on drop (normal or panic)
         let dispatch_start = Instant::now();
+        // The write timeout on this branch grows the run future past clippy's large_futures limit
         let outcome = Box::pin(runner.run_with_context(
             &task_owned,
             &backend,
