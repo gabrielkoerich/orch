@@ -23,16 +23,22 @@ const MAX_REDELIVERIES: usize = 20;
 // The relay would answer the same again: bad payload, bad signature, payload too large
 const REFUSED: [u16; 3] = [400, 401, 413];
 
-/// A read that stopped at the page limit before it reached `since`. The next pass reads on from
-/// `cursor`, and once it reaches `since` the read after it starts at `until`. A redelivery shows
-/// at the top of the log, which this read never sees, so `from_id` skips the webhooks already
-/// asked for that share their time with the first one left
+/**
+ * A read that stopped at the page limit before it reached `since`. The next pass reads on from
+ * `cursor`, and once it reaches `since` the read after it starts at the newest webhook and goes
+ * back to `until` less the overlap, or to `pending` when that is older. `pending` is the oldest
+ * lost webhook seen above the cursor and not yet asked for. A redelivery shows at the top of the
+ * log, which a read from the cursor never sees, so `from_id` skips the webhooks already asked for
+ * that share their time with the first one left
+ **/
 #[derive(Debug, Serialize, Deserialize)]
 struct Resume {
     cursor: String,
     until: DateTime<Utc>,
     #[serde(default)]
     from_id: u64,
+    #[serde(default)]
+    pending: Option<DateTime<Utc>>,
 }
 
 /// The pages of one read and the cursor of the page after the last, set when the read stopped at
@@ -104,37 +110,46 @@ pub(crate) async fn run(
         .kv_get(RESUME_KEY)
         .await?
         .and_then(|v| serde_json::from_str::<Resume>(&v).ok());
-    let (start, until, from_id) = match resume {
-        Some(r) => (Some(r.cursor), r.until, r.from_id),
-        None => (None, now, 0),
+    let (start, until, from_id, pending) = match resume {
+        Some(r) => (Some(r.cursor), r.until, r.from_id, r.pending),
+        None => (None, now, 0, None),
     };
 
     let read = read_log(app, start.as_deref(), since).await?;
     let mut lost = lost(&read.deliveries, since);
     lost.retain(|d| (d.delivered_at, d.id) >= (since, from_id));
+    let left = lost.get(MAX_REDELIVERIES).map(|d| (d.delivered_at, d.id));
     // Each case keeps everything after `next` for a later pass
-    let (next, resume) = if let Some(first_left) = lost.get(MAX_REDELIVERIES) {
-        let resume = start.map(|cursor| Resume {
-            cursor,
-            until,
-            from_id: first_left.id,
-        });
-        (first_left.delivered_at, resume)
-    } else if let Some(cursor) = read.rest {
-        tracing::info!(
-            pages = MAX_PAGES,
-            "GitHub App delivery log read stopped at the page limit, the next pass reads on from there"
-        );
-        (
-            since,
-            Some(Resume {
+    let (next, resume) = match (read.rest, left) {
+        // Older webhooks lie past the cursor, so `since` stays and the ones left wait in `pending`
+        (Some(cursor), left) => {
+            tracing::info!(
+                pages = MAX_PAGES,
+                "GitHub App delivery log read stopped at the page limit, the next pass reads on from there"
+            );
+            let left = left.map(|(at, _)| at);
+            let resume = Resume {
                 cursor,
                 until,
-                from_id,
-            }),
-        )
-    } else {
-        (until - OVERLAP, None)
+                from_id: 0,
+                pending: pending.into_iter().chain(left).min(),
+            };
+            (since, Some(resume))
+        }
+        // The read reached `since`, so nothing older than the first one left is lost
+        (None, Some((at, id))) => {
+            let resume = start.map(|cursor| Resume {
+                cursor,
+                until,
+                from_id: id,
+                pending,
+            });
+            (at, resume)
+        }
+        (None, None) => {
+            let next = pending.map_or(until - OVERLAP, |p| p.min(until - OVERLAP));
+            (next, None)
+        }
     };
     lost.truncate(MAX_REDELIVERIES);
 
@@ -440,16 +455,15 @@ mod tests {
         assert_eq!(requests(&server, "GET").await.len(), MAX_PAGES);
     }
 
-    #[tokio::test]
-    async fn a_read_that_stops_at_the_page_limit_goes_on_from_there_in_the_next_pass() {
-        let server = MockServer::start().await;
+    /// Four full pages, ids 400 to 1 newest first, page `p` from 0 delivered `10 * (p + 1)` minutes ago
+    async fn four_pages(server: &MockServer, status: impl Fn(i64, u64) -> u16) {
         let pages: Vec<Vec<Value>> = (0..4_i64)
             .map(|page| {
                 (0..100_i64)
                     .map(|i| {
                         let id = (400 - page * 100 - i).unsigned_abs();
-                        let status = if page == 3 && id <= 30 { 500 } else { 200 };
-                        delivery(id, &format!("g{id}"), 10 * (page + 1), status, false)
+                        let code = status(page, id);
+                        delivery(id, &format!("g{id}"), 10 * (page + 1), code, false)
                     })
                     .collect()
             })
@@ -466,15 +480,27 @@ mod tests {
             }
             let mock = Mock::given(method("GET")).and(path("/app/hook/deliveries"));
             if page == 0 {
-                mock.respond_with(response).mount(&server).await;
+                mock.respond_with(response).mount(server).await;
             } else {
                 mock.and(query_param("cursor", format!("p{page}")))
                     .respond_with(response)
                     .with_priority(1)
-                    .mount(&server)
+                    .mount(server)
                     .await;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_read_that_stops_at_the_page_limit_goes_on_from_there_in_the_next_pass() {
+        let server = MockServer::start().await;
+        four_pages(
+            &server,
+            |page, id| {
+                if page == 3 && id <= 30 { 500 } else { 200 }
+            },
+        )
+        .await;
         accept_redeliveries(&server).await;
         let store = TaskStore::open_memory().await.unwrap();
 
@@ -495,6 +521,36 @@ mod tests {
         assert_eq!(asked(&server).await, (1..=30).collect::<Vec<u64>>());
         assert_eq!(store.kv_get(RESUME_KEY).await.unwrap(), None);
         assert_eq!(since(&store).await, Some((now() - OVERLAP).to_rfc3339()));
+    }
+
+    #[tokio::test]
+    async fn a_log_of_failures_past_the_page_limit_is_asked_for_in_later_passes() {
+        let server = MockServer::start().await;
+        four_pages(&server, |_, _| 500).await;
+        accept_redeliveries(&server).await;
+        let store = TaskStore::open_memory().await.unwrap();
+
+        assert_eq!(run(&app(&server), &store, now()).await.unwrap(), 20);
+        assert_eq!(asked(&server).await, (101..=120).collect::<Vec<u64>>());
+        assert_eq!(
+            since(&store).await,
+            Some((now() - FIRST_READ).to_rfc3339()),
+            "more than 20 lost must not move the start past the pages the read did not reach"
+        );
+
+        let later = now() + Duration::minutes(10);
+        for _ in 0..5 {
+            assert_eq!(run(&app(&server), &store, later).await.unwrap(), 20);
+        }
+        let mut all = asked(&server).await;
+        all.sort_unstable();
+        assert_eq!(all, (1..=120).collect::<Vec<u64>>());
+        assert_eq!(store.kv_get(RESUME_KEY).await.unwrap(), None);
+        assert_eq!(
+            since(&store).await,
+            Some((now() - Duration::minutes(30)).to_rfc3339()),
+            "the next read goes back to the oldest lost webhook left above the cursor"
+        );
     }
 
     #[tokio::test]

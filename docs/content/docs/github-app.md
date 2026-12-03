@@ -187,10 +187,10 @@ With `gh.app.id`, a private key and `relay.url` all set, the leader reads `GET /
 | Rule | Value |
 |---|---|
 | Read back to | The last read that worked less 5 minutes, in the KV key `relay_redeliver_since`. The first read goes back one hour. The overlap catches a webhook that started before a read and failed after it |
-| Pages a read | At most 3 of 100. A read that stops at the limit before it reaches its start keeps that start and stores the cursor of the next page in `relay_redeliver_resume`. The next pass reads on from that cursor, and only after it reaches the start does a read begin at the newest webhook again. It logs at info |
+| Pages a read | At most 3 of 100. A read that stops at the limit before it reaches its start keeps that start and stores the cursor of the next page in `relay_redeliver_resume`, with the oldest lost webhook it read and did not ask for. The next pass reads on from that cursor, and only after it reaches the start does a read begin at the newest webhook again. That read goes back to the oldest webhook left above the cursor when it is older than the overlap. It logs at info |
 | Asked for again | A webhook with no 2xx attempt and no attempt marked `redelivery`, so each one is asked for once |
 | Skipped | A webhook the relay refused with 400, 401 or 413, since it would answer the same again |
-| Asked for a read | At most 20, oldest first. When more are left, the next read goes back to the first one left |
+| Asked for a read | At most 20, oldest first. When more are left and the read reached its start, the next read goes back to the first one left |
 | A failed read | Changes nothing and logs one warning. The next pass tries again |
 
 The log shows `asked GitHub to send again webhooks the relay never answered` with the count, never a payload. orch does not retry a webhook until it is stored: one the relay cannot store would be asked for on every read for 3 days.
