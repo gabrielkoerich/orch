@@ -896,7 +896,7 @@ async fn retry_blocked_task(
             );
             return BlockedRetry::CreateNew;
         }
-        Some(status) if !unblock::UNBLOCKABLE.contains(&status) => {
+        Some(status) if status != TaskStatus::Blocked => {
             tracing::info!(
                 job_id = job.id,
                 task_id,
@@ -2264,6 +2264,30 @@ jobs:
 
         let task = store.get(id).await.unwrap();
         assert_eq!(task.status, TaskStatus::InProgress);
+        assert_eq!(task.attempts, 1);
+        assert!(recording.moves.lock().unwrap().is_empty());
+        assert_eq!(*recording.creates.lock().unwrap(), 0);
+        assert_eq!(
+            job_state(&store, repo).await.active_task_id.as_deref(),
+            Some("42")
+        );
+    }
+
+    #[tokio::test]
+    async fn due_job_leaves_a_task_in_review_with_a_stale_blocked_label_waiting_for_review() {
+        let tmp = tempdir().unwrap();
+        let cfg = write_config(tmp.path(), EXTERNAL_TASK_JOB);
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let repo = "owner/repo";
+        let (id, recording) = stale_blocked_external(&store, repo, TaskStatus::NeedsReview).await;
+        let backend: Arc<dyn ExternalBackend> = Arc::clone(&recording) as _;
+
+        tick(&cfg, &backend, Some(&store), repo, None)
+            .await
+            .unwrap();
+
+        let task = store.get(id).await.unwrap();
+        assert_eq!(task.status, TaskStatus::NeedsReview);
         assert_eq!(task.attempts, 1);
         assert!(recording.moves.lock().unwrap().is_empty());
         assert_eq!(*recording.creates.lock().unwrap(), 0);
