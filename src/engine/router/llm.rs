@@ -239,7 +239,7 @@ fn detect_error_envelope(value: &serde_json::Value) -> Option<String> {
         "max_tokens",
     ];
     for indicator in &error_indicators {
-        if let Some(pos) = raw_lower.find(indicator) {
+        if let Some(pos) = find_indicator(&raw_lower, indicator) {
             // Create a small snippet from the candidate text around the match.
             let start = pos.saturating_sub(30);
             let end = (pos + indicator.len() + 30).min(raw_lower.len());
@@ -251,6 +251,25 @@ fn detect_error_envelope(value: &serde_json::Value) -> Option<String> {
     }
 
     None
+}
+
+/// Byte offset of `indicator` in `haystack`. A numeric status code must stand alone, so a session
+/// ID like `ses_dc7f1429…` or a millisecond timestamp does not match `429`
+fn find_indicator(haystack: &str, indicator: &str) -> Option<usize> {
+    if !indicator.bytes().all(|b| b.is_ascii_digit()) {
+        return haystack.find(indicator);
+    }
+    let bytes = haystack.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    haystack
+        .match_indices(indicator)
+        .map(|(pos, _)| pos)
+        .find(|&pos| {
+            let end = pos + indicator.len();
+            let before_ok = pos == 0 || !is_word(bytes[pos - 1]);
+            let after_ok = end == bytes.len() || !is_word(bytes[end]);
+            before_ok && after_ok
+        })
 }
 
 /// Classify a router LLM non-zero exit failure by extracting meaningful error information
@@ -321,17 +340,21 @@ fn classify_router_llm_failure(agent: &str, stdout: &str, stderr: &str) -> Strin
             }
         }
 
-        // Try tolerant reparse to find embedded error envelopes
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout_trimmed)
-            && let Some(err_msg) = detect_error_envelope(&val)
+        // NDJSON never parses as one document, so look for an error envelope on each line
+        if let Some(err_msg) = agents::parse_ndjson(stdout_trimmed)
+            .iter()
+            .find_map(detect_error_envelope)
         {
             return err_msg;
         }
 
-        // Last resort: check for common error indicators in stdout.
-        // Since all error indicators are plain ASCII, we can use simple string search
-        // on the lowercased input for better performance.
-        let stdout_lower = stdout_trimmed.to_ascii_lowercase();
+        // Last resort: scan only the lines that are not JSON. A JSON line was checked above
+        // through its error fields, and its IDs and timestamps hold digit runs such as 429
+        let plain: Vec<&str> = stdout_trimmed
+            .lines()
+            .filter(|l| serde_json::from_str::<serde_json::Value>(l.trim()).is_err())
+            .collect();
+        let stdout_lower = plain.join("\n").to_ascii_lowercase();
         let error_indicators = [
             "rate limit",
             "overloaded",
@@ -349,7 +372,7 @@ fn classify_router_llm_failure(agent: &str, stdout: &str, stderr: &str) -> Strin
             "max_tokens",
         ];
         for indicator in &error_indicators {
-            if stdout_lower.contains(indicator) {
+            if find_indicator(&stdout_lower, indicator).is_some() {
                 return format!("error indicator '{indicator}' found in stdout");
             }
         }
@@ -1727,6 +1750,48 @@ mod tests {
         let stderr = "some warning here";
         let result = classify_router_llm_failure("opencode", stdout, stderr);
         assert_eq!(result, "router LLM produced only system/startup envelope");
+    }
+
+    #[test]
+    fn classify_opencode_ndjson_error_line_ignores_codes_in_session_ids() {
+        let stdout = concat!(
+            r#"{"type":"step_start","timestamp":1796236820179,"sessionID":"ses_dc7f14293ffe0a1b","part":{"id":"prt_5004011","type":"step-start"}}"#,
+            "\n",
+            r#"{"type":"error","timestamp":1796236820214,"sessionID":"ses_dc7f14293ffe0a1b","error":{"type":"provider.invalid-request","message":"Upstream request failed: Model is unavailable.","status":400}}"#,
+        );
+        let result = classify_router_llm_failure("opencode", stdout, "");
+        assert!(result.contains("Model is unavailable"), "got: {result}");
+        assert!(!result.contains("429"), "got: {result}");
+    }
+
+    #[test]
+    fn classify_ignores_status_codes_inside_ids_and_timestamps() {
+        let stdout = concat!(
+            r#"{"type":"step_start","timestamp":1764015000401,"sessionID":"ses_a500b401c403d","messageID":"msg_9529e503"}"#,
+            "\n",
+            r#"{"type":"step_finish","timestamp":1764015000429,"sessionID":"ses_a500b401c403d","part":{"id":"prt_42900"}}"#,
+        );
+        let result = classify_router_llm_failure("opencode", stdout, "stderr detail");
+        assert!(!result.contains("error indicator"), "got: {result}");
+        assert_eq!(result, "stderr detail");
+    }
+
+    #[test]
+    fn classify_plain_text_status_code_still_matches() {
+        let result = classify_router_llm_failure("claude", "HTTP 429 Too Many Requests", "");
+        assert_eq!(result, "error indicator '429' found in stdout");
+    }
+
+    #[test]
+    fn find_indicator_needs_whole_token_for_status_codes() {
+        assert_eq!(find_indicator("ses_dc7f14293ffe", "429"), None);
+        assert_eq!(find_indicator("1796236820429", "429"), None);
+        assert_eq!(find_indicator("status 429: slow down", "429"), Some(7));
+        assert_eq!(find_indicator("429", "429"), Some(0));
+        assert_eq!(
+            find_indicator("you are rate limited", "rate limit"),
+            Some(8)
+        );
     }
 
     // ── Unicode / multi-byte safety ───────────────────────────────────────────
