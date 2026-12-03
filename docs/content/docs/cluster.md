@@ -102,7 +102,7 @@ cluster:
 | `cluster.port` | `7420` | Port the cluster listens on, on the Tailscale address only |
 | `cluster.voters` | none | Node names of the voters, the same list on every machine. A machine not in the list is a learner |
 | `cluster.witness` | `false` | This machine votes but never leads and runs no agents. It must be in `voters` |
-| `cluster.auto_upgrade` | `false` | This machine upgrades itself to the highest orch version in the cluster. See [Automatic upgrades](#automatic-upgrades) |
+| `cluster.auto_upgrade` | `false` | This machine upgrades itself to the leader's orch version when it does not lead. See [Automatic upgrades](#automatic-upgrades) |
 | `cluster.lease_renew_secs` | `30` | How often a machine renews the lease on the runs it holds |
 | `cluster.lease_secs` | `90` | How long a lease lasts after a renewal. It is raised to at least two renewals |
 
@@ -306,12 +306,13 @@ A newer machine applies changes from older ones. Upgrade a voter that can lead f
 
 ### Automatic upgrades
 
-With `cluster.auto_upgrade: true`, a machine below the highest version in the cluster upgrades itself. It learns the versions from members that proved the secret. Without the setting, the machine only shows `needs upgrade` and waits for you.
+You upgrade the leader by hand. With `cluster.auto_upgrade: true`, a machine that does not lead upgrades itself to the version the leader runs. It learns the versions from members that proved the secret. Without the setting, the machine only shows `needs upgrade` and waits for you.
 
 Every minute the machine checks its peers, and it upgrades when all of these hold:
 
-- A peer runs a higher version. A machine never downgrades.
-- It is its turn. Of the members that answer, run a lower version and have the setting on, the one with the lowest node id goes first.
+- It does not lead. A leader never upgrades itself, also with the setting on.
+- The leader answered, and runs a higher version. With no leader known, the machine waits. A peer above the leader does not count, and a machine never downgrades.
+- It is its turn. Of the members that answer, run a lower version and upgrade themselves, the one with the lowest node id goes first.
 - It is a learner, or every other voter answers.
 - It has no task or review session running.
 
@@ -319,15 +320,19 @@ It then upgrades the way orch was installed, read from the path of the running b
 
 | Install | Command |
 |---|---|
-| Homebrew | `brew upgrade orch`. Brew installs the latest release, which can be newer than the cluster's version. The other machines then follow it |
-| cargo | `cargo binstall --no-confirm orch-cli@<version>`, the exact version, into the directory orch runs from. `cargo-binstall` must be next to orch or in the cargo bin directory, since the service has no shell `PATH` |
-| Other | None. The machine logs a warning once and stays in `needs upgrade` |
+| Homebrew | None. Brew installs only the latest release, which can be newer than the leader's, so the machine never upgrades itself |
+| cargo | `cargo binstall --no-confirm orch-cli@<version>`, the exact version, into the directory orch runs from. `cargo-binstall` must be next to orch or in the cargo bin directory, since the service has no shell `PATH`. Without it, none |
+| Other | None |
+
+A machine with no command logs one warning when the service starts and waits for you, like a machine with the setting off. While it is older than the leader, it applies no change from the newer version, so it takes no new task or review and cannot lead. It still votes and stores the log. `orch nodes` shows `needs upgrade to <version>`.
+
+When a machine shows `needs upgrade` and will not upgrade itself, the leader sends one message to the Telegram, Discord and Slack channels, for example `node-b runs 0.119.0 and needs 0.120.1. It was installed with Homebrew, so upgrade it by hand`. This covers a machine with the setting off and an install with no command. The leader keeps the version it reported in the KV store under `cluster:upgrade_notice:<node id>`, so a restart or a new leader does not send it again. A higher version sends a new message. With no channel configured, it sends nothing.
 
 A failed upgrade, for example a version that crates.io does not have yet, is retried after 5 minutes, then 10, up to 2 hours. `orch nodes` shows the last error as `upgrade failed: <error>` in `STATE`.
 
 Costs:
 
-- The service runs `brew` or `cargo binstall` on its own.
+- The service runs `cargo binstall` on its own. It never runs `brew`.
 - A bad release reaches every machine with the setting on within minutes.
 - While versions differ, older machines apply nothing. If they are a majority of the voters, decisions pause until they finish.
 

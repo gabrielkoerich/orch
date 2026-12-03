@@ -76,6 +76,7 @@ pub struct Versions {
     highest_peer: Mutex<Option<Version>>,
     auto_upgrade: bool,
     upgrade_error: Mutex<Option<String>>,
+    manual: Mutex<Option<String>>,
 }
 
 impl Versions {
@@ -86,10 +87,11 @@ impl Versions {
             highest_peer: Mutex::new(None),
             auto_upgrade: false,
             upgrade_error: Mutex::new(None),
+            manual: Mutex::new(None),
         }
     }
 
-    /// `cluster.auto_upgrade`: the node upgrades itself to the highest version in the cluster
+    /// `cluster.auto_upgrade`: a node that does not lead upgrades itself to the leader's version
     #[must_use]
     pub fn with_auto_upgrade(mut self, on: bool) -> Self {
         self.auto_upgrade = on;
@@ -115,12 +117,16 @@ impl Versions {
             .unwrap_or_else(PoisonError::into_inner) = err;
     }
 
-    /// The version this node upgrades to: the highest a peer reported or an entry asked for, when
-    /// it is above its own
-    pub fn target(&self) -> Option<Version> {
-        let mine = self.mine?;
-        let highest = self.highest_peer().max(self.needs_upgrade())?;
-        (highest > mine).then_some(highest)
+    /// Why this install never upgrades itself although `cluster.auto_upgrade` is on, or None
+    pub fn manual(&self) -> Option<String> {
+        self.manual
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_manual(&self, why: Option<String>) {
+        *self.manual.lock().unwrap_or_else(PoisonError::into_inner) = why;
     }
 
     pub fn mine(&self) -> Option<Version> {
