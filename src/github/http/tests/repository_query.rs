@@ -288,3 +288,64 @@ async fn batch_fetch_pr_review_data_errors_keep_their_text() {
             .is_empty()
     );
 }
+
+#[test]
+fn repository_query_keeps_the_aliases_unchanged() {
+    let aliases = "pr1: pullRequest(number: 1) { merged state }\n  pr2: pullRequest(number: 2) { merged state }";
+
+    let query = repository_query(aliases);
+
+    assert!(query.contains("$owner"));
+    assert!(query.contains("$name"));
+    assert!(query.contains(aliases));
+    assert_eq!(query, wrapped(aliases));
+}
+
+#[tokio::test]
+async fn graphql_repository_returns_the_repository_object() {
+    let server = MockServer::start().await;
+    mock_graphql(
+        &server,
+        serde_json::json!({ "data": { "repository": { "a": 1 } } }),
+    )
+    .await;
+    let (gh, _guard) = client(&server);
+
+    let repo = gh.graphql_repository("o/r", "a: id").await.unwrap();
+
+    assert_eq!(repo, serde_json::json!({ "a": 1 }));
+    let bodies = sent_bodies(&server).await;
+    assert_eq!(bodies[0]["query"], wrapped("a: id"));
+    assert_eq!(
+        bodies[0]["variables"],
+        serde_json::json!({ "owner": "o", "name": "r" })
+    );
+}
+
+#[tokio::test]
+async fn graphql_repository_rejects_a_repo_without_a_slash() {
+    let server = MockServer::start().await;
+    let (gh, _guard) = client(&server);
+
+    let err = gh
+        .graphql_repository("not-a-slug", "a: id")
+        .await
+        .unwrap_err();
+
+    assert!(err.to_string().contains("invalid repo format: not-a-slug"));
+    assert!(sent_bodies(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn graphql_repository_fails_without_data_repository() {
+    let server = MockServer::start().await;
+    mock_graphql(&server, serde_json::json!({ "data": {} })).await;
+    let (gh, _guard) = client(&server);
+
+    let err = gh.graphql_repository("o/r", "a: id").await.unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("missing /data/repository in GraphQL response")
+    );
+}
