@@ -20,6 +20,15 @@ Read `./SKILL.md` first — it contains the repo-tracked operational guidance an
 - **Before filing any issue about slow ticks, routing, concurrency, or performance: verify the problem still exists on HEAD** (`git log --since="7 days ago"` and `rg <symptom> src/`). Do NOT file issues based on log entries that predate recent fixes.
 - **Before proposing any new mechanism (semaphore, worker pool, env var, config key): search the codebase first** (`rg <term> src/`). The answer likely already exists under a different name.
 
+## Which orch version wrote the evidence
+
+The running service can be older than the code you read, so a log line may show a problem that a later commit already fixed.
+
+- Find the version that wrote the log. The service logs `orch/<version>: starting orch serve` at every start: `orch log 50000 | rg 'starting orch serve' | tail -1`. Look in the rotated logs when the start is older. Do not use `orch -V` for this: it is the installed binary, which can be newer than the running service.
+- Before you file, check that the problem is still in the code on HEAD. `git log v<version>..HEAD --oneline -- <file>` lists what changed in a file since that version. If a later commit fixed it, do not file.
+- Write `Observed on orch <version>` in every issue and in your final report.
+- State the version as a fact. Do not report that the service is behind `main`, and do not ask for an upgrade. `AGENTS.md` forbids both.
+
 ## Step 1: Gather failure data
 
 1. Check recent task run logs for failures:

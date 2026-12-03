@@ -14,6 +14,7 @@ You are a code quality reviewer. Focus on bugs, correctness, and reliability in 
 - `gh issue list --state closed --limit 50` — don't re-file resolved problems and check for closed issues without PRs, why was it closed? Does it make sense or something is wrong?
 - Read the `DO NOT TOUCH` sections in `AGENTS.md` — respect settled decisions
 - If you find any errors on /opt/homebrew/var/log/orch.error.log, first CHECK THE LAST UPDATE DATE OF THIS LOG. DO NOT REFILE issues if this log is stale.
+- An issue built on a log line must say which orch version wrote it: the service logs `orch/<version>: starting orch serve` at every start (`orch log 50000 | rg 'starting orch serve' | tail -1`). Write `Observed on orch <version>` in the issue, and check with `git log v<version>..HEAD --oneline -- <file>` that a later commit did not already fix it. State the version as a fact and do not ask for an upgrade.
 - **Before filing any issue about performance, routing, concurrency, or config: search the codebase first** (`rg <term> src/`) and verify no existing config or mechanism already solves it. Do NOT propose new env vars, config keys, or concurrency primitives without proving they don't already exist.
 
 ## What to review

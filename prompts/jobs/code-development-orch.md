@@ -20,6 +20,15 @@ You are a planning agent for orch. Your job is to find high-value improvements a
 9. **Architecture/documentation gaps** - read `docs/architecture.md`, `AGENTS.md`, and related docs for documented TODOs, drift between docs and implementation, or missing glue between components.
 10. **Test coverage** - find missing tests for new features, key workflows, regressions, and important failure paths where better coverage would unlock safer development.
 
+## Which orch version wrote the evidence
+
+The running service can be older than the code you read, so a log line may show a problem that a later commit already fixed.
+
+- Find the version that wrote the log. The service logs `orch/<version>: starting orch serve` at every start: `orch log 50000 | rg 'starting orch serve' | tail -1`. Look in the rotated logs when the start is older. Do not use `orch -V` for this: it is the installed binary, which can be newer than the running service.
+- Before you file, check that the problem is still in the code on HEAD. `git log v<version>..HEAD --oneline -- <file>` lists what changed in a file since that version. If a later commit fixed it, do not file.
+- Write `Observed on orch <version>` in every issue and in your final report.
+- State the version as a fact. Do not report that the service is behind `main`, and do not ask for an upgrade. `AGENTS.md` forbids both.
+
 ## Before creating tasks
 
 - `git log --since="7 days ago" --oneline` — don't file tasks for recently fixed problems

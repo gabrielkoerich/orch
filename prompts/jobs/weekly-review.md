@@ -27,6 +27,15 @@ End-of-week review covering the last 7 days. Your output is a summary post, and 
 8. Performance bottlenecks (slow syncs, lock contention, API rate limits, dead models)?
 9. Does current operational behavior still match `./SKILL.md` and the settled repo policy?
 
+## Which orch version wrote the evidence
+
+The running service can be older than the code you read, so a log line may show a problem that a later commit already fixed.
+
+- Find the version that wrote the log. The service logs `orch/<version>: starting orch serve` at every start: `orch log 50000 | rg 'starting orch serve' | tail -1`. Look in the rotated logs when the start is older. Do not use `orch -V` for this: it is the installed binary, which can be newer than the running service.
+- Before you file, check that the problem is still in the code on HEAD. `git log v<version>..HEAD --oneline -- <file>` lists what changed in a file since that version. If a later commit fixed it, do not file.
+- Write `Observed on orch <version>` in the post and in every issue.
+- State the version as a fact. Do not report that the service is behind `main`, and do not ask for an upgrade. `AGENTS.md` forbids both.
+
 ## Write the summary
 
 Save to `./docs/content/posts/weekly-review-YYYY-MM-DD.md` (today's UTC date).
