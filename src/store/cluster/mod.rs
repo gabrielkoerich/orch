@@ -166,6 +166,9 @@ pub struct Member {
     /// Why the peer does not take this leader's entries. Only a leader knows
     #[serde(default)]
     pub problem: Option<Failure>,
+    /// Log entries the leader has that the peer has not confirmed. Only a leader knows
+    #[serde(default)]
+    pub behind: Option<u64>,
 }
 
 /// The voters that take entries, when the machine that answered leads. None on a follower
@@ -233,6 +236,8 @@ pub fn members(node: &Node) -> Vec<Member> {
     let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
     let leads = m.current_leader == Some(m.id);
     let failures = node.health.failures();
+    let last = m.last_log_index;
+    let matched = m.replication.clone().unwrap_or_default();
     membership
         .nodes()
         .map(|(id, n)| {
@@ -252,9 +257,20 @@ pub fn members(node: &Node) -> Vec<Member> {
                     manual: node.versions.manual(),
                 }),
                 problem: (leads && !me).then(|| failures.get(id).cloned()).flatten(),
+                behind: (leads && !me)
+                    .then(|| {
+                        entries_behind(last, matched.get(id).copied().flatten().map(|l| l.index))
+                    })
+                    .flatten(),
             }
         })
         .collect()
+}
+
+/// How many entries a peer lacks, from the leader's last index and the last one the peer confirmed
+fn entries_behind(last: Option<u64>, matched: Option<u64>) -> Option<u64> {
+    let last = last?;
+    Some(matched.map_or(last + 1, |m| last.saturating_sub(m)))
 }
 
 /// Id of the node when orch runs alone
@@ -262,6 +278,13 @@ pub const SINGLE_NODE_ID: NodeId = 1;
 
 /// How long a leader waits for the majority before it gives up on a GitHub write
 pub const MAJORITY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// openraft has one number for the heartbeat and for the time a send of entries may take. At
+/// 250 ms, half of the sends to a node 170 ms away timed out
+const HEARTBEAT_MS: u64 = 1000;
+
+/// The cluster tests run on one machine and wait for many elections, so they keep the short one
+const TEST_HEARTBEAT_MS: u64 = 250;
 
 /// One chunk is up to 3 MiB and goes as JSON, so a slow link needs far more than a heartbeat
 const SNAPSHOT_CHUNK_TIMEOUT_MS: u64 = 60_000;
@@ -271,11 +294,20 @@ const SNAPSHOT_CHUNK_TIMEOUT_MS: u64 = 60_000;
 const SNAPSHOT_CHUNK_BYTES: u64 = 256 * 1024;
 
 fn config() -> anyhow::Result<openraft::Config> {
+    config_with(if cfg!(test) {
+        TEST_HEARTBEAT_MS
+    } else {
+        HEARTBEAT_MS
+    })
+}
+
+fn config_with(heartbeat_ms: u64) -> anyhow::Result<openraft::Config> {
     Ok(openraft::Config {
         cluster_name: "orch".into(),
-        heartbeat_interval: 250,
-        election_timeout_min: 1000,
-        election_timeout_max: 2000,
+        // Also the time one send of log entries may take, so it must cover a far node's round trip
+        heartbeat_interval: heartbeat_ms,
+        election_timeout_min: heartbeat_ms * 4,
+        election_timeout_max: heartbeat_ms * 8,
         // openraft allows 200 ms per snapshot chunk, less than one round trip to a far node
         install_snapshot_timeout: SNAPSHOT_CHUNK_TIMEOUT_MS,
         snapshot_max_chunk_size: SNAPSHOT_CHUNK_BYTES,

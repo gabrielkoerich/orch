@@ -225,6 +225,7 @@ mod tests {
             needs_upgrade: None,
             answered: answered.then(Answered::default),
             problem: None,
+            behind: None,
         }
     }
 

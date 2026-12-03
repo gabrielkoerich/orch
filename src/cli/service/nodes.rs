@@ -69,6 +69,10 @@ pub async fn run() -> anyhow::Result<()> {
         if let Some(problem) = &problem {
             state.push(problem.as_str());
         }
+        let behind = m.behind.and_then(behind_text);
+        if let Some(behind) = &behind {
+            state.push(behind.as_str());
+        }
         println!(
             "{name:<20} {:<22} {role:<8} {version:<10} {}",
             m.addr,
@@ -102,6 +106,15 @@ fn leader_state(members: &[cluster::Member]) -> String {
 }
 
 /// Why a peer does not take the leader's entries, in the words `orch nodes` uses
+/// None for a peer that has every entry, so a healthy cluster prints nothing more
+fn behind_text(entries: u64) -> Option<String> {
+    match entries {
+        0 => None,
+        1 => Some("1 entry behind".into()),
+        n => Some(format!("{n} entries behind")),
+    }
+}
+
 fn problem_text(failure: &Failure) -> String {
     match failure {
         Failure::Rejects { status } => format!("rejects entries ({status})"),
@@ -213,6 +226,7 @@ mod tests {
             needs_upgrade: None,
             answered: None,
             problem,
+            behind: None,
         }
     }
 
@@ -275,5 +289,12 @@ mod tests {
         assert!(out.contains("online   1 "), "{out}");
         assert!(out.contains("offline  0 "), "{out}");
         assert!(out.contains("* hosted on one node only"), "{out}");
+    }
+
+    #[test]
+    fn a_peer_in_sync_prints_nothing_and_a_late_one_its_count() {
+        assert_eq!(behind_text(0), None);
+        assert_eq!(behind_text(1).as_deref(), Some("1 entry behind"));
+        assert_eq!(behind_text(240).as_deref(), Some("240 entries behind"));
     }
 }

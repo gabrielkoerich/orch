@@ -47,7 +47,7 @@ The voters elect the leader. You do not set it, and openraft 0.9 cannot hand lea
 - A witness votes but never starts an election, so it never leads.
 - A learner never votes and never leads.
 
-So to keep the leader on two always-on machines, make them the two voters that can lead and add a witness as the third vote. The leader stays leader until it stops or loses its connection to the majority. Then the other voter takes over within about two seconds.
+So to keep the leader on two always-on machines, make them the two voters that can lead and add a witness as the third vote. The leader stays leader until it stops or loses its connection to the majority. Then the other voter takes over within about eight seconds.
 
 ### Timing
 
@@ -55,11 +55,13 @@ The timing is fixed in `src/store/cluster/mod.rs` and has no setting.
 
 | What | Limit |
 |---|---|
-| Heartbeat, and the time one send of log entries may take | 250 ms |
-| Election timeout | 1 to 2 s |
+| Heartbeat, and the time one send of log entries may take | 1 s |
+| Election timeout | 4 to 8 s |
 | One snapshot chunk, up to 256 KiB | 60 s |
 
-A machine that joins or falls far behind gets a snapshot. openraft allows 200 ms per chunk by default, which a machine on another continent never meets, so orch sets 60 s. A chunk goes as JSON, which takes up to four times its size, so orch sends 256 KiB chunks instead of openraft's 3 MiB. That keeps a request under the 2 MiB body a machine accepts. The limit stays at 2 MiB, because a machine reads the body before it checks the secret. The cost is that a dead peer holds one snapshot send for up to a minute. A send of log entries to a machine more than about 100 ms away can pass the 250 ms limit and is sent again, so keep the machines that can lead close to each other.
+A machine that joins or falls far behind gets a snapshot. openraft allows 200 ms per chunk by default, which a machine on another continent never meets, so orch sets 60 s. A chunk goes as JSON, which takes up to four times its size, so orch sends 256 KiB chunks instead of openraft's 3 MiB. That keeps a request under the 2 MiB body a machine accepts. The limit stays at 2 MiB, because a machine reads the body before it checks the secret. The cost is that a dead peer holds one snapshot send for up to a minute. openraft has one number for the heartbeat and for the time a send of log entries may take. At 250 ms, about half of the sends to a machine 170 ms away timed out, so orch uses 1 s. The cost is a slower failover: the election timeout is four to eight heartbeats, so a new leader takes up to eight seconds instead of two.
+
+On the leader, `orch nodes` shows `N entries behind` for a peer that has not confirmed every log entry. A peer in sync shows nothing.
 
 ## Sizes
 
