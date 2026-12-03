@@ -127,12 +127,21 @@ export interface ClusterNode {
   version: string | null;
   needs_upgrade: string | null;
   upgrade_error: string | null;
+  problem: string | null;
   projects: string[];
   running: Card[];
 }
 
+export interface ClusterMajority {
+  ready: number;
+  voters: number;
+  needed: number;
+  holds: boolean;
+}
+
 export interface ClusterView {
   enabled: boolean;
+  majority: ClusterMajority | null;
   nodes: ClusterNode[];
 }
 

@@ -35,7 +35,8 @@ use super::shutdown;
 use super::startup::{
     check_and_notify_upgrade, fetch_latest_release_version, init_project_engines,
     open_shared_store, read_project_channel_config, reconcile_startup_estimates,
-    reconcile_startup_worktrees, send_startup_escalation_notification, should_run_upgrade_check,
+    reconcile_startup_worktrees, send_cluster_alert, send_startup_escalation_notification,
+    should_run_upgrade_check,
 };
 use crate::channels::github;
 use crate::channels::github::is_transient_bind_error;
@@ -57,6 +58,7 @@ use crate::engine::{
 use crate::github::app;
 use crate::security::secret_ref;
 use crate::store::cluster::lease::Lease;
+use crate::store::cluster::Node;
 use crate::store::cluster::local;
 use crate::store::cluster::registry as cluster_registry;
 use crate::sys::home;
@@ -470,6 +472,20 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
     let mut channel_registry = ChannelRegistry::new();
     let clustered = store.node().is_some();
     let mut leader_channels = Vec::new();
+
+    // The leader tells the channels when it loses its majority, with no cluster write
+    if let Some(node) = store.node() {
+        let mut alerts = node.subscribe_alerts();
+        tokio::spawn(async move {
+            loop {
+                match alerts.recv().await {
+                    Ok(alert) => send_cluster_alert(&alert).await,
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return,
+                }
+            }
+        });
+    }
 
     // Try to initialize Telegram channel
     if let Ok(token) = secret_ref::config_secret("channels.telegram.bot_token").await
@@ -1341,8 +1357,13 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
         tokio::select! {
             _ = interval.tick() => {
                 let tick_start = Instant::now();
+                // A leader without a majority cannot commit, so the phases that write wait for it
+                let no_majority = store.node().and_then(Node::no_majority);
+                if let Some(q) = no_majority {
+                    tracing::error!("tick skipped: this machine leads without a majority, so no write can commit. {q}");
+                }
 
-                if clustered && registry_written.is_none_or(|at| at.elapsed() >= cluster_registry::HEARTBEAT) {
+                if clustered && no_majority.is_none() && registry_written.is_none_or(|at| at.elapsed() >= cluster_registry::HEARTBEAT) {
                     registry_written = Some(Instant::now());
                     registry::publish(&store, &hosted_repos(&project_engines), &router, config.max_parallel).await;
                     sync_cluster_projects(
@@ -1364,7 +1385,7 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                 }
 
                 let lease = Lease::load();
-                if clustered && leases_renewed.is_none_or(|at| at.elapsed() >= lease.renew) {
+                if clustered && no_majority.is_none() && leases_renewed.is_none_or(|at| at.elapsed() >= lease.renew) {
                     leases_renewed = Some(Instant::now());
                     registry::renew_leases(&store, lease);
                 }
@@ -1426,33 +1447,35 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                 }
 
                 // Core tick: poll tasks for all projects
-                tick::tick_all(
-                    &project_engines,
-                    &tmux,
-                    &capture_for_tick,
-                    &semaphore,
-                    &config,
-                    &router,
-                    &weight_tx,
-                    &dispatching,
-                    Some(&transport),
-                    &active_repos,
-                    &auto_merge_in_flight,
-                ).await;
+                if no_majority.is_none() {
+                    tick::tick_all(
+                        &project_engines,
+                        &tmux,
+                        &capture_for_tick,
+                        &semaphore,
+                        &config,
+                        &router,
+                        &weight_tx,
+                        &dispatching,
+                        Some(&transport),
+                        &active_repos,
+                        &auto_merge_in_flight,
+                    ).await;
 
-                // A cluster node starts the runs the leader assigned to it
-                tick::worker::run_assigned(
-                    &project_engines,
-                    tick::worker::Worker {
-                        tmux: &tmux,
-                        capture: &capture_for_tick,
-                        semaphore: &semaphore,
-                        review_semaphore: &review_semaphore,
-                        router: &router,
-                        weight_tx: &weight_tx,
-                        dispatching: &dispatching,
-                    },
-                ).await;
+                    // A cluster node starts the runs the leader assigned to it
+                    tick::worker::run_assigned(
+                        &project_engines,
+                        tick::worker::Worker {
+                            tmux: &tmux,
+                            capture: &capture_for_tick,
+                            semaphore: &semaphore,
+                            review_semaphore: &review_semaphore,
+                            router: &router,
+                            weight_tx: &weight_tx,
+                            dispatching: &dispatching,
+                        },
+                    ).await;
+                }
 
                 // Drain pending weight signals after tick processing so the router
                 // learns from outcomes produced by this iteration's task dispatches.
@@ -1470,7 +1493,7 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                     was_leader = leader;
                 }
 
-                if schedule.due(&config, Instant::now()) {
+                if no_majority.is_none() && schedule.due(&config, Instant::now()) {
                     if sync_in_progress.compare_exchange(
                         false,
                         true,

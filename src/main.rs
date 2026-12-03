@@ -1231,7 +1231,10 @@ async fn async_main() -> anyhow::Result<()> {
 
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env().add_directive("orch=info".parse()?),
+            tracing_subscriber::EnvFilter::from_default_env()
+                .add_directive("orch=info".parse()?)
+                // One line per failed append buried the log, orch logs the peer's state instead
+                .add_directive("openraft::replication=off".parse()?),
         )
         .init();
 
@@ -1503,6 +1506,7 @@ async fn async_main() -> anyhow::Result<()> {
             }
             ServiceAction::Status => {
                 cli::service::status()?;
+                cli::service::nodes::print_majority().await;
             }
             ServiceAction::Install { force } => {
                 cli::service::install(force)?;

@@ -17,7 +17,17 @@ use crate::store::cluster::{self, Member, discovery};
 struct Cluster {
     /// False with no `cluster` section, when orch runs on this machine only
     enabled: bool,
+    /// Set when this machine leads: how many voters take its entries
+    majority: Option<Majority>,
     nodes: Vec<NodeView>,
+}
+
+#[derive(Serialize)]
+struct Majority {
+    ready: usize,
+    voters: usize,
+    needed: usize,
+    holds: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -40,6 +50,8 @@ struct NodeView {
     version: Option<String>,
     needs_upgrade: Option<String>,
     upgrade_error: Option<String>,
+    /// Why the peer does not take this leader's entries
+    problem: Option<String>,
     projects: Vec<String>,
     running: Vec<Card>,
 }
@@ -55,6 +67,7 @@ struct Row {
     version: Option<String>,
     needs_upgrade: Option<String>,
     upgrade_error: Option<String>,
+    problem: Option<String>,
     projects: Vec<String>,
     running: Vec<Task>,
 }
@@ -107,6 +120,7 @@ fn rows(members: &[Member], entries: &[Entry], running: &[Task], now: DateTime<U
                     .map(|v| v.to_string()),
                 needs_upgrade: m.needs_upgrade.map(|v| v.to_string()),
                 upgrade_error: m.answered.as_ref().and_then(|a| a.upgrade_error.clone()),
+                problem: m.problem.as_ref().map(ToString::to_string),
                 projects: entry.map(|e| e.projects.clone()).unwrap_or_default(),
             }
         })
@@ -129,6 +143,7 @@ fn rows(members: &[Member], entries: &[Entry], running: &[Task], now: DateTime<U
             version: e.version.map(|v| v.to_string()),
             needs_upgrade: None,
             upgrade_error: None,
+            problem: None,
             projects: e.projects.clone(),
             running: tasks_of(&e.node),
         });
@@ -146,11 +161,18 @@ pub(super) async fn nodes(State(app): State<App>, headers: HeaderMap) -> Respons
     let Some(node) = app.store.node().filter(|n| !n.name().is_empty()) else {
         return Json(Cluster {
             enabled: false,
+            majority: None,
             nodes: Vec::new(),
         })
         .into_response();
     };
     let members = cluster::describe(node).await;
+    let majority = cluster::quorum_of(&members).map(|q| Majority {
+        ready: q.ready,
+        voters: q.voters,
+        needed: q.needed(),
+        holds: q.holds(),
+    });
     let entries = match registry::read(&app.store).await {
         Ok(e) => e,
         Err(e) => return internal(&e),
@@ -171,6 +193,7 @@ pub(super) async fn nodes(State(app): State<App>, headers: HeaderMap) -> Respons
             version: row.version,
             needs_upgrade: row.needs_upgrade,
             upgrade_error: row.upgrade_error,
+            problem: row.problem,
             projects: row.projects,
             running: cards(&app.store, row.running).await,
         });
@@ -178,6 +201,7 @@ pub(super) async fn nodes(State(app): State<App>, headers: HeaderMap) -> Respons
 
     Json(Cluster {
         enabled: true,
+        majority,
         nodes,
     })
     .into_response()
@@ -200,6 +224,7 @@ mod tests {
             version: Some(Version::current()),
             needs_upgrade: None,
             answered: answered.then(Answered::default),
+            problem: None,
         }
     }
 

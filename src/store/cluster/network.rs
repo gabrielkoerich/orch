@@ -16,9 +16,9 @@ use hmac::Mac;
 use openraft::BasicNode;
 use openraft::error::ClientWriteError;
 use openraft::error::{
-    InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError, Unreachable,
+    InstallSnapshotError, RPCError, RaftError, RemoteError, Unreachable,
 };
-use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+use openraft::network::{Backoff, RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
@@ -28,6 +28,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use subtle::ConstantTimeEq;
 
+use super::health::{Failure, Health, Waits};
 use super::version::{Version, Versions};
 use super::{NodeId, Raft, Reply, Request, TypeConfig};
 
@@ -368,6 +369,8 @@ pub(crate) async fn forward(
 pub(crate) struct HttpNetwork {
     pub secret: Arc<str>,
     pub version: Version,
+    pub health: Arc<Health>,
+    pub waits: Waits,
 }
 
 impl RaftNetworkFactory<TypeConfig> for HttpNetwork {
@@ -379,6 +382,9 @@ impl RaftNetworkFactory<TypeConfig> for HttpNetwork {
             addr: node.addr.clone(),
             secret: Arc::clone(&self.secret),
             version: self.version.to_string(),
+            health: Arc::clone(&self.health),
+            waits: self.waits,
+            last: None,
         }
     }
 }
@@ -388,43 +394,84 @@ pub(crate) struct Peer {
     addr: String,
     secret: Arc<str>,
     version: String,
+    health: Arc<Health>,
+    waits: Waits,
+    /// Why the last RPC failed, which sets the first wait of the backoff openraft asks for next
+    last: Option<Failure>,
+}
+
+/// The coarse reason a request to a peer failed
+fn failure_of(e: &reqwest::Error) -> Failure {
+    if let Some(status) = e.status() {
+        Failure::Rejects {
+            status: status.as_u16(),
+        }
+    } else if e.is_timeout() {
+        Failure::Timeout
+    } else if e.is_connect() {
+        Failure::Refused
+    } else {
+        Failure::Unreadable
+    }
 }
 
 impl Peer {
+    /**
+     * Every failure on the way is `Unreachable`, the one error openraft backs off on, so a peer that
+     * rejects or does not answer is not sent the same entries again at once. The request stops at
+     * the soft TTL, before openraft's own timeout turns it into an error it retries at once
+     **/
     async fn send<Req, Resp, E>(
-        &self,
+        &mut self,
         path: &str,
         req: Req,
         option: &RPCOption,
+        replicates: bool,
     ) -> Result<Resp, RPCError<NodeId, BasicNode, RaftError<NodeId, E>>>
     where
         Req: Serialize,
         Resp: DeserializeOwned,
         E: error::Error + DeserializeOwned,
     {
-        let res = CLIENT
+        let res = self.call(path, req, option).await;
+        let failure = res.as_ref().err().map(failure_of);
+        if replicates {
+            self.health.record(self.target, failure.clone());
+        }
+
+        let body = match res {
+            Ok(body) => body,
+            Err(e) => {
+                self.last = failure;
+                return Err(RPCError::Unreachable(Unreachable::new(&e)));
+            }
+        };
+        self.last = None;
+        body.map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))
+    }
+
+    async fn call<Req, Resp, E>(
+        &self,
+        path: &str,
+        req: Req,
+        option: &RPCOption,
+    ) -> Result<Result<Resp, RaftError<NodeId, E>>, reqwest::Error>
+    where
+        Req: Serialize,
+        Resp: DeserializeOwned,
+        E: error::Error + DeserializeOwned,
+    {
+        CLIENT
             .post(format!("http://{}/raft/{path}", self.addr))
             .header(SECRET_HEADER, &*self.secret)
             .header(VERSION_HEADER, &self.version)
-            .timeout(option.hard_ttl())
+            .timeout(option.soft_ttl())
             .json(&req)
             .send()
-            .await
-            .map_err(|e| {
-                if e.is_connect() {
-                    RPCError::Unreachable(Unreachable::new(&e))
-                } else {
-                    RPCError::Network(NetworkError::new(&e))
-                }
-            })?;
-        let res = res
-            .error_for_status()
-            .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
-        let body: Result<Resp, RaftError<NodeId, E>> = res
+            .await?
+            .error_for_status()?
             .json()
             .await
-            .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
-        body.map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))
     }
 }
 
@@ -434,7 +481,7 @@ impl RaftNetwork<TypeConfig> for Peer {
         req: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
-        self.send("append", req, &option).await
+        self.send("append", req, &option, true).await
     }
 
     async fn install_snapshot(
@@ -445,14 +492,19 @@ impl RaftNetwork<TypeConfig> for Peer {
         InstallSnapshotResponse<NodeId>,
         RPCError<NodeId, BasicNode, RaftError<NodeId, InstallSnapshotError>>,
     > {
-        self.send("snapshot", req, &option).await
+        self.send("snapshot", req, &option, true).await
     }
 
+    /// A vote says nothing about whether the peer takes entries, so it leaves the health alone
     async fn vote(
         &mut self,
         req: VoteRequest<NodeId>,
         option: RPCOption,
     ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
-        self.send("vote", req, &option).await
+        self.send("vote", req, &option, false).await
+    }
+
+    fn backoff(&self) -> Backoff {
+        Backoff::new(self.waits.after(self.last.as_ref()))
     }
 }

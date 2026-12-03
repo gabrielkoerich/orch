@@ -8,6 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process;
 use std::slice;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 
 use super::*;
 use crate::store::DepSource;
@@ -17,10 +18,14 @@ use crate::store::NewTask;
 use crate::store::Task;
 use crate::store::TaskStatus;
 use crate::store::kv;
+use axum::Json;
 use axum::http::HeaderMap;
+use axum::http::StatusCode;
 use axum::http::header;
+use axum::response::IntoResponse;
 use axum::routing;
 use openraft::{RaftSnapshotBuilder, RaftStorage};
+use health::Waits;
 use version::{Version, Versions};
 
 async fn open(dir: &Path) -> TaskStore {
@@ -562,6 +567,48 @@ async fn start_member_on(
             auto_upgrade: false,
         },
         listener,
+    )
+    .await
+    .unwrap();
+    Member { store, node }
+}
+
+/// Short timers, so a test sees backoff, the waiting state and a write timeout within seconds
+fn quick() -> Timing {
+    Timing {
+        waits: Waits {
+            unreachable: Duration::from_millis(200),
+            rejected: Duration::from_millis(200),
+            cap: Duration::from_secs(2),
+        },
+        write_timeout: Duration::from_secs(2),
+        watch_every: Duration::from_millis(100),
+        ..Timing::default()
+    }
+}
+
+async fn start_quick(
+    dir: &Path,
+    id: NodeId,
+    voters: &BTreeMap<NodeId, String>,
+    listener: TcpListener,
+) -> Member {
+    let store = open(dir).await;
+    let node = start_node_with(
+        &store,
+        &dir.join("raft.db"),
+        NodeConfig {
+            name: format!("node{id}"),
+            id,
+            addr: voters[&id].clone(),
+            secret: "s3cret".into(),
+            voters: voters.clone(),
+            elect: true,
+            version: Version::current(),
+            auto_upgrade: false,
+        },
+        listener,
+        quick(),
     )
     .await
     .unwrap();
@@ -1468,4 +1515,215 @@ fn a_snapshot_chunk_fits_a_default_request_body() {
 
     // axum's default limit, which a peer on an older version still has
     assert!(body.len() < 2 * 1024 * 1024, "{} bytes", body.len());
+}
+
+/// A voter that refuses every vote and answers each append with 422, or with a success when told
+#[derive(Clone, Default)]
+struct Rejecting {
+    accept: Arc<AtomicBool>,
+    /// When each append came, and whether it was rejected
+    appends: Arc<Mutex<Vec<(Instant, bool)>>>,
+}
+
+impl Rejecting {
+    async fn serve(&self, listener: TcpListener) {
+        let me = self.clone();
+        let append = move || {
+            let me = me.clone();
+            async move {
+                let accept = me.accept.load(Ordering::SeqCst);
+                me.appends.lock().unwrap().push((Instant::now(), !accept));
+                if accept {
+                    Json(Ok::<_, RaftError<NodeId>>(AppendEntriesResponse::<NodeId>::Success))
+                        .into_response()
+                } else {
+                    StatusCode::UNPROCESSABLE_ENTITY.into_response()
+                }
+            }
+        };
+        let app = axum::Router::new()
+            .route("/raft/append", routing::post(append))
+            .route(
+                "/raft/vote",
+                routing::post(|| async { StatusCode::UNPROCESSABLE_ENTITY }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+    }
+
+    fn rejected_since(&self, since: Instant) -> Vec<Instant> {
+        self.appends
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(at, rejected)| *rejected && *at >= since)
+            .map(|(at, _)| *at)
+            .collect()
+    }
+
+    fn accepted(&self) -> usize {
+        self.appends.lock().unwrap().iter().filter(|(_, r)| !r).count()
+    }
+}
+
+async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+
+        time::sleep(Duration::from_millis(50)).await;
+    }
+
+    panic!("{what} never happened");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_rejects_entries_gets_few_attempts_and_the_wait_resets_after_a_success() {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (voters, mut listeners) = voters(3).await;
+    let fake = Rejecting::default();
+    fake.serve(listeners.remove(&3).unwrap()).await;
+    let mut members = BTreeMap::new();
+    for id in 1..=2 {
+        let dir = dirs[usize::try_from(id - 1).unwrap()].path();
+        let m = start_quick(dir, id, &voters, listeners.remove(&id).unwrap()).await;
+        members.insert(id, m);
+    }
+
+    let leader = leader_of(&members).await;
+    let lead = &members[&leader];
+    // The majority holds, so the cluster commits as before
+    lead.store.kv_set("cooldown:claude", "1").await.unwrap();
+
+    let start = Instant::now();
+    wait_until("a rejected append", || !fake.rejected_since(start).is_empty()).await;
+    let first = fake.rejected_since(start)[0];
+    time::sleep_until(first + Duration::from_secs(3)).await;
+    let window: Vec<Instant> = fake
+        .rejected_since(first)
+        .into_iter()
+        .filter(|at| *at < first + Duration::from_secs(3))
+        .collect();
+    // Waits of 0.2, 0.4, 0.8 and 1.6 s, each plus up to one heartbeat. Without them it is hundreds
+    assert!(
+        window.len() <= 8,
+        "{} attempts in 3 s: {window:?}",
+        window.len()
+    );
+    let seen = super::members(&lead.node);
+    let peer = seen.iter().find(|m| m.id == 3).unwrap();
+    assert_eq!(peer.problem, Some(Failure::Rejects { status: 422 }));
+    assert_eq!(
+        quorum_of(&seen),
+        Some(Quorum {
+            ready: 2,
+            voters: 3
+        }),
+        "the majority holds with one peer rejecting"
+    );
+    wait_until("the leader to see 2 of 3 voters", || {
+        lead.node.health.quorum().is_some_and(Quorum::holds)
+    })
+    .await;
+    assert!(lead.node.no_majority().is_none(), "the majority holds");
+
+    fake.accept.store(true, Ordering::SeqCst);
+    wait_until("an accepted append", || fake.accepted() > 0).await;
+    let seen = super::members(&lead.node);
+    assert_eq!(
+        seen.iter().find(|m| m.id == 3).unwrap().problem,
+        None,
+        "a success clears the problem"
+    );
+
+    fake.accept.store(false, Ordering::SeqCst);
+    let reset = Instant::now();
+    wait_until("two rejected appends after the success", || {
+        fake.rejected_since(reset).len() >= 2
+    })
+    .await;
+    let again = fake.rejected_since(reset);
+    // The wait starts over at 0.2 s instead of the 2 s cap the first streak reached
+    assert!(
+        again[1] - again[0] < Duration::from_secs(1),
+        "the wait did not reset: {again:?}"
+    );
+
+    for (_, m) in members {
+        m.node.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_left_alone_fails_its_writes_inside_the_timeout_and_names_each_peer() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (voters, mut listeners) = voters(3).await;
+    let mut members = BTreeMap::new();
+    for id in 1..=3 {
+        let dir = dirs[usize::try_from(id - 1).unwrap()].path();
+        let m = start_quick(dir, id, &voters, listeners.remove(&id).unwrap()).await;
+        members.insert(id, m);
+    }
+
+    let leader = leader_of(&members).await;
+    let others: Vec<NodeId> = members.keys().copied().filter(|id| *id != leader).collect();
+    for id in &others {
+        members.remove(id).unwrap().node.stop().await;
+    }
+
+    let lead = &members[&leader];
+    let started = Instant::now();
+    let err = lead.store.kv_set("cooldown:claude", "1").await.unwrap_err();
+    assert!(
+        started.elapsed() < quick().write_timeout + Duration::from_secs(1),
+        "the write took {:?}: {err:#}",
+        started.elapsed()
+    );
+
+    wait_until("the leader to see it has no majority", || {
+        lead.node.no_majority().is_some()
+    })
+    .await;
+    let seen = super::members(&lead.node);
+    for id in &others {
+        assert_eq!(
+            seen.iter().find(|m| m.id == *id).unwrap().problem,
+            Some(Failure::Refused),
+            "node {id}"
+        );
+    }
+    assert_eq!(
+        quorum_of(&seen),
+        Some(Quorum {
+            ready: 1,
+            voters: 3
+        })
+    );
+
+    // Once the leader knows, a write fails at once instead of waiting for the timeout
+    let started = Instant::now();
+    let err = lead.store.kv_set("cooldown:codex", "1").await.unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(format!("{err:#}").contains("no majority"), "{err:#}");
+
+    for (_, m) in members {
+        m.node.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_single_node_has_no_quorum_to_report_and_writes_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    let raft = start_single(&store, &dir.path().join("raft.db"))
+        .await
+        .unwrap();
+    store.kv_set("cooldown:claude", "1").await.unwrap();
+    assert_eq!(raft.no_majority(), None, "a single node always commits");
+    assert!(members(&raft).iter().all(|m| m.problem.is_none()), "no peers");
+    raft.stop().await;
 }

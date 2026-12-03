@@ -30,7 +30,7 @@ export class OrchNodes extends Page {
 
   constructor() {
     super();
-    this.cluster = { enabled: false, nodes: [] };
+    this.cluster = { enabled: false, majority: null, nodes: [] };
   }
 
   protected async load(): Promise<void> {
@@ -54,6 +54,7 @@ export class OrchNodes extends Page {
           ${n.addr ? html`<span class="mono">${n.addr}</span>` : nothing}
           ${upgrade ? html` · ${upgrade}` : nothing}
           ${n.upgrade_error ? html` · upgrade failed: ${n.upgrade_error}` : nothing}
+          ${n.problem ? html` · ${n.problem}` : nothing}
         </p>
         <div class="node-projects">
           ${
@@ -71,6 +72,16 @@ export class OrchNodes extends Page {
     `;
   }
 
+  // A leader that cannot commit changes no task, so the page says it first
+  private renderMajority(): TemplateResult | typeof nothing {
+    const m = this.cluster.majority;
+    if (m === null || m.holds) {
+      return nothing;
+    }
+
+    return html`<div class="error-bar">This machine leads without a majority: ${m.ready} of ${m.voters} voters answer, ${m.needed} needed. No task changes state until the others take entries.</div>`;
+  }
+
   override render(): TemplateResult {
     const running = this.cluster.nodes.reduce((sum, n) => sum + n.running.length, 0);
     return html`
@@ -83,6 +94,7 @@ export class OrchNodes extends Page {
       </header>
       <div class="page">
         ${this.error ? html`<div class="error-bar">${this.error}</div>` : nothing}
+        ${this.renderMajority()}
         ${
           !this.loaded
             ? html`<p class="block-empty">Loading…</p>`
