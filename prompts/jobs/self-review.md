@@ -2,7 +2,7 @@
 id: self-review
 schedule: 0 3 * * 0
 title: 'Self-review: analyze metrics and file improvement issues'
-enabled: false
+enabled: true
 ---
 
 Analyze orch metrics from the last 7 days and file issues for patterns that need attention:
@@ -14,7 +14,7 @@ Analyze orch metrics from the last 7 days and file issues for patterns that need
 
 Use `orch task list`, `orch stats metrics`, `orch service doctor`, and SQLite queries to gather data.
 
-File detailed issues (DO NOT fix code directly)
+## File detailed issues (DO NOT fix code directly)
 
 For each root cause, file a GitHub issue with `gh issue create`. Do NOT modify code yourself — the task pipeline handles implementation. Your job is analysis and documentation.
 
@@ -25,7 +25,9 @@ Each issue MUST include:
 - **Suggested fix** — concrete approach with files to change
 - **Evidence** — actual error messages, SQL query results, log snippets
 
-Use `gh issue create --title "bug: ..." --body "..." --label "bug"` for bugs and `--label "enhancement"` for improvements.
+Use `gh issue create --title "bug: ..." --body "..." --label "bug"` for bugs and `--label "enhancement"` for improvements. Add `--label "self-improvement" --label "scheduled"` to both.
+
+The database, the logs and `~/.orch/state` hold the tasks of every project orch works on. Follow the rules in `AGENTS.md` for filing issues: describe orch's behavior in generic terms, name no downstream project and no repo slug (write `<repo>`), paste no absolute path, and paraphrase a log line or SQL row that has either. A task id is fine.
 
 ## Before starting
 
@@ -44,5 +46,3 @@ Use `gh issue create --title "bug: ..." --body "..." --label "bug"` for bugs and
 - Explain your reasoning: why you identified this as a problem, what data led you there
 
 Only file issues if patterns are significant. Deduplicate against existing open issues.
-Label issues: self-improvement, scheduled, automation.
-Max 4 issues per run.

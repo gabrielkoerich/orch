@@ -4,14 +4,14 @@ schedule: 0 23 * * 0
 title: Weekly review (last 7 days)
 ---
 
-End-of-week review covering the last 7 days. Your ONLY output is a summary post — do NOT modify code.
+End-of-week review covering the last 7 days. Your output is a summary post, and issues for the operational problems you find. Do NOT modify code.
 
 ## Gather context (last 7 days)
 
 1. `git log --since="7 days ago" --oneline` — everything that landed this week
 2. Read the most recent post in `./docs/content/posts/` — current state and prior context
 3. `gh issue list --state open` — what's still pending
-4. `gh issue list --state closed --limit 100` — what was resolved in the last 7 days
+4. `gh issue list --state closed --limit 100 --json number,title,closedAt` — keep the ones closed in the last 7 days
 5. `orch task list` — stuck, blocked, or failing tasks
 6. Read `./SKILL.md` — repo-tracked monitoring guidance and settled operational policy
 
@@ -34,6 +34,8 @@ If the file already exists, update it with new information or improvements. If t
 
 Include: what shipped (commits + closed issues), what failed and why, operational health, stuck tasks, routing accuracy, and clear priorities for next week.
 
+The post is published. The database, the logs and `~/.orch/state` hold the tasks of every project orch works on. Follow the rules in `AGENTS.md` for filing issues: describe orch's behavior in generic terms, name no downstream project and no repo slug (write `<repo>`), paste no absolute path, and paraphrase a log line or SQL row that has either. A task id is fine. The same goes for the issues below.
+
 ## Create GitHub issues if needed
 
 If you find operational problems (stuck tasks, recurring failures, broken workflows, prompt issues, error patterns), create issues with `gh issue create --title "..." --body "..." --label "bug"`.
@@ -49,4 +51,4 @@ Before creating any issue:
 - Focus on ROOT CAUSES, not symptoms
 - Do NOT create feature/improvement issues — that's the development job's responsibility.
 
-Commit and push the summary post.
+Commit the summary post. Do not push: orch pushes the branch and opens the PR.
