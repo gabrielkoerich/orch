@@ -22,7 +22,10 @@ struct Fake {
 
 impl Host for Fake {
     fn manual(&self) -> Option<String> {
-        self.install.as_ref().and_then(Install::manual)
+        // A fixed binary name, so the tests do not depend on the machine that runs them
+        self.install
+            .as_ref()
+            .and_then(|i| i.manual_for(Some(ASSET_NAME)))
     }
 
     async fn live_sessions(&self) -> usize {
@@ -360,7 +363,7 @@ fn only_an_install_that_takes_an_exact_version_upgrades_itself() {
         dir: "/bin".into(),
         binstall: Some("/bin/cargo-binstall".into()),
     };
-    assert_eq!(binstall.manual(), None);
+    assert_eq!(binstall.manual_for(Some(ASSET_NAME)), None);
     for manual in [
         Install::Brew,
         Install::Cargo {

@@ -489,21 +489,32 @@ impl SystemHost {
         let failed = |e: reqwest::Error| {
             UpgradeError::Failed(format!("could not read the release checksums: {e}"))
         };
-        let body = reqwest::Client::new()
+        let too_large = || {
+            UpgradeError::Failed(
+                "the release checksums are too large to be the checksum file".into(),
+            )
+        };
+        let mut resp = reqwest::Client::new()
             .get(&url)
             .timeout(CHECKSUMS_TIMEOUT)
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
-            .map_err(failed)?
-            .bytes()
-            .await
             .map_err(failed)?;
-        if body.len() > CHECKSUMS_MAX_BYTES {
-            return Err(UpgradeError::Failed(format!(
-                "the release checksums are {} bytes, too large to be the checksum file",
-                body.len()
-            )));
+        if resp
+            .content_length()
+            .is_some_and(|n| n > CHECKSUMS_MAX_BYTES as u64)
+        {
+            return Err(too_large());
+        }
+
+        // Read in parts and stop at the cap, since a server need not send a length
+        let mut body = Vec::new();
+        while let Some(part) = resp.chunk().await.map_err(failed)? {
+            body.extend_from_slice(&part);
+            if body.len() > CHECKSUMS_MAX_BYTES {
+                return Err(too_large());
+            }
         }
 
         Ok(String::from_utf8_lossy(&body).into_owned())
