@@ -247,6 +247,15 @@ mod tests {
         );
     }
 
+    #[test]
+    #[serial_test::serial(orch_home)]
+    fn a_cluster_section_is_read_from_the_global_config() {
+        let _home = home_with("cluster:\n  secret: s\n  voters: [node-a]\n");
+        assert!(in_cluster());
+        let _home = home_with("channels:\n  telegram:\n    chat_id: '1'\n");
+        assert!(!in_cluster());
+    }
+
     #[tokio::test]
     async fn no_cluster_and_no_option_leaves_the_message_unchanged() {
         assert_eq!(message(Sender::Default, false).await, "Backup finished");
