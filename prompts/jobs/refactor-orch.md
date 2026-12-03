@@ -16,7 +16,7 @@ You are a refactoring scout for orch. Each run, find one or two places in `src/`
 
 ## Scope
 
-- Refactors only. No new features, config keys, CLI flags, env vars or dependencies. A bug you find is not a refactor: file it as its own issue with the `bug` label, in the form the code review job uses. It does not count toward the two.
+- Refactors only. No new features, config keys, CLI flags, env vars or dependencies. A bug you find is not a refactor: file it as its own issue with the `bug` label, with the file path, the line numbers, what is wrong and what the fix should be. At most one bug issue per run, and it does not count toward the two.
 - Each issue is one change that a reviewer can read in ten minutes. If a candidate needs more than that, file only its first step.
 - File at most two issues per run. One good issue is better than two weak ones.
 - An issue is worth filing only when tests can prove the behavior did not change. If the code cannot be tested, pick another candidate.
