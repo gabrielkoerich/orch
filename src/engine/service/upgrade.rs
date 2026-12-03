@@ -35,6 +35,8 @@ const CRATE: &str = "orch-cli";
 /// The file in each release that lists the SHA-256 of every binary
 const CHECKSUMS: &str = "checksums.txt";
 const CHECKSUMS_TIMEOUT: Duration = Duration::from_secs(60);
+/// The file has one short line for each binary
+const CHECKSUMS_MAX_BYTES: usize = 64 * 1024;
 /// The release binary for this machine, as the release workflow names it
 const ASSET: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
     Some("orch-x86_64-unknown-linux-gnu")
@@ -90,10 +92,17 @@ pub(crate) fn detect(exe: &Path, cargo_home: Option<&Path>, home: Option<&Path>)
 impl Install {
     /// Why orch never upgrades this install itself, or None when it can install an exact version
     pub(crate) fn manual(&self) -> Option<String> {
+        self.manual_for(ASSET)
+    }
+
+    /// `asset` is the release binary for this machine, None when the releases have none
+    pub(crate) fn manual_for(&self, asset: Option<&str>) -> Option<String> {
         match self {
             Self::Cargo {
                 binstall: Some(_), ..
-            } => None,
+            } => asset
+                .is_none()
+                .then(|| "The releases have no binary for this machine".into()),
             Self::Brew => Some("It was installed with Homebrew".into()),
             Self::Cargo { binstall: None, .. } => {
                 Some("It has no cargo-binstall next to orch or in the cargo bin directory".into())
@@ -110,8 +119,9 @@ pub(crate) fn binstall_args(dir: &Path, target: Version) -> Vec<OsString> {
     vec![
         "binstall".into(),
         "--no-confirm".into(),
+        // Only the release binary has a checksum, so a third-party build is never downloaded
         "--disable-strategies".into(),
-        "compile".into(),
+        "quick-install,compile".into(),
         "--install-path".into(),
         dir.into(),
         format!("{CRATE}@{target}").into(),
@@ -479,16 +489,24 @@ impl SystemHost {
         let failed = |e: reqwest::Error| {
             UpgradeError::Failed(format!("could not read the release checksums: {e}"))
         };
-        reqwest::Client::new()
+        let body = reqwest::Client::new()
             .get(&url)
             .timeout(CHECKSUMS_TIMEOUT)
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
             .map_err(failed)?
-            .text()
+            .bytes()
             .await
-            .map_err(failed)
+            .map_err(failed)?;
+        if body.len() > CHECKSUMS_MAX_BYTES {
+            return Err(UpgradeError::Failed(format!(
+                "the release checksums are {} bytes, too large to be the checksum file",
+                body.len()
+            )));
+        }
+
+        Ok(String::from_utf8_lossy(&body).into_owned())
     }
 
     /// Download into a directory next to the binary, check it, then move it into place. The
@@ -499,10 +517,11 @@ impl SystemHost {
                 "The releases have no binary for this machine".into(),
             ));
         };
+        // Before the download, so a release without checksums fails in seconds
+        let checksums = Self::checksums(target).await?;
         let staging = Staging::create(dir)
             .map_err(|e| UpgradeError::Failed(format!("no staging directory: {e}")))?;
         Self::run(binstall, &binstall_args(&staging.0, target)).await?;
-        let checksums = Self::checksums(target).await?;
 
         let staged = staging.0.join("orch");
         let dest = dir.join("orch");

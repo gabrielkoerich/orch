@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -591,4 +592,51 @@ fn the_checksums_come_from_the_release_of_the_exact_version() {
         checksums_url(NEW),
         "https://github.com/gabrielkoerich/orch/releases/download/v0.111.0/checksums.txt"
     );
+}
+
+#[test]
+fn a_cargo_install_with_no_release_binary_waits_for_the_operator() {
+    let cargo = Install::Cargo {
+        dir: PathBuf::from("/home/u/.cargo/bin"),
+        binstall: Some(PathBuf::from("/home/u/.cargo/bin/cargo-binstall")),
+    };
+
+    assert_eq!(cargo.manual_for(Some(ASSET_NAME)), None);
+    // Reported at startup like any install with no command, so the leader tells the operator
+    assert_eq!(
+        cargo.manual_for(None).as_deref(),
+        Some("The releases have no binary for this machine")
+    );
+    // The other reasons do not depend on the binary
+    assert!(
+        Install::Brew
+            .manual_for(None)
+            .is_some_and(|m| m.contains("Homebrew"))
+    );
+}
+
+#[test]
+fn binstall_takes_only_the_release_binary() {
+    let args = binstall_args(Path::new("/stage"), NEW);
+    let at = args
+        .iter()
+        .position(|a| a == "--disable-strategies")
+        .unwrap();
+
+    assert_eq!(args[at + 1], "quick-install,compile");
+}
+
+#[test]
+fn the_staging_directory_never_deletes_through_a_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = dir.path().join("kept");
+    fs::create_dir(&kept).unwrap();
+    fs::write(kept.join("file"), b"keep me").unwrap();
+    symlink(&kept, dir.path().join(".orch-upgrade")).unwrap();
+
+    let staging = Staging::create(dir.path()).unwrap();
+
+    assert_eq!(fs::read(kept.join("file")).unwrap(), b"keep me");
+    assert!(staging.0.is_dir());
+    assert!(!staging.0.is_symlink());
 }

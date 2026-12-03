@@ -339,14 +339,14 @@ It then upgrades the way orch was installed, read from the path of the running b
 | Install | Command |
 |---|---|
 | Homebrew | None. Brew installs only the latest release, which can be newer than the leader's, so the machine never upgrades itself |
-| cargo | `cargo binstall --no-confirm orch-cli@<version>`, the exact version, into a staging directory next to orch. `cargo-binstall` must be next to orch or in the cargo bin directory, since the service has no shell `PATH`. Without it, none |
+| cargo | `cargo binstall --no-confirm orch-cli@<version>`, the exact version, into a staging directory next to orch. `cargo-binstall` must be next to orch or in the cargo bin directory, since the service has no shell `PATH`. Without it, none. Also none on a machine the releases have no binary for, which today is anything but x86_64 Linux and Apple Silicon |
 | Other | None |
 
 A machine with no command logs one warning when the service starts and waits for you, like a machine with the setting off. While it is older than the leader, it applies no change from the newer version, so it takes no new task or review and cannot lead. It still votes and stores the log. `orch nodes` shows `needs upgrade to <version>`.
 
 When a machine shows `needs upgrade` and will not upgrade itself, the leader sends one message to the Telegram, Discord and Slack channels, for example `node-b runs 0.119.0 and needs 0.120.1. It was installed with Homebrew, so upgrade it by hand`. This covers a machine with the setting off and an install with no command. The leader keeps the version it reported in the KV store under `cluster:upgrade_notice:<node id>`, so a restart or a new leader does not send it again. A higher version sends a new message. With no channel configured, it sends nothing.
 
-Before the new binary replaces the running one, orch reads `checksums.txt` from the GitHub release of that version and compares the SHA-256 of the download with the line for this machine. On a mismatch, or when the release lists no checksum for the machine, orch deletes the download and keeps the running version. Nothing runs the download before the check.
+orch takes only the binary from the GitHub release, never a third-party build. Before the new binary replaces the running one, orch reads `checksums.txt` from the GitHub release of that version and compares the SHA-256 of the download with the line for this machine. On a mismatch, or when the release lists no checksum for the machine, orch deletes the download and keeps the running version. Nothing runs the download before the check.
 
 A failed upgrade, for example a version that crates.io does not have yet, is retried after 5 minutes, then 10, up to 2 hours. `orch nodes` shows the last error as `upgrade failed: <error>` in `STATE`.
 
