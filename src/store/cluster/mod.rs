@@ -167,6 +167,12 @@ pub struct Answered {
     pub auto_upgrade: bool,
     /// Why the node's last upgrade failed
     pub upgrade_error: Option<String>,
+    /// The name the node reports in `hello`
+    #[serde(default)]
+    pub name: String,
+    /// Why the node never upgrades itself although `cluster.auto_upgrade` is on
+    #[serde(default)]
+    pub manual: Option<String>,
 }
 
 /// The members with the version each one reports. Peers are asked over `hello`, which proves the secret
@@ -192,6 +198,8 @@ pub async fn describe(node: &Node) -> Vec<Member> {
             m.answered = Some(Answered {
                 auto_upgrade: hello.auto_upgrade,
                 upgrade_error: hello.upgrade_error.clone(),
+                name: hello.name.clone(),
+                manual: hello.manual.clone(),
             });
             if let Some(v) = hello.version {
                 node.versions.saw_peer(v);
@@ -221,6 +229,8 @@ pub fn members(node: &Node) -> Vec<Member> {
                 answered: me.then(|| Answered {
                     auto_upgrade: node.versions.auto_upgrade(),
                     upgrade_error: node.versions.upgrade_error(),
+                    name: node.name.to_string(),
+                    manual: node.versions.manual(),
                 }),
             }
         })
@@ -498,6 +508,7 @@ pub async fn start_node_on(
         needs_upgrade: None,
         auto_upgrade: cfg.auto_upgrade,
         upgrade_error: None,
+        manual: None,
     };
     let app = network::router(
         raft.clone(),

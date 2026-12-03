@@ -4,6 +4,7 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::store::cluster::Answered;
 use crate::store::cluster::network::Hello;
 
 const OLD: Version = Version(0, 110, 0);
@@ -12,12 +13,17 @@ const NEW: Version = Version(0, 111, 0);
 /// Records what the upgrader asked for, and runs nothing
 #[derive(Default)]
 struct Fake {
+    install: Option<Install>,
     sessions: Cell<usize>,
     results: RefCell<VecDeque<Result<Version, UpgradeError>>>,
     calls: RefCell<Vec<String>>,
 }
 
 impl Host for Fake {
+    fn manual(&self) -> Option<String> {
+        self.install.as_ref().and_then(Install::manual)
+    }
+
     async fn live_sessions(&self) -> usize {
         self.sessions.get()
     }
@@ -37,10 +43,8 @@ fn calls(u: &Upgrader<Fake>) -> Vec<String> {
     u.host().calls.borrow().clone()
 }
 
-fn versions(mine: Version, peer: Version, on: bool) -> Versions {
-    let v = Versions::new(Some(mine)).with_auto_upgrade(on);
-    v.saw_peer(peer);
-    v
+fn versions(mine: Version, on: bool) -> Versions {
+    Versions::new(Some(mine)).with_auto_upgrade(on)
 }
 
 fn peer(id: NodeId, version: Version) -> Peer {
@@ -53,20 +57,28 @@ fn peer(id: NodeId, version: Version) -> Peer {
     }
 }
 
+/// The node with id 1 leads, unless this node is 1
 fn view(id: NodeId, v: &Versions, peers: Vec<Peer>) -> View {
     View {
         id,
         voter: true,
         mine: v.mine().unwrap(),
-        target: v.target(),
+        leader: Some(1),
         auto_upgrade: v.auto_upgrade(),
         peers,
     }
 }
 
+fn led_by(leader: NodeId, w: View) -> View {
+    View {
+        leader: Some(leader),
+        ..w
+    }
+}
+
 #[tokio::test]
 async fn with_the_setting_off_an_outdated_node_never_upgrades() {
-    let v = versions(OLD, NEW, false);
+    let v = versions(OLD, false);
     let mut u = Upgrader::new(Fake::default());
     let step = u
         .step(&view(2, &v, vec![peer(1, NEW)]), &v, Instant::now())
@@ -77,7 +89,7 @@ async fn with_the_setting_off_an_outdated_node_never_upgrades() {
 
 #[tokio::test]
 async fn with_no_sessions_it_upgrades_to_the_target_then_restarts() {
-    let v = versions(OLD, NEW, true);
+    let v = versions(OLD, true);
     let mut u = Upgrader::new(Fake::default());
     let step = u
         .step(&view(2, &v, vec![peer(1, NEW)]), &v, Instant::now())
@@ -89,7 +101,7 @@ async fn with_no_sessions_it_upgrades_to_the_target_then_restarts() {
 
 #[tokio::test]
 async fn a_live_session_holds_the_upgrade_until_it_ends() {
-    let v = versions(OLD, NEW, true);
+    let v = versions(OLD, true);
     let mut u = Upgrader::new(Fake::default());
     u.host().sessions.set(1);
     let w = view(2, &v, vec![peer(1, NEW)]);
@@ -108,8 +120,7 @@ async fn a_live_session_holds_the_upgrade_until_it_ends() {
 async fn a_node_at_or_above_the_target_never_upgrades() {
     let mut u = Upgrader::new(Fake::default());
     for (mine, peer_version) in [(NEW, NEW), (NEW, OLD)] {
-        let v = versions(mine, peer_version, true);
-        assert_eq!(v.target(), None);
+        let v = versions(mine, true);
         let step = u
             .step(
                 &view(2, &v, vec![peer(1, peer_version)]),
@@ -125,43 +136,47 @@ async fn a_node_at_or_above_the_target_never_upgrades() {
 
 #[tokio::test]
 async fn of_two_outdated_nodes_the_lower_id_goes_first() {
-    let v = versions(OLD, NEW, true);
+    let v = versions(OLD, true);
     let leader = peer(3, NEW);
     let mut low = Upgrader::new(Fake::default());
     let mut high = Upgrader::new(Fake::default());
     let now = Instant::now();
 
-    let high_view = view(2, &v, vec![peer(1, OLD), leader.clone()]);
+    let high_view = led_by(3, view(2, &v, vec![peer(1, OLD), leader.clone()]));
     assert_eq!(
         high.step(&high_view, &v, now).await,
         Step::Waited(Wait::Behind(1))
     );
-    let low_view = view(1, &v, vec![peer(2, OLD), leader.clone()]);
+    let low_view = led_by(3, view(1, &v, vec![peer(2, OLD), leader.clone()]));
     assert_eq!(low.step(&low_view, &v, now).await, Step::Restarted);
     assert!(calls(&high).is_empty());
 
     // Once the lower node runs the target it no longer counts
-    let after = view(2, &v, vec![peer(1, NEW), leader]);
+    let after = led_by(3, view(2, &v, vec![peer(1, NEW), leader]));
     assert_eq!(high.step(&after, &v, now).await, Step::Restarted);
 }
 
 #[tokio::test]
 async fn a_lower_node_that_does_not_upgrade_itself_does_not_hold_the_others() {
-    let v = versions(OLD, NEW, true);
+    let v = versions(OLD, true);
     let manual = Peer {
         auto_upgrade: false,
         ..peer(1, OLD)
     };
     let mut u = Upgrader::new(Fake::default());
     let step = u
-        .step(&view(2, &v, vec![manual, peer(3, NEW)]), &v, Instant::now())
+        .step(
+            &led_by(3, view(2, &v, vec![manual, peer(3, NEW)])),
+            &v,
+            Instant::now(),
+        )
         .await;
     assert_eq!(step, Step::Restarted);
 }
 
 #[tokio::test]
 async fn a_voter_waits_while_another_voter_is_unreachable() {
-    let v = versions(OLD, NEW, true);
+    let v = versions(OLD, true);
     let down = Peer {
         reachable: false,
         version: None,
@@ -221,7 +236,7 @@ fn a_malformed_version_from_a_peer_is_rejected() {
 
 #[tokio::test]
 async fn a_failed_upgrade_shows_its_error_and_retries_later() {
-    let v = versions(OLD, NEW, true);
+    let v = versions(OLD, true);
     let mut u = Upgrader::new(Fake::default());
     u.host()
         .results
@@ -248,7 +263,7 @@ async fn a_failed_upgrade_shows_its_error_and_retries_later() {
 
 #[tokio::test]
 async fn an_upgrade_that_installs_nothing_newer_counts_as_failed() {
-    let v = versions(OLD, NEW, true);
+    let v = versions(OLD, true);
     let mut u = Upgrader::new(Fake::default());
     u.host().results.borrow_mut().push_back(Ok(OLD));
     let step = u
@@ -261,7 +276,7 @@ async fn an_upgrade_that_installs_nothing_newer_counts_as_failed() {
 
 #[tokio::test]
 async fn an_install_orch_cannot_upgrade_stays_in_needs_upgrade() {
-    let v = versions(OLD, NEW, true);
+    let v = versions(OLD, true);
     let mut u = Upgrader::new(Fake::default());
     let unsupported = UpgradeError::Unsupported("no cargo-binstall".into());
     u.host()
@@ -295,13 +310,7 @@ fn detect_reads_the_install_from_the_binary_path() {
     let keg = root.join("brew/Cellar/orch/0.110.0/bin");
     fs::create_dir_all(&keg).unwrap();
     fs::write(keg.join("orch"), "").unwrap();
-    assert_eq!(
-        detect(&keg.join("orch"), None, None),
-        Install::Brew {
-            brew: root.join("brew/bin/brew"),
-            orch: root.join("brew/opt/orch/bin/orch"),
-        }
-    );
+    assert_eq!(detect(&keg.join("orch"), None, None), Install::Brew);
 
     let home = root.join("home");
     let bin = home.join(".cargo/bin");
@@ -342,4 +351,140 @@ fn detect_reads_the_install_from_the_binary_path() {
         detect(&other.join("orch"), Some(&cargo_home), Some(&home)),
         Install::Other(other.join("orch"))
     );
+}
+
+#[test]
+fn only_an_install_that_takes_an_exact_version_upgrades_itself() {
+    let binstall = Install::Cargo {
+        dir: "/bin".into(),
+        binstall: Some("/bin/cargo-binstall".into()),
+    };
+    assert_eq!(binstall.manual(), None);
+    for manual in [
+        Install::Brew,
+        Install::Cargo {
+            dir: "/bin".into(),
+            binstall: None,
+        },
+        Install::Other("/usr/local/bin/orch".into()),
+    ] {
+        assert!(manual.manual().is_some(), "{manual:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_leader_with_a_peer_above_it_waits_for_the_operator() {
+    let v = versions(OLD, true);
+    let mut u = Upgrader::new(Fake::default());
+    let w = led_by(2, view(2, &v, vec![peer(1, NEW), peer(3, NEW)]));
+    assert_eq!(
+        u.step(&w, &v, Instant::now()).await,
+        Step::Waited(Wait::Leader)
+    );
+    assert!(calls(&u).is_empty());
+}
+
+#[tokio::test]
+async fn a_follower_targets_the_leader_version_not_the_highest_peer() {
+    let newest = Version(0, 112, 0);
+    let v = versions(OLD, true);
+    let mut u = Upgrader::new(Fake::default());
+    let w = view(2, &v, vec![peer(1, NEW), peer(3, newest)]);
+    assert_eq!(turn(&w), Ok(NEW));
+    assert_eq!(u.step(&w, &v, Instant::now()).await, Step::Restarted);
+    assert_eq!(calls(&u), ["upgrade 0.111.0", "restart"]);
+}
+
+#[tokio::test]
+async fn a_follower_with_no_known_leader_waits() {
+    let v = versions(OLD, true);
+    let mut u = Upgrader::new(Fake::default());
+    let peers = vec![peer(1, NEW), peer(3, NEW)];
+    let none = View {
+        leader: None,
+        ..view(2, &v, peers.clone())
+    };
+    assert_eq!(
+        u.step(&none, &v, Instant::now()).await,
+        Step::Waited(Wait::NoLeader)
+    );
+
+    // A leader that did not answer has no known version
+    let silent = Peer {
+        reachable: false,
+        version: None,
+        ..peer(1, NEW)
+    };
+    let quiet = View {
+        voter: false,
+        ..view(2, &v, vec![silent, peer(3, NEW)])
+    };
+    assert_eq!(
+        u.step(&quiet, &v, Instant::now()).await,
+        Step::Waited(Wait::NoLeader)
+    );
+    assert!(calls(&u).is_empty());
+}
+
+#[tokio::test]
+async fn a_follower_at_or_above_the_leader_version_does_nothing() {
+    let mut u = Upgrader::new(Fake::default());
+    for mine in [NEW, Version(0, 112, 0)] {
+        let v = versions(mine, true);
+        let w = view(2, &v, vec![peer(1, NEW)]);
+        assert_eq!(
+            u.step(&w, &v, Instant::now()).await,
+            Step::Waited(Wait::Current)
+        );
+    }
+
+    assert!(calls(&u).is_empty());
+}
+
+#[tokio::test]
+async fn a_homebrew_install_never_upgrades_itself() {
+    let v = versions(OLD, true);
+    let w = view(2, &v, vec![peer(1, NEW)]);
+    let mut brew = Upgrader::new(Fake {
+        install: Some(Install::Brew),
+        ..Fake::default()
+    });
+    let mut other = Upgrader::new(Fake {
+        install: Some(Install::Other("/usr/local/bin/orch".into())),
+        ..Fake::default()
+    });
+    let waited = Step::Waited(Wait::Unsupported);
+    assert_eq!(brew.step(&w, &v, Instant::now()).await, waited);
+    assert_eq!(other.step(&w, &v, Instant::now()).await, waited);
+    assert!(calls(&brew).is_empty());
+    assert!(calls(&other).is_empty());
+    assert_eq!(v.upgrade_error(), None);
+}
+
+#[test]
+fn a_peer_that_waits_for_a_manual_upgrade_does_not_hold_the_others() {
+    let v = versions(OLD, true);
+    let member = |id: NodeId, version: Version, manual: Option<&str>| Member {
+        id,
+        addr: String::new(),
+        voter: true,
+        leader: id == 3,
+        me: id == 2,
+        version: Some(version),
+        needs_upgrade: None,
+        answered: Some(Answered {
+            auto_upgrade: true,
+            manual: manual.map(Into::into),
+            ..Answered::default()
+        }),
+    };
+    let members = [
+        member(1, OLD, Some("It was installed with Homebrew")),
+        member(2, OLD, None),
+        member(3, NEW, None),
+    ];
+    let w = View::of(2, &v, &members).unwrap();
+    assert_eq!(w.leader, Some(3));
+    assert!(!w.peers[0].auto_upgrade);
+    assert_eq!(turn(&w), Ok(NEW));
 }

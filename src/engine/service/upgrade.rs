@@ -1,5 +1,7 @@
-//! `cluster.auto_upgrade`: a node below the highest orch version in its cluster upgrades itself
-//! and restarts, one node at a time
+//! `cluster.auto_upgrade`: a node that does not lead upgrades itself to the leader's orch version
+//! and restarts, one node at a time. The operator upgrades the leader by hand
+
+mod notice;
 
 use std::env;
 use std::ffi::OsString;
@@ -16,12 +18,13 @@ use crate::store::cluster;
 use crate::store::cluster::version::{Version, Versions};
 use crate::store::cluster::{Member, Node, NodeId};
 use crate::sys::tmux::TmuxManager;
+pub(crate) use notice::notify;
 
 /// How often a node looks at the versions of its peers
-const CHECK_EVERY: Duration = Duration::from_secs(60);
+pub(crate) const CHECK_EVERY: Duration = Duration::from_secs(60);
 const FIRST_RETRY: Duration = Duration::from_secs(5 * 60);
 const MAX_RETRY: Duration = Duration::from_secs(2 * 60 * 60);
-/// `brew upgrade` updates the tap first, so it gets a long limit
+/// A download and install of a release
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// The crate name orch publishes on crates.io
 const CRATE: &str = "orch-cli";
@@ -29,11 +32,8 @@ const CRATE: &str = "orch-cli";
 /// How orch was installed, read from the path of the running binary
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Install {
-    /// `brew` and the `opt` path of orch, which points at the newest keg after an upgrade
-    Brew {
-        brew: PathBuf,
-        orch: PathBuf,
-    },
+    /// Homebrew installs only its latest release, which can be newer than the leader's
+    Brew,
     /// The bin directory orch runs from, and `cargo-binstall` when one was found
     Cargo {
         dir: PathBuf,
@@ -46,12 +46,8 @@ pub(crate) enum Install {
 pub(crate) fn detect(exe: &Path, cargo_home: Option<&Path>, home: Option<&Path>) -> Install {
     let real = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
     let text = real.to_string_lossy();
-    if let Some((prefix, _)) = text.split_once("/Cellar/orch/") {
-        let prefix = Path::new(prefix);
-        return Install::Brew {
-            brew: prefix.join("bin/brew"),
-            orch: prefix.join("opt/orch/bin/orch"),
-        };
+    if text.contains("/Cellar/orch/") {
+        return Install::Brew;
     }
 
     let Some(dir) = real.parent() else {
@@ -73,6 +69,22 @@ pub(crate) fn detect(exe: &Path, cargo_home: Option<&Path>, home: Option<&Path>)
     Install::Cargo {
         dir: dir.to_path_buf(),
         binstall,
+    }
+}
+
+impl Install {
+    /// Why orch never upgrades this install itself, or None when it can install an exact version
+    pub(crate) fn manual(&self) -> Option<String> {
+        match self {
+            Self::Cargo {
+                binstall: Some(_), ..
+            } => None,
+            Self::Brew => Some("It was installed with Homebrew".into()),
+            Self::Cargo { binstall: None, .. } => {
+                Some("It has no cargo-binstall next to orch or in the cargo bin directory".into())
+            }
+            Self::Other(_) => Some("It was not installed with cargo".into()),
+        }
     }
 }
 
@@ -100,6 +112,8 @@ pub(crate) enum UpgradeError {
 
 /// What the upgrader does to the machine, behind a trait so no test runs `brew` or `cargo`
 pub(crate) trait Host {
+    /// Why this install never upgrades itself, from `Install::manual`
+    fn manual(&self) -> Option<String>;
     /// Task and review sessions running on this machine
     async fn live_sessions(&self) -> usize;
     /// Install `target` or later, and return the version now installed
@@ -116,16 +130,17 @@ pub(crate) struct Peer {
     /// It answered `hello` and proved the secret
     pub reachable: bool,
     pub version: Option<Version>,
+    /// It has the setting on and an install it can upgrade, so a higher node id waits for it
     pub auto_upgrade: bool,
 }
 
-/// What one check knows: this node, the version to reach, and its peers
+/// What one check knows: this node, the node that leads, and its peers
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct View {
     pub id: NodeId,
     pub voter: bool,
     pub mine: Version,
-    pub target: Option<Version>,
+    pub leader: Option<NodeId>,
     pub auto_upgrade: bool,
     pub peers: Vec<Peer>,
 }
@@ -137,7 +152,7 @@ impl View {
             id,
             voter: members.iter().any(|m| m.me && m.voter),
             mine: versions.mine()?,
-            target: versions.target(),
+            leader: members.iter().find(|m| m.leader).map(|m| m.id),
             auto_upgrade: versions.auto_upgrade(),
             peers: members
                 .iter()
@@ -147,10 +162,22 @@ impl View {
                     voter: m.voter,
                     reachable: m.answered.is_some(),
                     version: m.version,
-                    auto_upgrade: m.answered.as_ref().is_some_and(|a| a.auto_upgrade),
+                    auto_upgrade: m
+                        .answered
+                        .as_ref()
+                        .is_some_and(|a| a.auto_upgrade && a.manual.is_none()),
                 })
                 .collect(),
         })
+    }
+
+    /// The version the leader runs, when it answered
+    pub(crate) fn target(&self) -> Option<Version> {
+        let leader = self.leader?;
+        self.peers
+            .iter()
+            .find(|p| p.id == leader && p.reachable)
+            .and_then(|p| p.version)
     }
 }
 
@@ -158,6 +185,10 @@ impl View {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Wait {
     Off,
+    /// The operator upgrades the leader by hand
+    Leader,
+    /// No leader is known, or it did not report its version
+    NoLeader,
     Current,
     VoterUnreachable(NodeId),
     /// A lower node id that also upgrades itself goes first
@@ -173,9 +204,17 @@ pub(crate) fn turn(v: &View) -> Result<Version, Wait> {
         return Err(Wait::Off);
     }
 
-    let Some(target) = v.target.filter(|t| *t > v.mine) else {
-        return Err(Wait::Current);
+    if v.leader == Some(v.id) {
+        return Err(Wait::Leader);
+    }
+
+    let Some(target) = v.target() else {
+        return Err(Wait::NoLeader);
     };
+    if target <= v.mine {
+        return Err(Wait::Current);
+    }
+
     if v.voter
         && let Some(p) = v.peers.iter().find(|p| p.voter && !p.reachable)
     {
@@ -229,6 +268,10 @@ impl<H: Host> Upgrader<H> {
             Ok(t) => t,
             Err(w) => return Step::Waited(w),
         };
+        if self.host.manual().is_some() {
+            return Step::Waited(Wait::Unsupported);
+        }
+
         if self.retry_at.is_some_and(|at| now < at) {
             return Step::Waited(Wait::Backoff);
         }
@@ -238,7 +281,7 @@ impl<H: Host> Upgrader<H> {
             return Step::Waited(Wait::Sessions(sessions));
         }
 
-        tracing::info!(from = %view.mine, to = %target, "upgrading orch to the cluster's version");
+        tracing::info!(from = %view.mine, to = %target, "upgrading orch to the leader's version");
         let done = match self.host.upgrade(target).await {
             Ok(installed) if installed > view.mine => {
                 self.host.restart().await.map_err(|e| e.to_string())
@@ -288,6 +331,13 @@ pub(crate) async fn run(node: Node) {
         env::var_os("HOME").map(PathBuf::from).as_deref(),
     );
     tracing::info!(?install, "cluster.auto_upgrade is on");
+    if let Some(why) = install.manual() {
+        tracing::warn!(
+            reason = %why,
+            "cluster.auto_upgrade is on, but orch cannot install an exact version here, upgrade this machine by hand"
+        );
+        node.versions().set_manual(Some(why));
+    }
     let mut upgrader = Upgrader::new(SystemHost { install });
     let mut ticker = time::interval(CHECK_EVERY);
     loop {
@@ -349,6 +399,10 @@ impl SystemHost {
 }
 
 impl Host for SystemHost {
+    fn manual(&self) -> Option<String> {
+        self.install.manual()
+    }
+
     async fn live_sessions(&self) -> usize {
         // An error means tmux could not start, so no session can be live
         TmuxManager::new()
@@ -359,10 +413,6 @@ impl Host for SystemHost {
 
     async fn upgrade(&self, target: Version) -> Result<Version, UpgradeError> {
         match &self.install {
-            Install::Brew { brew, orch } => {
-                Self::run(brew, &["upgrade".into(), "orch".into()]).await?;
-                Self::installed(orch).await
-            }
             Install::Cargo {
                 dir,
                 binstall: Some(binstall),
@@ -370,22 +420,14 @@ impl Host for SystemHost {
                 Self::run(binstall, &binstall_args(dir, target)).await?;
                 Self::installed(&dir.join("orch")).await
             }
-            Install::Cargo { binstall: None, .. } => Err(UpgradeError::Unsupported(
-                "cargo-binstall is not next to orch or in the cargo bin directory".into(),
+            other => Err(UpgradeError::Unsupported(
+                other.manual().unwrap_or_default(),
             )),
-            Install::Other(path) => Err(UpgradeError::Unsupported(format!(
-                "{} was not installed by Homebrew or cargo",
-                path.display()
-            ))),
         }
     }
 
     async fn restart(&self) -> anyhow::Result<()> {
         let (program, args) = cli_service::restart_command();
-        let program = match &self.install {
-            Install::Brew { brew, .. } if program == "brew" => brew.clone(),
-            _ => PathBuf::from(program),
-        };
         // Its own process group, so stopping the service does not stop the restart
         Command::new(program)
             .args(args)

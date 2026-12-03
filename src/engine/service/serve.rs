@@ -46,6 +46,7 @@ use crate::channels::transport;
 use crate::cooldown as engine_cooldown;
 use crate::engine::service::redeliver;
 use crate::engine::service::schedule::{Reaction, SyncSchedule};
+use crate::engine::service::upgrade;
 use crate::engine::tasks::events;
 use crate::engine::{
     EngineConfig, EngineRef, ProjectEngine, RATE_LIMITED_UNTIL_KEY, Shared,
@@ -1155,6 +1156,8 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
 
     // Track upgrade check interval
     let mut last_upgrade_check: Option<Instant> = None;
+    // When the leader last told the channels about machines that wait for a manual upgrade
+    let mut last_upgrade_notice: Option<Instant> = None;
 
     // Reset epoch of the GitHub rate-limit window already reported, so the log line,
     // the KV flag and the channel notification fire once per window instead of per tick
@@ -1548,6 +1551,16 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                             .await;
                     });
                     last_upgrade_check = Some(Instant::now());
+                }
+
+                if clustered
+                    && store.is_leader()
+                    && last_upgrade_notice.is_none_or(|at| at.elapsed() >= upgrade::CHECK_EVERY)
+                {
+                    let store = Arc::clone(&store);
+                    let channels = Arc::clone(&channel_registry);
+                    tokio::spawn(async move { upgrade::notify(&store, &channels).await });
+                    last_upgrade_notice = Some(Instant::now());
                 }
 
                 // Update watchdog timestamp + log tick duration.

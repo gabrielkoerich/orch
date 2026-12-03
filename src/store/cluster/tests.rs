@@ -861,6 +861,7 @@ async fn probe_never_sends_the_secret_and_rejects_a_peer_without_proof() {
                     needs_upgrade: None,
                     auto_upgrade: false,
                     upgrade_error: None,
+                    manual: None,
                 })
             }
         }),
@@ -1430,17 +1431,19 @@ async fn describe_reports_each_answering_node_and_its_last_upgrade_error() {
     let seen = describe(&a.node).await;
     let peer = seen.iter().find(|m| m.id == 2).unwrap();
     assert_eq!(peer.version, Some(OLD));
+    let answered = peer.answered.clone().unwrap();
+    assert!(!answered.auto_upgrade);
     assert_eq!(
-        peer.answered,
-        Some(Answered {
-            auto_upgrade: false,
-            upgrade_error: Some("crates.io has no 0.111.0".into()),
-        })
+        answered.upgrade_error.as_deref(),
+        Some("crates.io has no 0.111.0")
     );
+    assert!(!answered.name.is_empty());
+    assert_eq!(answered.manual, None);
     assert!(seen.iter().find(|m| m.me).unwrap().answered.is_some());
 
     let view = upgrade::View::of(2, b.node.versions(), &describe(&b.node).await).unwrap();
-    assert_eq!((view.mine, view.target), (OLD, Some(NEW)));
+    assert_eq!((view.mine, view.leader), (OLD, Some(1)));
+    assert_eq!(view.target(), Some(NEW));
     assert!(view.peers.iter().all(|p| p.reachable));
     a.node.stop().await;
     b.node.stop().await;
