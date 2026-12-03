@@ -108,6 +108,8 @@ cluster:
 
 You list no IP addresses. Each machine reads its own address and the voters' addresses from `tailscale status`, including voters that are offline.
 
+With a `cluster` section, `orch notify` starts each message with `[<node name>]`, so a chat that gets messages from every machine shows which one sent it. When Tailscale does not answer, it uses the hostname, and when that fails too it sends the message with no name. `--from <NAME>` puts another name in front, and `--no-from` sends no name. Without a `cluster` section the message is unchanged unless `--from-node` or `--from` asks for a name.
+
 ## Allow the port on the tailnet
 
 The secret already keeps other machines out, and an ACL also stops them from reaching the port at all. In the tailnet policy, allow `cluster.port` between the cluster machines only:

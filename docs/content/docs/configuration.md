@@ -143,6 +143,10 @@ These keys hold secrets: `channels.telegram.bot_token`, `channels.discord.bot_to
 | `${NAME}` | the environment variable `NAME` of the orch process. A service started by launchd or systemd does not see variables exported in a shell profile |
 | anything else | the value as written |
 
+Each passbox read sets `PASSBOX_AGENT` to the orch command and the key, such as `orch serve (cluster.secret)` or `orch notify (channels.telegram.bot_token)`, so the approval prompt says who asks. `op read` has no way to name the caller, so a 1Password prompt does not say it.
+
+`orch notify` reads `channels.telegram.bot_token` the same way, but it is a new process on each call, so the once per start cache does not help it: with a `passbox:` or `op://` reference, each call raises its own approval prompt. For a script that calls `orch notify` often, use `${NAME}`.
+
 A reference is the whole value: `${NAME}` or `op://vault/item/field` alone, not inside a longer string. An unset variable, a failed passbox read, or a failed `op read` logs a warning naming the key, and that feature stays off. `cluster.secret` is the exception: a reference orch cannot read stops the cluster from starting, with an error naming the key. A brew service finds `op` on PATH, including `/opt/homebrew/bin`. Approve the 1Password prompt after a restart.
 
 ```yaml
