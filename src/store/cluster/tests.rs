@@ -1740,3 +1740,24 @@ async fn a_single_node_has_no_quorum_to_report_and_writes_as_before() {
     );
     raft.stop().await;
 }
+
+#[test]
+fn a_send_of_entries_gets_a_second_and_elections_wait_longer() {
+    let c = config_with(HEARTBEAT_MS).unwrap();
+
+    // A node 170 ms away needs more than one round trip inside the limit
+    assert!(c.heartbeat_interval >= 1000);
+    assert!(c.election_timeout_min >= c.heartbeat_interval * 4);
+    assert!(c.election_timeout_max > c.election_timeout_min);
+}
+
+#[test]
+fn entries_behind_counts_from_the_last_confirmed_index() {
+    assert_eq!(entries_behind(Some(100), Some(100)), Some(0));
+    assert_eq!(entries_behind(Some(100), Some(88)), Some(12));
+    // A peer that confirmed nothing lacks index 0 too
+    assert_eq!(entries_behind(Some(100), None), Some(101));
+    assert_eq!(entries_behind(None, None), None);
+    // A stale metric must not underflow
+    assert_eq!(entries_behind(Some(5), Some(9)), Some(0));
+}

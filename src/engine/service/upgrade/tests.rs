@@ -478,6 +478,7 @@ fn a_peer_that_waits_for_a_manual_upgrade_does_not_hold_the_others() {
             ..Answered::default()
         }),
         problem: None,
+        behind: None,
     };
     let members = [
         member(1, OLD, Some("It was installed with Homebrew")),

@@ -56,6 +56,7 @@ fn member(id: NodeId, version: Version, needs: Option<Version>, answered: Answer
         needs_upgrade: needs,
         answered: Some(answered),
         problem: None,
+        behind: None,
     }
 }
 
