@@ -92,7 +92,10 @@ impl Default for Waits {
 
 impl Waits {
     /// The waits after `failure`, one per retry. openraft drops them after a success
-    pub fn after(self, failure: Option<&Failure>) -> impl Iterator<Item = Duration> + Send + 'static {
+    pub fn after(
+        self,
+        failure: Option<&Failure>,
+    ) -> impl Iterator<Item = Duration> + Send + 'static {
         let first = match failure {
             Some(Failure::Rejects { .. }) => self.rejected,
             _ => self.unreachable,
@@ -137,6 +140,8 @@ impl Default for Timing {
 pub struct Health {
     failures: Mutex<BTreeMap<NodeId, Failure>>,
     quorum: Mutex<Option<Quorum>>,
+    /// When the leader last went from a majority to none
+    lost_since: Mutex<Option<Instant>>,
 }
 
 impl Health {
@@ -161,12 +166,31 @@ impl Health {
         *self.quorum.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn set_quorum(&self, quorum: Option<Quorum>) {
+    pub fn set_quorum(&self, quorum: Option<Quorum>, now: Instant) {
+        let mut since = self
+            .lost_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match quorum {
+            Some(q) if !q.holds() => {
+                since.get_or_insert(now);
+            }
+            _ => *since = None,
+        }
         *self.quorum.lock().unwrap_or_else(PoisonError::into_inner) = quorum;
     }
 
-    /// Set while this node leads and knows it cannot commit, so a write fails at once
-    pub fn no_majority(&self) -> Option<Quorum> {
+    /// Set while this node leads and has had no majority for `grace`, so a write fails at once.
+    /// One failed heartbeat under load must not fail the writes that would still commit
+    pub fn no_majority(&self, grace: Duration, now: Instant) -> Option<Quorum> {
+        let since = (*self
+            .lost_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner))?;
+        if now.duration_since(since) < grace {
+            return None;
+        }
+
         self.quorum().filter(|q| !q.holds())
     }
 }
@@ -215,7 +239,11 @@ impl Display for Line {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Waiting { quorum, peers } => {
-                write!(f, "waiting for the other machines: {}. {quorum}", list(peers))
+                write!(
+                    f,
+                    "waiting for the other machines: {}. {quorum}",
+                    list(peers)
+                )
             }
             Self::StillWaiting {
                 quorum,

@@ -42,6 +42,7 @@ use crate::store::TaskStore;
 use futures::future::join_all;
 
 pub use crate::store::{Command, Reply, Request};
+use health::{Alert, Alerts, Failure, Health, Quorum, Timing, View, Watch};
 pub use storage::RaftStore;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -50,7 +51,6 @@ use tokio::sync::watch;
 use tokio::task;
 use tokio::time;
 use tokio::time::Instant;
-use health::{Alert, Alerts, Failure, Health, Quorum, Timing, View, Watch};
 use version::{Version, Versions};
 
 pub type NodeId = u64;
@@ -387,9 +387,11 @@ impl Node {
         }
     }
 
-    /// Set while this node leads and knows that too few voters take its entries to commit
+    /// Set while this node leads and too few voters have taken its entries for a write timeout
     pub fn no_majority(&self) -> Option<Quorum> {
-        self.health.no_majority().filter(|_| self.raft_leader())
+        self.health
+            .no_majority(self.write_timeout, std_time::Instant::now())
+            .filter(|_| self.raft_leader())
     }
 
     /// The channel alerts about the majority, sent by the leader
@@ -656,7 +658,7 @@ async fn watch(node: Node, timing: Timing) {
 
         let now = std_time::Instant::now();
         let (quorum, lines) = watch.step(&view(&node), now);
-        node.health.set_quorum(quorum);
+        node.health.set_quorum(quorum, now);
         for line in lines {
             if line.warns() {
                 tracing::warn!("{line}");

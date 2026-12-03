@@ -601,7 +601,13 @@ pub(super) async fn send_startup_escalation_notification(elapsed_secs: u64) {
          jobs are paused. Check service logs with `orch log -f`."
     );
 
-    send_direct("startup_escalation", &msg_telegram, &msg_discord, &msg_slack).await;
+    send_direct(
+        "startup_escalation",
+        &msg_telegram,
+        &msg_discord,
+        &msg_slack,
+    )
+    .await;
 }
 
 /// Send one notice to every configured channel, built from the config alone. It needs neither the
@@ -707,5 +713,7 @@ pub(super) async fn send_cluster_alert(alert: &Alert) {
 }
 
 fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }

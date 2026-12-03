@@ -6,8 +6,8 @@ use chrono::{DateTime, Utc};
 
 use crate::cli;
 use crate::store::cluster;
-use crate::store::cluster::registry::{self, Entry};
 use crate::store::cluster::health::Failure;
+use crate::store::cluster::registry::{self, Entry};
 use crate::store::cluster::{discovery, local};
 use crate::store::{Task, TaskStatus};
 

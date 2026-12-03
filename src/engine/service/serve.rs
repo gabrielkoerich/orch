@@ -57,8 +57,8 @@ use crate::engine::{
 };
 use crate::github::app;
 use crate::security::secret_ref;
-use crate::store::cluster::lease::Lease;
 use crate::store::cluster::Node;
+use crate::store::cluster::lease::Lease;
 use crate::store::cluster::local;
 use crate::store::cluster::registry as cluster_registry;
 use crate::sys::home;

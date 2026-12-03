@@ -6,24 +6,24 @@ fn view(leader: bool, failures: &[(NodeId, Failure)]) -> View {
     View {
         leader,
         me: 1,
-        voters: vec![(1, "node-a".into()), (2, "node-b".into()), (3, "node-c".into())],
+        voters: vec![
+            (1, "node-a".into()),
+            (2, "node-b".into()),
+            (3, "node-c".into()),
+        ],
         failures: failures.iter().cloned().collect(),
     }
 }
 
-fn lost() -> Option<Quorum> {
-    Some(Quorum {
-        ready: 1,
-        voters: 3,
-    })
-}
+const LOST: Option<Quorum> = Some(Quorum {
+    ready: 1,
+    voters: 3,
+});
 
-fn held() -> Option<Quorum> {
-    Some(Quorum {
-        ready: 3,
-        voters: 3,
-    })
-}
+const HELD: Option<Quorum> = Some(Quorum {
+    ready: 3,
+    voters: 3,
+});
 
 #[test]
 fn a_rejected_entry_waits_longer_than_a_timeout_and_the_wait_doubles_to_the_cap() {
@@ -62,7 +62,7 @@ fn a_leader_without_a_majority_logs_one_waiting_line_until_the_reasons_change() 
     let failing = [(2, Failure::Timeout), (3, Failure::Rejects { status: 422 })];
 
     let (quorum, lines) = watch.step(&view(true, &failing), t0);
-    assert_eq!(quorum, lost(), "one of three voters is ready");
+    assert_eq!(quorum, LOST, "one of three voters is ready");
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(
         lines[0].to_string(),
@@ -80,17 +80,24 @@ fn a_leader_without_a_majority_logs_one_waiting_line_until_the_reasons_change() 
     let (_, lines) = watch.step(&view(true, &changed), t0 + Duration::from_secs(300));
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
-        lines[0].to_string().contains("node-b refuses the connection"),
+        lines[0]
+            .to_string()
+            .contains("node-b refuses the connection"),
         "{}",
         lines[0]
     );
 
     let (_, lines) = watch.step(&view(true, &changed), t0 + Duration::from_secs(899));
-    assert!(lines.is_empty(), "no reminder before ten minutes: {lines:?}");
+    assert!(
+        lines.is_empty(),
+        "no reminder before ten minutes: {lines:?}"
+    );
     let (_, lines) = watch.step(&view(true, &changed), t0 + Duration::from_secs(900));
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
-        lines[0].to_string().starts_with("still waiting for the other machines after 15m"),
+        lines[0]
+            .to_string()
+            .starts_with("still waiting for the other machines after 15m"),
         "{}",
         lines[0]
     );
@@ -151,46 +158,43 @@ fn a_follower_logs_nothing_and_reports_no_quorum() {
 fn the_channels_hear_once_per_loss_and_once_per_recovery() {
     let mut alerts = Alerts::new(MIN, 30 * MIN);
     let t0 = Instant::now();
-    assert_eq!(alerts.step(held(), t0), None, "a healthy start says nothing");
-    assert_eq!(alerts.step(lost(), t0), None, "a short loss says nothing yet");
+    assert_eq!(alerts.step(HELD, t0), None, "a healthy start says nothing");
+    assert_eq!(alerts.step(LOST, t0), None, "a short loss says nothing yet");
     assert_eq!(
-        alerts.step(lost(), t0 + Duration::from_secs(59)),
+        alerts.step(LOST, t0 + Duration::from_secs(59)),
         None,
         "still inside the grace"
     );
     assert!(
         matches!(
-            alerts.step(lost(), t0 + MIN),
+            alerts.step(LOST, t0 + MIN),
             Some(Alert::Lost { changes: 1, .. })
         ),
         "the loss is sent after a minute"
     );
     for s in 61..600 {
-        assert_eq!(alerts.step(lost(), t0 + Duration::from_secs(s)), None, "{s}");
+        assert_eq!(alerts.step(LOST, t0 + Duration::from_secs(s)), None, "{s}");
     }
 
     assert!(
         matches!(
-            alerts.step(held(), t0 + 10 * MIN),
+            alerts.step(HELD, t0 + 10 * MIN),
             Some(Alert::Back { changes: 1, .. })
         ),
         "the recovery is sent at once"
     );
-    assert_eq!(alerts.step(held(), t0 + 11 * MIN), None, "sent once");
+    assert_eq!(alerts.step(HELD, t0 + 11 * MIN), None, "sent once");
 
-    assert_eq!(alerts.step(lost(), t0 + 41 * MIN), None, "grace again");
+    assert_eq!(alerts.step(LOST, t0 + 41 * MIN), None, "grace again");
     assert!(
         matches!(
-            alerts.step(lost(), t0 + 42 * MIN),
+            alerts.step(LOST, t0 + 42 * MIN),
             Some(Alert::Lost { changes: 1, .. })
         ),
         "a later loss is sent again"
     );
     assert!(
-        matches!(
-            alerts.step(held(), t0 + 43 * MIN),
-            Some(Alert::Back { .. })
-        ),
+        matches!(alerts.step(HELD, t0 + 43 * MIN), Some(Alert::Back { .. })),
         "and its recovery"
     );
 }
@@ -205,21 +209,21 @@ fn a_majority_lost_and_regained_ten_times_in_a_minute_sends_two_messages() {
     };
 
     // The first loss outlasts the grace, then nine more come and go within the next minute
-    at(&mut alerts, lost(), 0, &mut sent);
-    at(&mut alerts, lost(), 60, &mut sent);
-    at(&mut alerts, held(), 61, &mut sent);
+    at(&mut alerts, LOST, 0, &mut sent);
+    at(&mut alerts, LOST, 60, &mut sent);
+    at(&mut alerts, HELD, 61, &mut sent);
     for i in 0..9 {
-        at(&mut alerts, lost(), 62 + i * 6, &mut sent);
-        at(&mut alerts, lost(), 64 + i * 6, &mut sent);
-        at(&mut alerts, held(), 65 + i * 6, &mut sent);
+        at(&mut alerts, LOST, 62 + i * 6, &mut sent);
+        at(&mut alerts, LOST, 64 + i * 6, &mut sent);
+        at(&mut alerts, HELD, 65 + i * 6, &mut sent);
     }
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert!(matches!(sent[0], Alert::Lost { .. }), "{sent:?}");
     assert!(matches!(sent[1], Alert::Back { .. }), "{sent:?}");
 
     // Once the wait is over, the next message counts the changes in between
-    at(&mut alerts, lost(), 31 * 60 + 61, &mut sent);
-    at(&mut alerts, lost(), 32 * 60 + 61, &mut sent);
+    at(&mut alerts, LOST, 31 * 60 + 61, &mut sent);
+    at(&mut alerts, LOST, 32 * 60 + 61, &mut sent);
     assert_eq!(sent.len(), 3, "{sent:?}");
     let Alert::Lost { changes, .. } = &sent[2] else {
         panic!("{sent:?}");
@@ -236,10 +240,31 @@ fn a_majority_lost_and_regained_ten_times_in_a_minute_sends_two_messages() {
 fn a_follower_changes_no_alert_state() {
     let mut alerts = Alerts::new(MIN, 30 * MIN);
     let t0 = Instant::now();
-    assert_eq!(alerts.step(lost(), t0), None, "grace");
-    assert_eq!(alerts.step(None, t0 + 2 * MIN), None, "a follower says nothing");
+    assert_eq!(alerts.step(LOST, t0), None, "grace");
+    assert_eq!(
+        alerts.step(None, t0 + 2 * MIN),
+        None,
+        "a follower says nothing"
+    );
     assert!(
-        alerts.step(lost(), t0 + 3 * MIN).is_some(),
+        alerts.step(LOST, t0 + 3 * MIN).is_some(),
         "the loss kept counting"
     );
+}
+
+#[test]
+fn a_write_fails_at_once_only_after_the_majority_is_gone_for_the_grace() {
+    let health = Health::default();
+    let t0 = Instant::now();
+    let grace = Duration::from_secs(10);
+    health.set_quorum(LOST, t0);
+    assert_eq!(health.no_majority(grace, t0 + Duration::from_secs(9)), None);
+    assert_eq!(health.no_majority(grace, t0 + grace), LOST);
+
+    // A loss that keeps going keeps its start, a majority clears it
+    health.set_quorum(LOST, t0 + Duration::from_secs(5));
+    assert_eq!(health.no_majority(grace, t0 + grace), LOST);
+    health.set_quorum(HELD, t0 + grace);
+    health.set_quorum(LOST, t0 + grace);
+    assert_eq!(health.no_majority(grace, t0 + grace), None);
 }

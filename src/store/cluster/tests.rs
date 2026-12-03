@@ -24,8 +24,8 @@ use axum::http::StatusCode;
 use axum::http::header;
 use axum::response::IntoResponse;
 use axum::routing;
-use openraft::{RaftSnapshotBuilder, RaftStorage};
 use health::Waits;
+use openraft::{RaftSnapshotBuilder, RaftStorage};
 use version::{Version, Versions};
 
 async fn open(dir: &Path) -> TaskStore {
@@ -1526,7 +1526,7 @@ struct Rejecting {
 }
 
 impl Rejecting {
-    async fn serve(&self, listener: TcpListener) {
+    fn serve(&self, listener: TcpListener) {
         let me = self.clone();
         let append = move || {
             let me = me.clone();
@@ -1534,8 +1534,10 @@ impl Rejecting {
                 let accept = me.accept.load(Ordering::SeqCst);
                 me.appends.lock().unwrap().push((Instant::now(), !accept));
                 if accept {
-                    Json(Ok::<_, RaftError<NodeId>>(AppendEntriesResponse::<NodeId>::Success))
-                        .into_response()
+                    Json(Ok::<_, RaftError<NodeId>>(
+                        AppendEntriesResponse::<NodeId>::Success,
+                    ))
+                    .into_response()
                 } else {
                     StatusCode::UNPROCESSABLE_ENTITY.into_response()
                 }
@@ -1561,7 +1563,12 @@ impl Rejecting {
     }
 
     fn accepted(&self) -> usize {
-        self.appends.lock().unwrap().iter().filter(|(_, r)| !r).count()
+        self.appends
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, r)| !r)
+            .count()
     }
 }
 
@@ -1582,7 +1589,7 @@ async fn a_peer_that_rejects_entries_gets_few_attempts_and_the_wait_resets_after
     let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
     let (voters, mut listeners) = voters(3).await;
     let fake = Rejecting::default();
-    fake.serve(listeners.remove(&3).unwrap()).await;
+    fake.serve(listeners.remove(&3).unwrap());
     let mut members = BTreeMap::new();
     for id in 1..=2 {
         let dir = dirs[usize::try_from(id - 1).unwrap()].path();
@@ -1596,7 +1603,10 @@ async fn a_peer_that_rejects_entries_gets_few_attempts_and_the_wait_resets_after
     lead.store.kv_set("cooldown:claude", "1").await.unwrap();
 
     let start = Instant::now();
-    wait_until("a rejected append", || !fake.rejected_since(start).is_empty()).await;
+    wait_until("a rejected append", || {
+        !fake.rejected_since(start).is_empty()
+    })
+    .await;
     let first = fake.rejected_since(start)[0];
     time::sleep_until(first + Duration::from_secs(3)).await;
     let window: Vec<Instant> = fake
@@ -1724,6 +1734,9 @@ async fn a_single_node_has_no_quorum_to_report_and_writes_as_before() {
         .unwrap();
     store.kv_set("cooldown:claude", "1").await.unwrap();
     assert_eq!(raft.no_majority(), None, "a single node always commits");
-    assert!(members(&raft).iter().all(|m| m.problem.is_none()), "no peers");
+    assert!(
+        members(&raft).iter().all(|m| m.problem.is_none()),
+        "no peers"
+    );
     raft.stop().await;
 }

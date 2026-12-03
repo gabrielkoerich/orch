@@ -264,6 +264,20 @@ Rejected: replicating the output through Raft. Cost: one HTTP request per second
 | The voters are split by the network | Only the side with a majority decides |
 | No majority | No new decisions. Running agents continue, and decisions resume when a majority is back |
 
+### When the leader has no majority
+
+A leader whose peers reject or do not answer its entries cannot commit. orch handles it as a state to wait in, never as an error per attempt.
+
+| What | Behavior |
+|---|---|
+| Retries to a failed peer | Each RPC failure waits before the next try. A timeout or a refused connection starts at 1 s, an error status such as 422 at 5 s, and each wait doubles up to 30 s. A success resets it, and a peer that comes back catches up on the next try |
+| The log | One WARN when the majority is lost that names each peer and its reason, such as `waiting for the other machines: 10.0.0.2:7400 does not answer, 10.0.0.3:7400 rejects entries (422). 1 of 3 voters ready, 2 needed`. A new line only when the peers or reasons change, a reminder every 10 minutes, and one INFO line when the majority is back. A single peer that fails under a majority logs once when it starts and once when it ends. openraft's own line per failed append (`openraft::replication`) is off |
+| Writes and the tick | A store write that does not commit fails after 10 s. Once the majority has been gone for those 10 s, a write fails at once. The tick skips its phases with one ERROR line and tries again on the next tick |
+| Channels | One message after the majority is lost for a minute and one when it is back, sent from the config with no cluster write. At most one message per state every 30 minutes, and the next one says how many times the state changed |
+| `orch nodes`, `orch service status`, the web UI | The leader shows `leader, no majority (1 of 3 voters answer)`, and each peer shows why it does not take entries |
+
+The backoff uses openraft's `Unreachable` error, the one error it waits on: every failed request to a peer, an error status included, is returned as `Unreachable`, with the waits above as its backoff. A custom retry loop beside openraft's was rejected, because two loops would race on the same peer.
+
 ## GitHub writes
 
 Only the leader writes to GitHub, and it first checks that it still leads a majority of the voters. A leader cut off from the others gets an error, or no answer within 5 seconds, and sends nothing.
