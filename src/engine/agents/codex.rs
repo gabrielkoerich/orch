@@ -44,6 +44,7 @@
 //! {"type":"turn.failed","error":{"message":"..."}}
 //! ```
 
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use tokio::process::Command;
@@ -199,6 +200,73 @@ impl CodexRunner {
             message: message.to_string(),
         }
     }
+}
+
+/// Where orch writes the deny rules in the worktree, for [`deny_rules`]
+pub const DENY_RULE_PATH: &str = ".codex/rules/orch-deny.rules";
+
+/// A word Codex compares with one command token: letters, digits, `.`, `_` and `-`
+fn is_word(token: &str) -> bool {
+    !token.is_empty()
+        && !token.starts_with('-')
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/**
+ * The command prefix of one deny rule, for a Codex `prefix_rule`. `Bash(git push*)` is
+ * `["git", "push"]`, and `Bash(rm -*)` is `["rm"]`. `None` for a rule a prefix cannot express:
+ * a tool rule such as `Read(/path)`, a path, or a `*` inside a word as in `git config*remote.*`
+ **/
+fn command_prefix(rule: &str) -> Option<Vec<&str>> {
+    let inner = rule.strip_prefix("Bash(")?.strip_suffix(')')?;
+    let mut prefix = Vec::new();
+    for token in inner.split_whitespace() {
+        let Some(word) = token.strip_suffix('*') else {
+            if !is_word(token) {
+                return None;
+            }
+            prefix.push(token);
+            continue;
+        };
+        if word.contains('*') || word.contains('/') {
+            return None;
+        }
+        // `push*` keeps `push`. A bare `*` or `-*` adds nothing a prefix can check
+        if is_word(word) {
+            prefix.push(word);
+        }
+        break;
+    }
+    (!prefix.is_empty()).then_some(prefix)
+}
+
+/**
+ * Codex execpolicy rules that forbid the commands in `disallowed`, and the rules that have no
+ * Codex form. Codex has no `--disallowedTools`, it reads `.rules` files from the project, and a
+ * `forbidden` rule wins over an `allow` rule
+ **/
+pub fn deny_rules(disallowed: &[String]) -> (String, Vec<String>) {
+    let mut prefixes: Vec<Vec<&str>> = Vec::new();
+    let mut skipped = Vec::new();
+    for rule in disallowed {
+        match command_prefix(rule) {
+            Some(prefix) if !prefixes.contains(&prefix) => prefixes.push(prefix),
+            Some(_) => {}
+            None => skipped.push(rule.clone()),
+        }
+    }
+    let mut rules = String::new();
+    for prefix in &prefixes {
+        let pattern: Vec<String> = prefix.iter().map(|token| format!("\"{token}\"")).collect();
+        let _ = writeln!(
+            rules,
+            "prefix_rule(pattern=[{}], decision=\"forbidden\")",
+            pattern.join(", ")
+        );
+    }
+    (rules, skipped)
 }
 
 impl AgentRunner for CodexRunner {
@@ -479,7 +547,63 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
     use crate::engine::agents::fixture;
+    use crate::engine::agents::remote_change_tools;
+
+    fn rules_of(rules: &[&str]) -> (String, Vec<String>) {
+        let rules: Vec<String> = rules.iter().map(ToString::to_string).collect();
+        deny_rules(&rules)
+    }
+
+    #[test]
+    fn deny_rules_forbid_each_command_prefix_once() {
+        let (rules, skipped) = rules_of(&[
+            "Bash(rm *)",
+            "Bash(rm -*)",
+            "Bash(git push*)",
+            "Bash(gh pr create*)",
+            "Bash(git remote set-url*)",
+            "Bash(trash)",
+        ]);
+        assert_eq!(
+            rules,
+            "prefix_rule(pattern=[\"rm\"], decision=\"forbidden\")\n\
+             prefix_rule(pattern=[\"git\", \"push\"], decision=\"forbidden\")\n\
+             prefix_rule(pattern=[\"gh\", \"pr\", \"create\"], decision=\"forbidden\")\n\
+             prefix_rule(pattern=[\"git\", \"remote\", \"set-url\"], decision=\"forbidden\")\n\
+             prefix_rule(pattern=[\"trash\"], decision=\"forbidden\")\n"
+        );
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn deny_rules_skip_what_a_prefix_cannot_express() {
+        let (rules, skipped) = rules_of(&[
+            "Read(/home/ada/project/*)",
+            "Write",
+            "Bash(cd /home/ada/project*)",
+            "Bash(git config*remote.*)",
+            "Bash(*)",
+            "Bash(a;b *)",
+            "Bash(\"x\" *)",
+        ]);
+        assert_eq!(rules, "");
+        assert_eq!(skipped.len(), 7, "{skipped:?}");
+    }
+
+    #[test]
+    fn deny_rules_cover_the_remote_change_tools_that_are_plain_commands() {
+        let (rules, skipped) = deny_rules(&remote_change_tools());
+        for command in ["set-url", "add", "remove", "rm", "rename"] {
+            assert!(
+                rules.contains(&format!("[\"git\", \"remote\", \"{command}\"]")),
+                "{rules}"
+            );
+        }
+        // The two `git config` rules have a `*` inside a word
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+    }
 
     fn runner() -> CodexRunner {
         CodexRunner

@@ -4,6 +4,8 @@
 //! Runs the agent via a runner.sh script executed as the tmux session shell.
 
 use crate::engine::agents;
+use crate::engine::agents::codex;
+use crate::engine::git::shipcheck::install_codex_rule;
 use crate::engine::git::shipcheck::install_shipcheck_rule;
 pub use crate::engine::git::shipcheck::{Shipcheck, install_shipcheck_hooks};
 
@@ -338,6 +340,22 @@ pub async fn spawn_in_tmux(tmux: &TmuxManager, inv: &AgentInvocation) -> anyhow:
                 work_dir = %inv.work_dir.display(),
                 error = %e,
                 "failed to install the shipcheck codex rule"
+            );
+        }
+
+        // Codex takes no deny flag, so the deny list goes in as a rule file it reads at start
+        let (rules, skipped) = codex::deny_rules(&permissions.disallowed_tools);
+        if !skipped.is_empty() {
+            tracing::debug!(
+                ?skipped,
+                "deny rules with no codex form, the sandbox covers the paths"
+            );
+        }
+        if let Err(e) = install_codex_rule(&inv.work_dir, codex::DENY_RULE_PATH, &rules).await {
+            tracing::warn!(
+                work_dir = %inv.work_dir.display(),
+                error = %e,
+                "failed to install the codex deny rules"
             );
         }
     }
