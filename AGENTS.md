@@ -12,7 +12,11 @@ If a new orch version is needed, say so in the issue/PR body ("this fix ships in
 
 **Do NOT file issues, PR comments, or status reports observing that the running version is behind `main`, that a fix "isn't live yet", that `orch -V` reports an older tag than HEAD, or that the operator should upgrade.** The operator can see the version themselves and will upgrade when they want to. The gap between `main` and the installed binary is expected, deliberate, and none of the agent's business. Reports along the lines of "the service is running vX.Y.Z but main is at vX.Y.(Z+1), please upgrade" will be closed as invalid.
 
-**Owner-approved exception: `cluster.auto_upgrade`.** A cluster node with `cluster.auto_upgrade: true` upgrades itself to the highest orch version in its cluster (`src/engine/service/upgrade.rs`, see `docs/content/docs/cluster.md`). This is the only exception. Agents still never run `brew`, and nothing compares the installed binary with `main`.
+**Owner-approved exception: `cluster.auto_upgrade`.** A cluster node with `cluster.auto_upgrade: true` upgrades itself to the highest orch version in its cluster (`src/engine/service/upgrade.rs`, see `docs/content/docs/cluster.md`). Agents still never run `brew`, and nothing compares the installed binary with `main`.
+
+**Owner-approved exception: the version that wrote a piece of evidence.** A scheduled job that files an issue from a log line or a database row names the orch version that wrote it (`Observed on orch <version>`), and reads `git log v<version>..HEAD -- <file>` to check that a later commit did not already fix the problem. A problem that is already fixed is dropped and mentioned nowhere. The rule is in `prompts/jobs/*.md`, under "Which orch version wrote the evidence". It exists so a job does not file what is already fixed. It reports nothing about the installed binary, and the rule above stands: no issue, comment, post or report says that the service is behind `main`, that a fix is not live, or that the operator should upgrade.
+
+These two are the only exceptions.
 
 ## Restarting the service
 
@@ -324,6 +328,8 @@ The rules in `## Upgrading — OPERATOR ONLY, NEVER RUN AS AN AGENT` and `### Po
 The operator sees the version themselves and upgrades on their own schedule. `brew` mutates shared system state that is out of orch's scope. Any PR that touches these two sections or adds version-drift tooling will be reverted.
 
 One owner-approved exception: a cluster node with `cluster.auto_upgrade: true` upgrades itself to the highest orch version in its cluster (`src/engine/service/upgrade.rs`). The setting is off by default. It covers that one case: agents still never run `brew`, and nothing compares the installed binary with `main`.
+
+A second owner-approved exception: a scheduled job names the orch version that wrote the log line or database row it files an issue from, and checks with `git log v<version>..HEAD` that a later commit did not already fix it (`prompts/jobs/*.md`, "Which orch version wrote the evidence"). The job drops what is already fixed and mentions it nowhere. It never reports that the service is behind `main`, that a fix is not live, or that an upgrade is needed.
 
 ### GitHub token resolution (`src/github/token.rs`)
 
