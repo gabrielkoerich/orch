@@ -1,7 +1,7 @@
 ---
 id: code-development-orch
-schedule: 30 */5 * * *
-title: 'Code development: find improvements and create tasks'
+schedule: 30 5 * * *
+title: 'Code development: find improvements and file issues'
 enabled: false
 ---
 

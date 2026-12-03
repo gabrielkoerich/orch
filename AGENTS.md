@@ -88,8 +88,9 @@ rm -rf ~/.orch/worktrees/orch/gh-issue-NNNN-*
 
 ## Logs
 
-- Service log: `~/.orch/state/orch.log`
-- Brew stdout: `/opt/homebrew/var/log/orch.log` (startup messages only)
+- `orch log <lines>` prints the service log on any install. Prefer it to a path
+- Service log, Homebrew (macOS): `/opt/homebrew/var/log/orch.log`, the launchd stdout. Older lines move to `orch.log.1`, `.2`, `.3`
+- Service log, systemd (Linux): `~/.orch/state/orch.log`
 - Brew stderr: `/opt/homebrew/var/log/orch.error.log`
 - systemd stderr (Linux): `~/.orch/state/orch.error.log`, truncated on every service restart like the brew one
 - If you find any errors on `/opt/homebrew/var/log/orch.error.log`, first run `ls -lh /opt/homebrew/var/log/orch.error.log` to check the file modification date. This file is **truncated on every service restart**, so any content in it is from the current run only. DO NOT refile issues based on this file if its mtime predates the current session or is more than a few minutes old.

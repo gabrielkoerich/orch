@@ -48,6 +48,7 @@ Before creating any issue:
 - **Before filing about routing, performance, or config: `rg <term> src/` to verify no existing mechanism already addresses it.**
 
 - Maximum 2-3 issues. Only for operational problems found during this review.
+- The `agent-debugger` job files the root cause of single failures every day, and the `self-review` job files the week's failure patterns. Do not file either kind here. File what neither of them looks at: a task stuck with no failure, a broken workflow, a prompt that misleads agents. The post can still describe everything.
 - Focus on ROOT CAUSES, not symptoms
 - Do NOT create feature/improvement issues — that's the development job's responsibility.
 

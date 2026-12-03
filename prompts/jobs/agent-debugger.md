@@ -51,6 +51,10 @@ Read `./SKILL.md` first — it contains the repo-tracked operational guidance an
    orch task runs <id> --verbose
    ```
 
+## Scope
+
+This job looks at the failures of the last 24 hours and files the root cause of each. A rate or a trend over the week, such as an agent that fails half its runs, belongs to the `self-review` job. Do not file it here.
+
 ## Step 2: Classify failures
 
 For each failure, determine the category:

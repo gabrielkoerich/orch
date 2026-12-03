@@ -1,6 +1,6 @@
 ---
 id: self-review
-schedule: 0 3 * * 0
+schedule: 0 6 * * 0
 title: 'Self-review: analyze metrics and file improvement issues'
 enabled: true
 ---
@@ -9,10 +9,14 @@ Analyze orch metrics from the last 7 days and file issues for patterns that need
 
 1. High failure rate agents (>50% failure rate with 3+ runs)
 2. Recurring error patterns (same error type 2+ times)
-3. Slow complex tasks (>10 min for complex tasks)
+3. Slow tasks: runs that used more than 80% of their time limit, or hit it. The limit is `workflow.timeout_seconds` (1800 by default), raised per complexity by `workflow.timeout_by_complexity`. `task_metrics` has `complexity` and `duration_seconds` for each run
 4. Persistent review loops (3+ tasks with 2+ review cycles)
 
 Use `orch task list`, `orch stats metrics`, `orch service doctor`, and SQLite queries to gather data.
+
+## Scope
+
+This job looks at what only shows over a week: rates, repeats and trends. The `agent-debugger` job runs every day and files the root cause of single failures, so do not file one failure here. This job runs three hours after it on Sundays, so its issues for the day are already open. Before you file a pattern, search the open issues for its error text. If the debugger already filed the cause, add the week's numbers to that issue as a comment and file nothing new.
 
 ## File detailed issues (DO NOT fix code directly)
 
