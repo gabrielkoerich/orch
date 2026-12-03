@@ -311,6 +311,84 @@ async fn helper_store_set_ignores_unknown_task() {
 }
 
 #[tokio::test]
+async fn helper_resolve_store_id_without_store_returns_none() {
+    let store: Option<Arc<TaskStore>> = None;
+    let id = resolve_store_id(&store, "owner/repo", "any").await;
+    assert_eq!(id, None);
+}
+
+#[tokio::test]
+async fn helper_resolve_store_id_unknown_task_returns_none() {
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let opt_store = Some(store);
+    let id = resolve_store_id(&opt_store, "owner/repo", "nonexistent-96").await;
+    assert_eq!(id, None);
+}
+
+#[tokio::test]
+async fn helper_resolve_store_id_for_created_task_returns_id() {
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let id = store
+        .create(&NewTask {
+            external_id: Some("96".to_string()),
+            repo: "owner/repo".to_string(),
+            origin: "github".to_string(),
+            title: "Resolve store id test".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let opt_store = Some(store);
+    let got = resolve_store_id(&opt_store, "owner/repo", "96").await;
+    assert_eq!(got, Some(id));
+}
+
+#[tokio::test]
+async fn helper_opt_store_get_task_without_store_returns_none() {
+    let store: Option<Arc<TaskStore>> = None;
+    let task = opt_store_get_task(&store, "owner/repo", "any").await;
+    assert!(task.is_none());
+}
+
+#[tokio::test]
+async fn helper_opt_store_get_task_unknown_task_returns_none() {
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let opt_store = Some(store);
+    let task = opt_store_get_task(&opt_store, "owner/repo", "nonexistent-97").await;
+    assert!(task.is_none());
+}
+
+#[tokio::test]
+async fn helper_opt_store_get_task_for_created_task_returns_title_and_repo() {
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    store
+        .create(&NewTask {
+            external_id: Some("97".to_string()),
+            repo: "owner/repo".to_string(),
+            origin: "github".to_string(),
+            title: "Get task test".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let opt_store = Some(store);
+    let task = opt_store_get_task(&opt_store, "owner/repo", "97")
+        .await
+        .expect("created task");
+    assert_eq!(task.title, "Get task test");
+    assert_eq!(task.repo, "owner/repo");
+}
+
+#[tokio::test]
+async fn helper_opt_store_get_task_by_id_without_store_returns_none() {
+    let store: Option<Arc<TaskStore>> = None;
+    let task = opt_store_get_task_by_id(&store, 1).await;
+    assert!(task.is_none());
+}
+
+#[tokio::test]
 async fn helper_store_reset_counters_zeroes_counters() {
     let store = Arc::new(TaskStore::open_memory().await.unwrap());
     let id = store
