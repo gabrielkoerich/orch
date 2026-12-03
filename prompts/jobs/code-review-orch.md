@@ -44,4 +44,4 @@ Use `gh issue create --title "..." --body "..." --label "bug"` to create issues.
 - Trace symptoms to root causes. ONE issue per root cause.
 - Do NOT create issues about `src/github/token.rs` or the agent runner — settled.
 - Do NOT create cosmetic issues (formatting, naming, comments).
-- The database, the logs and `~/.orch/state` hold the tasks of every project orch works on. Follow the rules in `AGENTS.md` for filing issues: describe orch's behavior in generic terms, name no downstream project and no repo slug (write `<repo>`), paste no absolute path, and paraphrase a log line or SQL row that has either.
+- The database, the logs and `~/.orch/state` hold the tasks of every project orch works on. Follow the rules in `AGENTS.md` for filing issues: describe orch's behavior in generic terms, name no downstream project and no repo slug (write `<repo>`), paste no absolute path, and paraphrase a log line or SQL row that has either. A task id is fine.
