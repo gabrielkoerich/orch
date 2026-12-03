@@ -1454,3 +1454,15 @@ fn a_snapshot_chunk_gets_time_for_a_slow_link() {
     assert!(c.install_snapshot_timeout() >= Duration::from_secs(30));
     assert!(c.install_snapshot_timeout() > Duration::from_millis(c.heartbeat_interval) * 10);
 }
+
+#[test]
+fn a_snapshot_chunk_fits_a_default_request_body() {
+    let c = config().unwrap();
+    let chunk = usize::try_from(c.snapshot_max_chunk_size).unwrap();
+
+    // The worst case, every byte takes three digits and a comma
+    let body = serde_json::to_vec(&vec![255u8; chunk]).unwrap();
+
+    // axum's default limit, which a peer on an older version still has
+    assert!(body.len() < 2 * 1024 * 1024, "{} bytes", body.len());
+}

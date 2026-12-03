@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -35,6 +35,8 @@ pub(crate) const SECRET_HEADER: &str = "x-orch-cluster-secret";
 const NONCE_HEADER: &str = "x-orch-nonce";
 const PROOF_HEADER: &str = "x-orch-proof";
 /// The sender's orch version on every Raft RPC, so each node learns what its peers run
+/// Room for the 3 MiB chunk an older leader sends, which is up to 12 MiB as JSON
+const SNAPSHOT_BODY_LIMIT: usize = 32 * 1024 * 1024;
 const VERSION_HEADER: &str = "x-orch-version";
 
 static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
@@ -137,7 +139,10 @@ pub(crate) fn router(
 ) -> Router {
     Router::new()
         .route("/raft/append", post(append))
-        .route("/raft/snapshot", post(snapshot))
+        .route(
+            "/raft/snapshot",
+            post(snapshot).layer(DefaultBodyLimit::max(SNAPSHOT_BODY_LIMIT)),
+        )
         .route("/raft/vote", post(vote))
         .route("/cluster/write", post(write))
         .route("/cluster/hello", get(hello))
