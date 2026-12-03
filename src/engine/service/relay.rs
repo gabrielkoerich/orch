@@ -101,7 +101,7 @@ async fn session(
         .await
         .map_err(|_| anyhow::anyhow!("relay connect timed out"))??;
 
-    let after = cursor(store).await;
+    let mut after = cursor(store).await?;
     let hello = serde_json::json!({ "v": 1, "type": "hello", "after": after });
     ws.send(Message::Text(hello.to_string())).await?;
     tracing::info!(after, "relay stream connected");
@@ -128,7 +128,7 @@ async fn session(
                 Some(msg) => {
                     awaiting = false;
                     match msg? {
-                    Message::Text(text) => handle(&text, store, signals).await,
+                    Message::Text(text) => handle(&text, store, signals, &mut after).await,
                     Message::Close(_) => return Ok(()),
                     _ => {}
                     }
@@ -138,18 +138,24 @@ async fn session(
     }
 }
 
-async fn cursor(store: &TaskStore) -> i64 {
-    store
-        .kv_get(CURSOR_KEY)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
+/// A failed read ends the session, since `after: 0` would make the relay replay every event it keeps
+async fn cursor(store: &TaskStore) -> anyhow::Result<i64> {
+    match store.kv_get(CURSOR_KEY).await? {
+        Some(v) => v
+            .parse()
+            .map_err(|e| anyhow::anyhow!("unreadable relay cursor {v:?}: {e}")),
+        None => Ok(0),
+    }
 }
 
-/// An event is a hint to re-read GitHub, never a command, so orch acts on what it reads there
-pub(crate) async fn handle(text: &str, store: &TaskStore, signals: &UnboundedSender<Signal>) {
+/// An event is a hint to re-read GitHub, never a command, so orch acts on what it reads there.
+/// `cursor` is the session's copy of the stored cursor, which only moves forward
+pub(crate) async fn handle(
+    text: &str,
+    store: &TaskStore,
+    signals: &UnboundedSender<Signal>,
+    cursor: &mut i64,
+) {
     if text == "pong" {
         return;
     }
@@ -185,8 +191,14 @@ pub(crate) async fn handle(text: &str, store: &TaskStore, signals: &UnboundedSen
                 }
             }
 
-            if let Err(e) = store.kv_set(CURSOR_KEY, &msg.seq.to_string()).await {
-                tracing::warn!(err = %e, seq = msg.seq, "failed to store the relay cursor");
+            // A replayed event carries an older seq, storing it would make the next connect replay again
+            if msg.seq > *cursor {
+                match store.kv_set(CURSOR_KEY, &msg.seq.to_string()).await {
+                    Ok(()) => *cursor = msg.seq,
+                    Err(e) => {
+                        tracing::warn!(err = %e, seq = msg.seq, "failed to store the relay cursor");
+                    }
+                }
             }
 
             let _ = signals.send(Signal::Event(Event {
@@ -226,10 +238,11 @@ mod tests {
             r#"{"type":"event","seq":7,"event":"pull_request","action":"opened","repo":"o/r","payload":{"number":3}}"#,
             &store,
             &tx,
+            &mut 0,
         )
         .await;
 
-        assert_eq!(cursor(&store).await, 7);
+        assert_eq!(cursor(&store).await.unwrap(), 7);
         let signals = drain(&mut rx);
         assert!(matches!(
             signals.as_slice(),
@@ -246,6 +259,7 @@ mod tests {
             r#"{"type":"event","seq":8,"event":"issues","action":"opened","repo":"o/r","truncated":true}"#,
             &store,
             &tx,
+            &mut 0,
         )
         .await;
 
@@ -272,6 +286,7 @@ mod tests {
             r#"{"type":"event","seq":1,"event":"issues","action":"closed","repo":"o/r","payload":{"issue":{"number":12}}}"#,
             &store,
             &mpsc::unbounded_channel().0,
+            &mut 0,
         )
         .await;
 
@@ -293,9 +308,9 @@ mod tests {
         let store = TaskStore::open_memory().await.unwrap();
         store.kv_set(CURSOR_KEY, "3").await.unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        handle(r#"{"type":"gap","oldest":50}"#, &store, &tx).await;
+        handle(r#"{"type":"gap","oldest":50}"#, &store, &tx, &mut 3).await;
 
-        assert_eq!(cursor(&store).await, 3);
+        assert_eq!(cursor(&store).await.unwrap(), 3);
         assert!(matches!(drain(&mut rx).as_slice(), [Signal::Gap]));
     }
 
@@ -303,10 +318,71 @@ mod tests {
     async fn pong_and_unknown_messages_change_nothing() {
         let store = TaskStore::open_memory().await.unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        handle("pong", &store, &tx).await;
-        handle("not json", &store, &tx).await;
+        handle("pong", &store, &tx, &mut 0).await;
+        handle("not json", &store, &tx, &mut 0).await;
 
-        assert_eq!(cursor(&store).await, 0);
+        assert_eq!(cursor(&store).await.unwrap(), 0);
+        assert!(drain(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_replayed_event_leaves_the_cursor_as_it_is() {
+        let store = TaskStore::open_memory().await.unwrap();
+        store.kv_set(CURSOR_KEY, "9").await.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut after = 9;
+        handle(
+            r#"{"type":"event","seq":5,"event":"issues","action":"opened","repo":"o/r"}"#,
+            &store,
+            &tx,
+            &mut after,
+        )
+        .await;
+
+        assert_eq!(after, 9);
+        assert_eq!(cursor(&store).await.unwrap(), 9);
+        assert!(matches!(drain(&mut rx).as_slice(), [Signal::Event(_)]));
+    }
+
+    #[tokio::test]
+    async fn an_event_without_seq_does_not_store_zero() {
+        let store = TaskStore::open_memory().await.unwrap();
+        let mut after = 0;
+        handle(
+            r#"{"type":"event","event":"issues","action":"opened","repo":"o/r"}"#,
+            &store,
+            &mpsc::unbounded_channel().0,
+            &mut after,
+        )
+        .await;
+
+        assert_eq!(after, 0);
+        assert_eq!(store.kv_get(CURSOR_KEY).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_cursor_read_ends_the_session_before_hello() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut texts = Vec::new();
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(text) = msg {
+                    texts.push(text);
+                }
+            }
+            texts
+        });
+
+        let store = TaskStore::open_memory().await.unwrap();
+        store.pool().close().await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let result = session(&format!("http://{addr}"), "tok", &store, &tx, PING_EVERY).await;
+
+        assert!(result.is_err());
+        assert!(server.await.unwrap().is_empty());
         assert!(drain(&mut rx).is_empty());
     }
 
@@ -354,7 +430,7 @@ mod tests {
             hello,
             serde_json::json!({ "v": 1, "type": "hello", "after": 4 })
         );
-        assert_eq!(cursor(&store).await, 9);
+        assert_eq!(cursor(&store).await.unwrap(), 9);
         assert!(matches!(
             drain(&mut rx).as_slice(),
             [Signal::Connected, Signal::Event(_)]
