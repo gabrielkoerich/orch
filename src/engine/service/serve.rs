@@ -293,6 +293,21 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
         }
     };
 
+    // The leader tells the channels when it loses its majority, with no cluster write.
+    // Subscribed before the projects start, since a send with no receiver drops the one Lost alert
+    if let Some(node) = store.node() {
+        let mut alerts = node.subscribe_alerts();
+        tokio::spawn(async move {
+            loop {
+                match alerts.recv().await {
+                    Ok(alert) => send_cluster_alert(&alert).await,
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return,
+                }
+            }
+        });
+    }
+
     // Load persisted model cooldowns and register store for future writes.
     // Runs once here so the global cooldown store is not overwritten per project.
     engine_cooldown::init_cooldown_store(Arc::clone(&store)).await;
@@ -472,20 +487,6 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
     let mut channel_registry = ChannelRegistry::new();
     let clustered = store.node().is_some();
     let mut leader_channels = Vec::new();
-
-    // The leader tells the channels when it loses its majority, with no cluster write
-    if let Some(node) = store.node() {
-        let mut alerts = node.subscribe_alerts();
-        tokio::spawn(async move {
-            loop {
-                match alerts.recv().await {
-                    Ok(alert) => send_cluster_alert(&alert).await,
-                    Err(RecvError::Lagged(_)) => {}
-                    Err(RecvError::Closed) => return,
-                }
-            }
-        });
-    }
 
     // Try to initialize Telegram channel
     if let Ok(token) = secret_ref::config_secret("channels.telegram.bot_token").await
