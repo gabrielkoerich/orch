@@ -1270,7 +1270,7 @@ impl GhHttp {
         variables: Option<serde_json::Value>,
     ) -> anyhow::Result<serde_json::Value> {
         self.graphql_request_to_url(
-            &format!("{GITHUB_API}/graphql"),
+            &format!("{}/graphql", self.api_root()),
             query,
             extra_headers,
             variables,

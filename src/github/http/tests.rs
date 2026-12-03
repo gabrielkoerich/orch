@@ -2,6 +2,7 @@
 mod closed_pr;
 mod leak_redaction;
 mod pagination;
+mod repository_query;
 
 use super::checks::is_no_branch_protection_error;
 use super::checks::merge_required_status_checks;
