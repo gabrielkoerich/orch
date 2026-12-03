@@ -88,8 +88,10 @@ rm -rf ~/.orch/worktrees/orch/gh-issue-NNNN-*
 
 ## Logs
 
-- Service log: `~/.orch/state/orch.log`
-- Brew stdout: `/opt/homebrew/var/log/orch.log` (startup messages only)
+- `orch log <lines>` prints the end of the service log. It reads the systemd file first and the Homebrew file second
+- Service log, Homebrew (macOS): `$HOMEBREW_PREFIX/var/log/orch.log`, the launchd stdout. That is `/opt/homebrew/var/log/orch.log` on Apple Silicon, and the code falls back to that path when `HOMEBREW_PREFIX` is unset
+- Service log, systemd (Linux): `~/.orch/state/orch.log`
+- The log is rotated to `orch.log.1`, `.2`, `.3` only when the service starts and the file is over 2 MB. During a run it grows, so the start line of the current run is always in the current file
 - Brew stderr: `/opt/homebrew/var/log/orch.error.log`
 - systemd stderr (Linux): `~/.orch/state/orch.error.log`, truncated on every service restart like the brew one
 - If you find any errors on `/opt/homebrew/var/log/orch.error.log`, first run `ls -lh /opt/homebrew/var/log/orch.error.log` to check the file modification date. This file is **truncated on every service restart**, so any content in it is from the current run only. DO NOT refile issues based on this file if its mtime predates the current session or is more than a few minutes old.

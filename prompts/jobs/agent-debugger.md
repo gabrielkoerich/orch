@@ -10,6 +10,10 @@ You are a self-improvement agent. Your job is to analyze the agent failures of t
 
 Read `./SKILL.md` first — it contains the repo-tracked operational guidance and known patterns for orch monitoring. Use this context to avoid re-discovering known issues. If you find drift between the skill and repo policy, file or update a dedicated issue instead of editing home-directory skill copies.
 
+## Scope
+
+This job looks at the failures of the last 24 hours and files the root cause of each. A rate or a trend over the week, such as an agent that fails half its runs, belongs to the `self-review` job. Do not file it here.
+
 ## Before starting
 
 - `gh issue list --state open` — don't duplicate existing issues
@@ -19,6 +23,18 @@ Read `./SKILL.md` first — it contains the repo-tracked operational guidance an
 - If you find any errors on /opt/homebrew/var/log/orch.error.log, first CHECK THE LAST UPDATE DATE OF THIS LOG. DO NOT REFILE issues if this log is stale.
 - **Before filing any issue about slow ticks, routing, concurrency, or performance: verify the problem still exists on HEAD** (`git log --since="7 days ago"` and `rg <symptom> src/`). Do NOT file issues based on log entries that predate recent fixes.
 - **Before proposing any new mechanism (semaphore, worker pool, env var, config key): search the codebase first** (`rg <term> src/`). The answer likely already exists under a different name.
+
+## Which orch version wrote the evidence
+
+The service restarts often, and each start can be a newer version. So a log line or a failed run may come from a version older than the one that runs now, and a later commit may already have fixed what it shows.
+
+- Find the version for each piece of evidence. One version for the whole run is wrong when the evidence spans a restart. A log line written inside the service carries it, as `orch/<version>:` after the level. For a line without it, and for a database row, use the last service start at or before its timestamp.
+- List the starts, rotated logs included: `rg -a --no-messages --no-filename --max-depth 1 -g 'orch.log*' 'starting orch serve' "${HOMEBREW_PREFIX:-/opt/homebrew}/var/log" ~/.orch/state | sort`. Each line has the time of the start and `orch/<version>`, oldest first. The raw log has color codes around the version, so search for `orch/[0-9.]+` and not for the exact text. Do not use `orch log` for this: it shows only the end of the current file, and the start can be older than that.
+- Do not use `orch -V`. It is the installed binary, which can differ from the running service.
+- Before you file, check that the problem is still in the code on HEAD. `git log v<version>..HEAD --oneline -- <file>` lists what changed in a file since the version that wrote the evidence. For a pattern over several days, start from the oldest version in it, and check that the pattern goes on after the newest start.
+- If a later commit already fixed it, drop it. Do not file it, and do not mention it in an issue, in your report or in a post.
+- Write `Observed on orch <version>` in every issue. When the evidence spans restarts, write the range, such as `0.107.0 to 0.109.3`.
+- State the version as a fact about the evidence. Do not report that the service is behind `main`, that a fix is not live yet, or that an upgrade is needed. `AGENTS.md` forbids all three. The owner asked for this check so that a job does not file what is already fixed, and it reports nothing else about versions.
 
 ## Step 1: Gather failure data
 

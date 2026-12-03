@@ -27,6 +27,18 @@ End-of-week review covering the last 7 days. Your output is a summary post, and 
 8. Performance bottlenecks (slow syncs, lock contention, API rate limits, dead models)?
 9. Does current operational behavior still match `./SKILL.md` and the settled repo policy?
 
+## Which orch version wrote the evidence
+
+The service restarts often, and each start can be a newer version. So a log line or a failed run may come from a version older than the one that runs now, and a later commit may already have fixed what it shows.
+
+- Find the version for each piece of evidence. One version for the whole run is wrong when the evidence spans a restart. A log line written inside the service carries it, as `orch/<version>:` after the level. For a line without it, and for a database row, use the last service start at or before its timestamp.
+- List the starts, rotated logs included: `rg -a --no-messages --no-filename --max-depth 1 -g 'orch.log*' 'starting orch serve' "${HOMEBREW_PREFIX:-/opt/homebrew}/var/log" ~/.orch/state | sort`. Each line has the time of the start and `orch/<version>`, oldest first. The raw log has color codes around the version, so search for `orch/[0-9.]+` and not for the exact text. Do not use `orch log` for this: it shows only the end of the current file, and the start can be older than that.
+- Do not use `orch -V`. It is the installed binary, which can differ from the running service.
+- Before you file, check that the problem is still in the code on HEAD. `git log v<version>..HEAD --oneline -- <file>` lists what changed in a file since the version that wrote the evidence. For a pattern over several days, start from the oldest version in it, and check that the pattern goes on after the newest start.
+- If a later commit already fixed it, drop it. Do not file it, and do not mention it in an issue or in the post.
+- Write `Observed on orch <version>` in every issue, and next to each problem in the post. When the evidence spans restarts, write the range, such as `0.107.0 to 0.109.3`.
+- State the version as a fact about the evidence. Do not report that the service is behind `main`, that a fix is not live yet, or that an upgrade is needed. `AGENTS.md` forbids all three. The owner asked for this check so that a job does not file what is already fixed, and it reports nothing else about versions.
+
 ## Write the summary
 
 Save to `./docs/content/posts/weekly-review-YYYY-MM-DD.md` (today's UTC date).
@@ -48,6 +60,7 @@ Before creating any issue:
 - **Before filing about routing, performance, or config: `rg <term> src/` to verify no existing mechanism already addresses it.**
 
 - Maximum 2-3 issues. Only for operational problems found during this review.
+- The `agent-debugger` job files the root cause of single failures every day, and the `self-review` job files the week's failure patterns. Do not file either kind here. The one exception is a single failure that is older than 24 hours and that no open issue covers, which the debugger missed. A weekly pattern stays with `self-review`, also when it did not file it. File what neither of them looks at: a task stuck with no failure, a broken workflow, a prompt that misleads agents. The post can still describe everything.
 - Focus on ROOT CAUSES, not symptoms
 - Do NOT create feature/improvement issues — that's the development job's responsibility.
 
