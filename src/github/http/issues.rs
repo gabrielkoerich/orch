@@ -611,10 +611,6 @@ impl GhHttp {
             return Ok(HashMap::new());
         }
 
-        let (owner, name) = repo
-            .split_once('/')
-            .ok_or_else(|| anyhow::anyhow!("invalid repo format: {repo}"))?;
-
         let mut result = HashMap::new();
 
         for chunk in valid_issue_numbers.chunks(CHUNK_SIZE) {
@@ -626,16 +622,7 @@ impl GhHttp {
                 .collect::<Vec<_>>()
                 .join(" ");
 
-            let query = format!(
-                r"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {aliases} }} }}"
-            );
-
-            let resp = self
-                .graphql_with_vars(&query, serde_json::json!({ "owner": owner, "name": name }))
-                .await?;
-            let repo_data = resp
-                .pointer("/data/repository")
-                .ok_or_else(|| anyhow::anyhow!("missing /data/repository in GraphQL response"))?;
+            let repo_data = self.graphql_repository(repo, &aliases).await?;
 
             for n in chunk {
                 if let Some(issue) = repo_data.get(format!("issue{n}")) {
