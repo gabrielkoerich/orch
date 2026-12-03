@@ -317,6 +317,59 @@ pub(crate) fn extract_router_text(raw: &str) -> Option<String> {
 // Orch commits the work itself, so turn snapshots off for orch runs only
 const NO_SNAPSHOT_CONFIG: &str = r#"{"snapshot":false}"#;
 
+/// One shell permission entry of OpenCode's config
+fn shell_permission(resource: &str, effect: &str) -> serde_json::Value {
+    serde_json::json!({"action": "shell", "resource": resource, "effect": effect})
+}
+
+/**
+ * OpenCode's `permissions` entries for the unified rules. OpenCode has no deny or allow flag, it
+ * reads them from its config, and the last entry that matches a command wins. So an allow list
+ * is a catch-all deny, then one allow per command, and the deny list goes last and always
+ * holds. Only `Bash(...)` rules have a form here: a path rule such as `Read(<main dir>)` is left
+ * to the sandbox
+ **/
+fn permission_entries(permissions: &PermissionRules) -> Vec<serde_json::Value> {
+    let mut entries = Vec::new();
+
+    // `Bash` in the allow list allows every command, and a capitalized name is another tool
+    let allows_any_command = permissions
+        .allowed_tools
+        .iter()
+        .any(|tool| tool.eq_ignore_ascii_case("bash"));
+    let commands: Vec<&String> = permissions
+        .allowed_tools
+        .iter()
+        .filter(|tool| tool.chars().next().is_some_and(|c| c.is_ascii_lowercase()))
+        .collect();
+    if !permissions.allowed_tools.is_empty() && !allows_any_command {
+        entries.push(shell_permission("*", "deny"));
+        for command in commands {
+            entries.push(shell_permission(command, "allow"));
+            entries.push(shell_permission(&format!("{command} *"), "allow"));
+        }
+    }
+
+    for rule in &permissions.disallowed_tools {
+        if let Some(pattern) = rule
+            .strip_prefix("Bash(")
+            .and_then(|inner| inner.strip_suffix(')'))
+        {
+            entries.push(shell_permission(pattern, "deny"));
+        }
+    }
+    entries
+}
+
+/// The config for an orch run: snapshots off, and the permission entries when there are any
+fn run_config(permissions: &PermissionRules) -> String {
+    let entries = permission_entries(permissions);
+    if entries.is_empty() {
+        return NO_SNAPSHOT_CONFIG.to_string();
+    }
+    serde_json::json!({"snapshot": false, "permissions": entries}).to_string()
+}
+
 impl OpenCodeRunner {
     pub fn new() -> Self {
         Self
@@ -538,7 +591,7 @@ impl AgentRunner for OpenCodeRunner {
         format!(
             r#"{pty_env}OPENCODE_CONFIG_CONTENT={config} {timeout_cmd} opencode run {standalone}{model_flag} {variant_part} {skip_perms}\
   --format json - < <(cat "{sys_file}" "{msg_file}")"#,
-            config = super::shell_single_quote(NO_SNAPSHOT_CONFIG),
+            config = super::shell_single_quote(&run_config(permissions)),
             sys_file = sys_file,
             msg_file = msg_file,
             timeout_cmd = timeout_cmd,

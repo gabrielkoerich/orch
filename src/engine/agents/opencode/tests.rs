@@ -281,10 +281,14 @@ fn build_command_opencode() {
     assert!(cmd.contains("--model 'anthropic/claude-sonnet-4-20250514'"));
     assert!(cmd.contains("--format json"));
     assert!(
-        cmd.starts_with(
-            r#"OPENCODE_CONFIG_CONTENT='{"snapshot":false}' timeout 1800 opencode run"#
-        ),
+        cmd.starts_with("OPENCODE_CONFIG_CONTENT='{")
+            && cmd.contains(r#""snapshot":false}' timeout 1800 opencode run"#),
         "snapshots must be off for orch runs, got: {cmd}"
+    );
+    // The default deny list goes in the config, since OpenCode has no deny flag
+    assert!(
+        cmd.contains(r#"{"action":"shell","effect":"deny","resource":"git push*"}"#),
+        "got: {cmd}"
     );
     // Autonomous mode passes --dangerously-skip-permissions instead of
     // writing a config file or overriding XDG_CONFIG_HOME.
@@ -843,4 +847,87 @@ fn find_opencode_result_direct_text_format() {
 #[test]
 fn find_opencode_result_plain_text_returns_none() {
     assert!(find_opencode_result("just some plain text").is_none());
+}
+
+fn rules(allowed: &[&str], disallowed: &[&str]) -> PermissionRules {
+    PermissionRules {
+        allowed_tools: allowed.iter().map(ToString::to_string).collect(),
+        disallowed_tools: disallowed.iter().map(ToString::to_string).collect(),
+        ..PermissionRules::default()
+    }
+}
+
+/// Each entry as `effect resource`, in order
+fn entries(permissions: &PermissionRules) -> Vec<String> {
+    permission_entries(permissions)
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry["action"], "shell");
+            format!(
+                "{} {}",
+                entry["effect"].as_str().unwrap(),
+                entry["resource"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_deny_list_becomes_shell_deny_entries() {
+    let perms = rules(
+        &[],
+        &[
+            "Bash(rm *)",
+            "Bash(git push*)",
+            "Bash(git config*remote.*)",
+            "Read(/home/ada/project/*)",
+            "Write",
+        ],
+    );
+    // Tool and path rules have no shell form
+    assert_eq!(
+        entries(&perms),
+        ["deny rm *", "deny git push*", "deny git config*remote.*"]
+    );
+}
+
+#[test]
+fn an_allow_list_denies_every_other_command_and_the_deny_list_still_wins() {
+    let perms = rules(&["Edit", "Read", "git", "npm"], &["Bash(git push*)"]);
+    // The last entry that matches wins, so the order is: all denied, the list, then the bans
+    assert_eq!(
+        entries(&perms),
+        [
+            "deny *",
+            "allow git",
+            "allow git *",
+            "allow npm",
+            "allow npm *",
+            "deny git push*"
+        ]
+    );
+}
+
+#[test]
+fn bash_in_the_allow_list_allows_every_command() {
+    for bash in ["Bash", "bash"] {
+        let perms = rules(&["Edit", bash, "git"], &["Bash(rm *)"]);
+        assert_eq!(entries(&perms), ["deny rm *"], "{bash}");
+    }
+}
+
+#[test]
+fn no_rules_keep_the_plain_config() {
+    assert_eq!(run_config(&rules(&[], &[])), r#"{"snapshot":false}"#);
+    let config = run_config(&rules(&[], &["Bash(rm *)"]));
+    let parsed: serde_json::Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(parsed["snapshot"], false);
+    assert_eq!(parsed["permissions"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_quote_in_a_rule_stays_inside_the_shell_argument() {
+    let perms = rules(&[], &["Bash(cd /home/o'reilly/project*)"]);
+    let cmd = runner().build_command(None, "", "/tmp/sys.txt", "/tmp/msg.txt", &perms);
+    assert!(cmd.contains(r"o'\''reilly"), "got: {cmd}");
 }
