@@ -53,15 +53,9 @@ pub async fn resolve_store_id(
     repo: &str,
     task_id: &str,
 ) -> Option<i64> {
-    let s = store.as_ref()?;
-    match s.resolve_task_id(repo, task_id).await {
-        Ok(Some(id)) => Some(id),
-        Ok(None) => None,
-        Err(e) => {
-            tracing::warn!(task_id, error = %e, "failed to resolve task id for store operations");
-            None
-        }
-    }
+    resolved_store(store.as_ref(), repo, task_id)
+        .await
+        .map(|(_, id)| id)
 }
 
 /// Load the full `Task` record from the store.
@@ -91,15 +85,7 @@ pub async fn opt_store_get_task(
     repo: &str,
     task_id: &str,
 ) -> Option<Task> {
-    let s = store.as_ref()?;
-    let store_id = match s.resolve_task_id(repo, task_id).await {
-        Ok(Some(id)) => id,
-        Ok(None) => return None,
-        Err(e) => {
-            tracing::warn!(task_id, error = %e, "failed to resolve task id in store");
-            return None;
-        }
-    };
+    let (_, store_id) = resolved_store(store.as_ref(), repo, task_id).await?;
     opt_store_get_task_by_id(store, store_id).await
 }
 
