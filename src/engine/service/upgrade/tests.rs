@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -21,7 +22,10 @@ struct Fake {
 
 impl Host for Fake {
     fn manual(&self) -> Option<String> {
-        self.install.as_ref().and_then(Install::manual)
+        // A fixed binary name, so the tests do not depend on the machine that runs them
+        self.install
+            .as_ref()
+            .and_then(|i| i.manual_for(Some(ASSET_NAME)))
     }
 
     async fn live_sessions(&self) -> usize {
@@ -359,7 +363,7 @@ fn only_an_install_that_takes_an_exact_version_upgrades_itself() {
         dir: "/bin".into(),
         binstall: Some("/bin/cargo-binstall".into()),
     };
-    assert_eq!(binstall.manual(), None);
+    assert_eq!(binstall.manual_for(Some(ASSET_NAME)), None);
     for manual in [
         Install::Brew,
         Install::Cargo {
@@ -489,4 +493,153 @@ fn a_peer_that_waits_for_a_manual_upgrade_does_not_hold_the_others() {
     assert_eq!(w.leader, Some(3));
     assert!(!w.peers[0].auto_upgrade);
     assert_eq!(turn(&w), Ok(NEW));
+}
+
+const ASSET_NAME: &str = "orch-x86_64-unknown-linux-gnu";
+
+/// A staged download, the path it replaces, and a checksums file in the release's own format
+fn staged(content: &[u8]) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let staging = dir.path().join(".orch-upgrade");
+    fs::create_dir(&staging).unwrap();
+    let new = staging.join("orch");
+    fs::write(&new, content).unwrap();
+    let dest = dir.path().join("orch");
+    fs::write(&dest, b"old binary").unwrap();
+    (dir, new, dest)
+}
+
+fn checksums_for(hash: &str) -> String {
+    format!(
+        "{}  orch-arm64/orch-arm64\n{hash}  {ASSET_NAME}/{ASSET_NAME}\n",
+        "0".repeat(64)
+    )
+}
+
+#[test]
+fn a_download_that_matches_its_checksum_replaces_the_binary() {
+    let (_dir, new, dest) = staged(b"new binary");
+    let hash = sha256_file(&new).unwrap();
+
+    install_checked(&new, &dest, &checksums_for(&hash), ASSET_NAME).unwrap();
+
+    assert_eq!(fs::read(&dest).unwrap(), b"new binary");
+    assert!(!new.exists());
+}
+
+#[test]
+fn a_download_that_does_not_match_keeps_the_old_binary() {
+    let (_dir, new, dest) = staged(b"tampered binary");
+    let other = "a".repeat(64);
+
+    let err = install_checked(&new, &dest, &checksums_for(&other), ASSET_NAME).unwrap_err();
+
+    assert!(matches!(&err, UpgradeError::Failed(m) if m.contains("checksum mismatch")));
+    assert_eq!(fs::read(&dest).unwrap(), b"old binary");
+}
+
+#[test]
+fn a_release_without_a_checksum_for_this_machine_keeps_the_old_binary() {
+    let (_dir, new, dest) = staged(b"new binary");
+    let only_arm = format!("{}  orch-arm64/orch-arm64\n", "0".repeat(64));
+
+    for checksums in [only_arm.as_str(), "", "<html>Not Found</html>"] {
+        let err = install_checked(&new, &dest, checksums, ASSET_NAME).unwrap_err();
+        assert!(matches!(&err, UpgradeError::Failed(m) if m.contains("no checksum")));
+    }
+    assert_eq!(fs::read(&dest).unwrap(), b"old binary");
+}
+
+#[test]
+fn a_checksum_line_is_matched_by_file_name_and_must_be_a_sha256() {
+    let hash = "b".repeat(64);
+
+    assert_eq!(
+        listed_hash(&checksums_for(&hash), ASSET_NAME),
+        Some(hash.as_str())
+    );
+    // `sha256sum -b` marks the path with a star
+    assert_eq!(
+        listed_hash(&format!("{hash} *{ASSET_NAME}"), ASSET_NAME),
+        Some(hash.as_str())
+    );
+    // A name that only starts the same is another file
+    assert_eq!(
+        listed_hash(&format!("{hash}  {ASSET_NAME}.sig"), ASSET_NAME),
+        None
+    );
+    assert_eq!(
+        listed_hash(&format!("abc123  {ASSET_NAME}"), ASSET_NAME),
+        None
+    );
+}
+
+#[test]
+fn the_staging_directory_replaces_one_a_killed_upgrade_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join(".orch-upgrade");
+    fs::create_dir(&left).unwrap();
+    fs::write(left.join("orch"), b"half a download").unwrap();
+
+    let staging = Staging::create(dir.path()).unwrap();
+    assert!(!staging.0.join("orch").exists());
+
+    let path = staging.0.clone();
+    drop(staging);
+    assert!(!path.exists());
+}
+
+#[test]
+fn the_checksums_come_from_the_release_of_the_exact_version() {
+    assert_eq!(
+        checksums_url(NEW),
+        "https://github.com/gabrielkoerich/orch/releases/download/v0.111.0/checksums.txt"
+    );
+}
+
+#[test]
+fn a_cargo_install_with_no_release_binary_waits_for_the_operator() {
+    let cargo = Install::Cargo {
+        dir: PathBuf::from("/home/u/.cargo/bin"),
+        binstall: Some(PathBuf::from("/home/u/.cargo/bin/cargo-binstall")),
+    };
+
+    assert_eq!(cargo.manual_for(Some(ASSET_NAME)), None);
+    // Reported at startup like any install with no command, so the leader tells the operator
+    assert_eq!(
+        cargo.manual_for(None).as_deref(),
+        Some("The releases have no binary for this machine")
+    );
+    // The other reasons do not depend on the binary
+    assert!(
+        Install::Brew
+            .manual_for(None)
+            .is_some_and(|m| m.contains("Homebrew"))
+    );
+}
+
+#[test]
+fn binstall_takes_only_the_release_binary() {
+    let args = binstall_args(Path::new("/stage"), NEW);
+    let at = args
+        .iter()
+        .position(|a| a == "--disable-strategies")
+        .unwrap();
+
+    assert_eq!(args[at + 1], "quick-install,compile");
+}
+
+#[test]
+fn the_staging_directory_never_deletes_through_a_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = dir.path().join("kept");
+    fs::create_dir(&kept).unwrap();
+    fs::write(kept.join("file"), b"keep me").unwrap();
+    symlink(&kept, dir.path().join(".orch-upgrade")).unwrap();
+
+    let staging = Staging::create(dir.path()).unwrap();
+
+    assert_eq!(fs::read(kept.join("file")).unwrap(), b"keep me");
+    assert!(staging.0.is_dir());
+    assert!(!staging.0.is_symlink());
 }
