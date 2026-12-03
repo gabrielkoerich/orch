@@ -1012,56 +1012,39 @@ pub async fn unblock(id: &str) -> anyhow::Result<()> {
         let repo =
             config::get_current_repo().context("'repo' not set — ensure .orch.yml has gh.repo")?;
         let backend: Arc<dyn ExternalBackend> = Arc::new(GitHubBackend::new(repo.clone())?);
-        let store = cli::init_store().await.ok().map(Arc::new);
+        // The store decides, a stale `status:` label must not revive a done or running task
+        let s = Arc::new(cli::init_store().await?);
         let blocked = backend.list_by_status(Status::Blocked).await?;
         let needs_review = backend.list_by_status(Status::NeedsReview).await?;
 
-        let tasks_to_unblock: Vec<_> = blocked.iter().chain(needs_review.iter()).collect();
-        let external_count = tasks_to_unblock.len();
-        let ext_futs = tasks_to_unblock.into_iter().map(|task| {
-            let store = store.clone();
+        let ext_futs = blocked.iter().chain(needs_review.iter()).map(|task| {
+            let s = Arc::clone(&s);
             let backend = Arc::clone(&backend);
             let repo = repo.clone();
-            let id = task.id.clone();
+            let id = task.id.0.clone();
             async move {
-                store::store_reset_counters(&store, &repo, &id.0).await;
-                if let Some(ref s) = store
-                    && let Ok(Some(store_id)) = s.resolve_task_id(&repo, &id.0).await
-                {
-                    match s.status_after_unblock(store_id).await {
-                        Ok(TaskStatus::Waiting) => {
-                            let _ = backend.update_status(&id, Status::Waiting).await;
-                            return Ok(());
-                        }
-                        Ok(_) => {}
-                        Err(err) => return Err(err),
-                    }
-                }
-                update_status_store_first(store.as_ref(), &backend, &repo, &id, Status::New).await
+                let moved = unblock_task(&s, Some(&backend), &repo, &id, None).await?;
+                anyhow::Ok((format!("#{id}"), moved))
             }
         });
-        for result in join_all(ext_futs).await {
-            result?;
-        }
+        let external = join_all(ext_futs)
+            .await
+            .into_iter()
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
-        let mut internal_count = 0;
-        if let Some(ref s) = store {
-            let internal_blocked = s
-                .list_internal_by_status(&repo, TaskStatus::Blocked)
-                .await
-                .unwrap_or_default();
-            let internal_needs_review = s
-                .list_internal_by_status(&repo, TaskStatus::NeedsReview)
-                .await
-                .unwrap_or_default();
-            let tasks_internal: Vec<_> = internal_blocked
-                .iter()
-                .chain(internal_needs_review.iter())
-                .collect();
-            internal_count = tasks_internal.len();
-            let int_futs = tasks_internal.into_iter().map(|task| {
-                let store = store.clone();
-                let s = Arc::clone(s);
+        let internal_blocked = s
+            .list_internal_by_status(&repo, TaskStatus::Blocked)
+            .await
+            .unwrap_or_default();
+        let internal_needs_review = s
+            .list_internal_by_status(&repo, TaskStatus::NeedsReview)
+            .await
+            .unwrap_or_default();
+        let int_futs = internal_blocked
+            .iter()
+            .chain(internal_needs_review.iter())
+            .map(|task| {
+                let s = Arc::clone(&s);
                 let repo = repo.clone();
                 let ext_id = task
                     .external_id
@@ -1069,18 +1052,28 @@ pub async fn unblock(id: &str) -> anyhow::Result<()> {
                     .unwrap_or_else(|| format!("internal:{}", task.id));
                 let task_id = task.id;
                 async move {
-                    store::store_reset_counters(&store, &repo, &ext_id).await;
-                    match s.status_after_unblock(task_id).await? {
-                        TaskStatus::Waiting => Ok(()),
-                        _ => s.update_status(task_id, TaskStatus::New).await,
-                    }
+                    let moved = unblock_task(&s, None, &repo, &ext_id, Some(task_id)).await?;
+                    anyhow::Ok((format!("internal:{task_id}"), moved))
                 }
             });
-            for result in join_all(int_futs).await {
-                result?;
+        let internal = join_all(int_futs)
+            .await
+            .into_iter()
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        let unblocked = |results: &[(String, Unblocked)]| {
+            results
+                .iter()
+                .filter(|(_, moved)| !matches!(moved, Unblocked::NotBlocked(_)))
+                .count()
+        };
+        let external_count = unblocked(&external);
+        let internal_count = unblocked(&internal);
+        for (shown, moved) in external.iter().chain(internal.iter()) {
+            if let Unblocked::NotBlocked(status) = moved {
+                println!("Skipped {shown}: the store has it {}", status.as_str());
             }
         }
-
         let total = external_count + internal_count;
         println!(
             "Unblocked {total} tasks ({external_count} external, {internal_count} internal) (attempts reset)"
@@ -1110,6 +1103,9 @@ pub async fn unblock(id: &str) -> anyhow::Result<()> {
             println!("Unblocked {shown} (attempts reset, will be re-routed)");
         }
         Unblocked::New => println!("Unblocked {shown} (attempts reset)"),
+        Unblocked::NotBlocked(status) => {
+            println!("Task {shown} is {}, nothing to unblock", status.as_str());
+        }
     }
 
     Ok(())

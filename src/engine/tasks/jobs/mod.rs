@@ -871,9 +871,9 @@ async fn retry_blocked_task(
         },
     };
 
-    let pr_number = match store_id {
+    let stored = match store_id {
         Some(id) => match store.get(id).await {
-            Ok(task) => task.pr_number,
+            Ok(task) => Some((task.status, task.pr_number)),
             Err(e) => {
                 tracing::warn!(
                     job_id = job.id,
@@ -886,7 +886,29 @@ async fn retry_blocked_task(
         },
         None => None,
     };
-    if let Some(pr) = pr_number {
+    // The store is the authority, a `status:blocked` label can outlive a merge or a restart
+    match stored.map(|(status, _)| status) {
+        Some(TaskStatus::Done) => {
+            tracing::info!(
+                job_id = job.id,
+                task_id,
+                "task is done in the store, ignoring its stale blocked label"
+            );
+            return BlockedRetry::CreateNew;
+        }
+        Some(status) if status != TaskStatus::Blocked => {
+            tracing::info!(
+                job_id = job.id,
+                task_id,
+                status = status.as_str(),
+                "task is active in the store, ignoring its stale blocked label"
+            );
+            return BlockedRetry::Skip;
+        }
+        _ => {}
+    }
+
+    if let Some(pr) = stored.and_then(|(_, pr)| pr) {
         match backend.pull_request_completion(repo, i64::from(pr)).await {
             Ok(Some(pr_state)) if pr_state.closed && !pr_state.merged => {
                 tracing::info!(
@@ -896,6 +918,15 @@ async fn retry_blocked_task(
                     "PR closed unmerged, leaving task blocked and creating a new one"
                 );
                 return BlockedRetry::CreateNew;
+            }
+            Ok(Some(pr_state)) if pr_state.merged => {
+                tracing::info!(
+                    job_id = job.id,
+                    task_id,
+                    pr_number = pr,
+                    "PR merged, leaving the task for the merge path to mark done"
+                );
+                return BlockedRetry::Skip;
             }
             Ok(_) => {}
             Err(e) => {
@@ -926,6 +957,7 @@ async fn retry_blocked_task(
     let status = match unblock::unblock_task(store, task_backend, repo, task_id, store_id).await {
         Ok(Unblocked::New) => "new",
         Ok(Unblocked::Waiting) => "waiting",
+        Ok(Unblocked::NotBlocked(status)) => status.as_str(),
         Err(e) => {
             tracing::error!(
                 job_id = job.id,
@@ -2160,6 +2192,139 @@ jobs:
         let state = job_state(&store, repo).await;
         assert_eq!(state.active_task_id.as_deref(), Some("42"));
         assert!(state.last_run.is_some());
+    }
+
+    /// An external task `42` of the job, `status` in the store, with a `status:blocked` label
+    async fn stale_blocked_external(
+        store: &TaskStore,
+        repo: &str,
+        status: TaskStatus,
+    ) -> (i64, Arc<RecordingBackend>) {
+        let id = store
+            .upsert_external(&crate::store::UpsertExternal {
+                repo,
+                ext_id: "42",
+                title: "Weekly",
+                body: "body",
+                author: "",
+                url: "",
+                labels: &[],
+                origin: "github",
+            })
+            .await
+            .unwrap();
+        store.update_status(id, status).await.unwrap();
+        store.increment(id, "attempts").await.unwrap();
+        let mut state = JobState::new(repo, "weekly");
+        state.active_task_id = Some("42".to_string());
+        store.upsert_job_state(&state).await.unwrap();
+        let recording = Arc::new(RecordingBackend {
+            labels: vec!["status:blocked".to_string()],
+            ..RecordingBackend::default()
+        });
+        (id, recording)
+    }
+
+    #[tokio::test]
+    async fn due_job_leaves_a_done_task_with_a_stale_blocked_label_done() {
+        let tmp = tempdir().unwrap();
+        let cfg = write_config(tmp.path(), EXTERNAL_TASK_JOB);
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let repo = "owner/repo";
+        let (id, recording) = stale_blocked_external(&store, repo, TaskStatus::Done).await;
+        let backend: Arc<dyn ExternalBackend> = Arc::clone(&recording) as _;
+
+        tick(&cfg, &backend, Some(&store), repo, None)
+            .await
+            .unwrap();
+
+        let task = store.get(id).await.unwrap();
+        assert_eq!(task.status, TaskStatus::Done);
+        assert_eq!(task.attempts, 1);
+        assert!(recording.moves.lock().unwrap().is_empty());
+        assert_eq!(*recording.creates.lock().unwrap(), 1);
+        assert_eq!(
+            job_state(&store, repo).await.active_task_id.as_deref(),
+            Some("99")
+        );
+    }
+
+    #[tokio::test]
+    async fn due_job_leaves_a_running_task_with_a_stale_blocked_label_running() {
+        let tmp = tempdir().unwrap();
+        let cfg = write_config(tmp.path(), EXTERNAL_TASK_JOB);
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let repo = "owner/repo";
+        let (id, recording) = stale_blocked_external(&store, repo, TaskStatus::InProgress).await;
+        let backend: Arc<dyn ExternalBackend> = Arc::clone(&recording) as _;
+
+        tick(&cfg, &backend, Some(&store), repo, None)
+            .await
+            .unwrap();
+
+        let task = store.get(id).await.unwrap();
+        assert_eq!(task.status, TaskStatus::InProgress);
+        assert_eq!(task.attempts, 1);
+        assert!(recording.moves.lock().unwrap().is_empty());
+        assert_eq!(*recording.creates.lock().unwrap(), 0);
+        assert_eq!(
+            job_state(&store, repo).await.active_task_id.as_deref(),
+            Some("42")
+        );
+    }
+
+    #[tokio::test]
+    async fn due_job_leaves_a_task_in_review_with_a_stale_blocked_label_waiting_for_review() {
+        let tmp = tempdir().unwrap();
+        let cfg = write_config(tmp.path(), EXTERNAL_TASK_JOB);
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let repo = "owner/repo";
+        let (id, recording) = stale_blocked_external(&store, repo, TaskStatus::NeedsReview).await;
+        let backend: Arc<dyn ExternalBackend> = Arc::clone(&recording) as _;
+
+        tick(&cfg, &backend, Some(&store), repo, None)
+            .await
+            .unwrap();
+
+        let task = store.get(id).await.unwrap();
+        assert_eq!(task.status, TaskStatus::NeedsReview);
+        assert_eq!(task.attempts, 1);
+        assert!(recording.moves.lock().unwrap().is_empty());
+        assert_eq!(*recording.creates.lock().unwrap(), 0);
+        assert_eq!(
+            job_state(&store, repo).await.active_task_id.as_deref(),
+            Some("42")
+        );
+    }
+
+    #[tokio::test]
+    async fn due_job_leaves_a_blocked_task_whose_pr_merged_for_the_merge_path() {
+        let tmp = tempdir().unwrap();
+        let cfg = write_config(tmp.path(), TASK_JOB);
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let repo = "owner/repo";
+        let id = job_task(&store, repo, TaskStatus::Blocked).await;
+        store
+            .set_fields_silent(id, &[("pr_number", serde_json::json!(7))])
+            .await
+            .unwrap();
+        let backend: Arc<dyn ExternalBackend> = Arc::new(RecordingBackend {
+            pull: Some(PullRequestCompletion {
+                merged: true,
+                base_ref: "main".into(),
+                default_branch: "main".into(),
+                approved: true,
+                closed: true,
+            }),
+            ..RecordingBackend::default()
+        });
+
+        tick(&cfg, &backend, Some(&store), repo, None)
+            .await
+            .unwrap();
+
+        assert_eq!(store.get(id).await.unwrap().status, TaskStatus::Blocked);
+        assert_eq!(store.list_all_internal(repo).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
