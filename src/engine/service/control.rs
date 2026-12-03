@@ -708,7 +708,7 @@ fn secrets_to_unset(agent: &str) -> Vec<String> {
     let own = agents::login_env_vars(agent);
     env::vars_os()
         .filter_map(|(name, _)| name.into_string().ok())
-        .filter(|name| known::secret_env(name) && !own.contains(&name.as_str()))
+        .filter(|name| known::secret_env(name) && !own.contains(name))
         .collect()
 }
 

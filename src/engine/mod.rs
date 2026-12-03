@@ -453,13 +453,18 @@ pub fn configured_agent_entries() -> Vec<String> {
         .collect()
 }
 
+/// Log each `agents:` entry orch does not route to, with the reason. Called when the router
+/// loads its config, so a typo shows once and not on every tick
+pub fn warn_invalid_agent_entries() {
+    for reason in registry::problems(&configured_agent_entries()) {
+        tracing::warn!(reason, "skipping an agents entry in the config");
+    }
+}
+
 /// The names of the configured agents. For a `runner:process` entry the name is the process,
 /// which is also its key in `model_map`, its `agent:` label and its binary on `PATH`
 pub fn configured_agents() -> Vec<String> {
-    configured_agent_entries()
-        .iter()
-        .map(|entry| registry::parse_entry(entry).1.to_string())
-        .collect()
+    registry::names(&configured_agent_entries())
 }
 
 /// Seconds a live session may run past its own timeout before stuck recovery takes it. The

@@ -1117,8 +1117,8 @@ fn extract_json_objects(text: &str) -> Vec<serde_json::Value> {
 }
 
 /// Env vars that hold an agent's login, so a set one counts as signed in
-pub(crate) fn login_env_vars(agent: &str) -> &'static [&'static str] {
-    registry::spec(agent).map_or(&[], |spec| spec.login_env)
+pub(crate) fn login_env_vars(agent: &str) -> Vec<String> {
+    registry::login_env(agent)
 }
 
 /// Tool patterns no agent may run: a worktree shares `.git/config` with the operator's checkout,

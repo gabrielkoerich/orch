@@ -1,6 +1,6 @@
-//! A Claude Code stream that ends with no `type:result` line. For Claude itself that is a run
-//! that was killed. Some models behind a wrapper never write the line, and for an agent listed
-//! in `workflow.done_without_result` the stream is read as a finished run
+//! A Claude Code stream that ends with no `type:result` line, and whose last assistant text is
+//! neither the JSON answer nor clear about being done. For an agent listed in
+//! `workflow.done_without_result` that stream is a finished run. For any other it is an error
 
 use crate::engine::agents::parser::AgentResponse;
 use crate::engine::agents::{ParsedResponse, truncate_str};
@@ -96,7 +96,7 @@ fn extract_stream_usage(raw: &str) -> (Option<u64>, Option<u64>) {
     }
 }
 
-/// The last assistant text of the stream, for the review pipeline
+/// The last assistant text of the stream, for `extract_text`
 pub(super) fn last_assistant_text(raw: &str) -> Option<String> {
     extract_last_assistant_text(raw)
 }
