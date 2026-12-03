@@ -236,8 +236,8 @@ pub const MAJORITY_TIMEOUT: Duration = Duration::from_secs(5);
 /// One chunk is up to 3 MiB and goes as JSON, so a slow link needs far more than a heartbeat
 const SNAPSHOT_CHUNK_TIMEOUT_MS: u64 = 60_000;
 
-/// A chunk goes as a JSON array of numbers, up to four bytes for each byte, and a receiver takes a
-/// body of 2 MiB by default. 256 KiB stays under that on a peer that has no larger limit yet
+/// A chunk goes as a JSON array of numbers, up to four bytes for each byte, and a receiver reads
+/// a body of at most 2 MiB before it checks the secret. 256 KiB stays under that
 const SNAPSHOT_CHUNK_BYTES: u64 = 256 * 1024;
 
 fn config() -> anyhow::Result<openraft::Config> {
