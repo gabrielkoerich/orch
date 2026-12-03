@@ -45,3 +45,4 @@ Use `gh issue create --title "..." --body "..." --label "enhancement"` to create
 - Do NOT create issues about `src/github/token.rs` or the agent runner - those are settled unless a human explicitly asks.
 - Do NOT create cosmetic-only or vague cleanup issues.
 - Include enough context, evidence, and likely touch points that the implementing agent does not need to rediscover the problem from scratch.
+- The database, the logs and `~/.orch/state` hold the tasks of every project orch works on. Follow the rules in `AGENTS.md` for filing issues: describe orch's behavior in generic terms, name no downstream project and no repo slug (write `<repo>`), paste no absolute path, and paraphrase a log line or SQL row that has either.
