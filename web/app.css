@@ -854,6 +854,15 @@ code,
   word-break: break-word;
 }
 
+.error-bar {
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--red-soft);
+  color: var(--red);
+  word-break: break-word;
+}
+
 .prose {
   margin: 0;
   white-space: pre-wrap;
