@@ -147,6 +147,16 @@ prefix_rule(pattern=["shipcheck", "doctor"], decision="allow")
 // Codex runs a command a rule allows outside its sandbox, so shipcheck reaches Docker and its
 // results dir while the agent's own commands still cannot write there
 pub(crate) async fn install_shipcheck_rule(work_dir: &Path) -> anyhow::Result<()> {
+    install_codex_rule(work_dir, SHIPCHECK_RULE_PATH, SHIPCHECK_RULES).await
+}
+
+/// Write a Codex execpolicy file at `rule_path` under the worktree's `.codex/rules`, replacing
+/// the one from the last run, and keep it out of the agent's commits
+pub(crate) async fn install_codex_rule(
+    work_dir: &Path,
+    rule_path: &str,
+    rules: &str,
+) -> anyhow::Result<()> {
     // The worktree holds repository content, so never follow a symlink it plants on the path
     let mut dir = work_dir.to_path_buf();
     for part in [".codex", "rules"] {
@@ -162,7 +172,7 @@ pub(crate) async fn install_shipcheck_rule(work_dir: &Path) -> anyhow::Result<()
     }
 
     // remove_file drops a symlink itself, and create_new never follows one
-    let rule = work_dir.join(SHIPCHECK_RULE_PATH);
+    let rule = work_dir.join(rule_path);
     match fs::remove_file(&rule).await {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
         _ => {}
@@ -173,7 +183,7 @@ pub(crate) async fn install_shipcheck_rule(work_dir: &Path) -> anyhow::Result<()
         .create_new(true)
         .open(&rule)
         .await?;
-    AsyncWriteExt::write_all(&mut file, SHIPCHECK_RULES.as_bytes()).await?;
+    AsyncWriteExt::write_all(&mut file, rules.as_bytes()).await?;
 
     // Keep the rule out of the agent's commits
     let output = Command::new("git")
@@ -186,7 +196,7 @@ pub(crate) async fn install_shipcheck_rule(work_dir: &Path) -> anyhow::Result<()
     }
 
     let exclude = work_dir.join(String::from_utf8_lossy(&output.stdout).trim());
-    let line = format!("/{SHIPCHECK_RULE_PATH}");
+    let line = format!("/{rule_path}");
     let current = fs::read_to_string(&exclude).await.unwrap_or_default();
     if current.lines().any(|l| l == line) {
         return Ok(());
