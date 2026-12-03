@@ -49,6 +49,18 @@ The voters elect the leader. You do not set it, and openraft 0.9 cannot hand lea
 
 So to keep the leader on two always-on machines, make them the two voters that can lead and add a witness as the third vote. The leader stays leader until it stops or loses its connection to the majority. Then the other voter takes over within about two seconds.
 
+### Timing
+
+The timing is fixed in `src/store/cluster/mod.rs` and has no setting.
+
+| What | Limit |
+|---|---|
+| Heartbeat, and the time one send of log entries may take | 250 ms |
+| Election timeout | 1 to 2 s |
+| One snapshot chunk, up to 3 MiB | 60 s |
+
+A machine that joins or falls far behind gets a snapshot. openraft allows 200 ms per chunk by default, which a machine on another continent never meets, so orch sets 60 s. The cost is that a dead peer holds one snapshot send for up to a minute. A send of log entries to a machine more than about 100 ms away can pass the 250 ms limit and is sent again, so keep the machines that can lead close to each other.
+
 ## Sizes
 
 | Machines | Setup | Failover |

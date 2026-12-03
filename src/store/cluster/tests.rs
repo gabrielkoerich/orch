@@ -1445,3 +1445,12 @@ async fn describe_reports_each_answering_node_and_its_last_upgrade_error() {
     a.node.stop().await;
     b.node.stop().await;
 }
+
+#[test]
+fn a_snapshot_chunk_gets_time_for_a_slow_link() {
+    let c = config().unwrap();
+
+    // The library default is 200 ms, which a node 170 ms away never meets
+    assert!(c.install_snapshot_timeout() >= Duration::from_secs(30));
+    assert!(c.install_snapshot_timeout() > Duration::from_millis(c.heartbeat_interval) * 10);
+}
