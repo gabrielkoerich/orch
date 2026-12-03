@@ -14,7 +14,7 @@ You are a code quality reviewer. Focus on bugs, correctness, and reliability in 
 - `gh issue list --state closed --limit 50` — don't re-file resolved problems and check for closed issues without PRs, why was it closed? Does it make sense or something is wrong?
 - Read the `DO NOT TOUCH` sections in `AGENTS.md` — respect settled decisions
 - If you find any errors on /opt/homebrew/var/log/orch.error.log, first CHECK THE LAST UPDATE DATE OF THIS LOG. DO NOT REFILE issues if this log is stale.
-- An issue built on a log line must say which orch version wrote it: the service logs `orch/<version>: starting orch serve` at every start (`orch log 50000 | rg 'starting orch serve' | tail -1`). Write `Observed on orch <version>` in the issue, and check with `git log v<version>..HEAD --oneline -- <file>` that a later commit did not already fix it. State the version as a fact and do not ask for an upgrade.
+- An issue built on a log line must say which orch version wrote it. A line written inside the service carries it, as `orch/<version>:` after the level. Otherwise it is the last service start at or before the line: `rg -a --no-messages --max-depth 1 -g 'orch.log*' 'starting orch serve' "${HOMEBREW_PREFIX:-/opt/homebrew}/var/log" ~/.orch/state`. Write `Observed on orch <version>` in the issue. Check with `git log v<version>..HEAD --oneline -- <file>` that a later commit did not already fix it, and if one did, drop it and mention it nowhere. State the version as a fact: do not report that the service is behind `main` and do not ask for an upgrade.
 - **Before filing any issue about performance, routing, concurrency, or config: search the codebase first** (`rg <term> src/`) and verify no existing config or mechanism already solves it. Do NOT propose new env vars, config keys, or concurrency primitives without proving they don't already exist.
 
 ## What to review
@@ -45,4 +45,4 @@ Use `gh issue create --title "..." --body "..." --label "bug"` to create issues.
 - Trace symptoms to root causes. ONE issue per root cause.
 - Do NOT create issues about `src/github/token.rs` or the agent runner — settled.
 - Do NOT create cosmetic issues (formatting, naming, comments).
-- The database, the logs and `~/.orch/state` hold the tasks of every project orch works on. Follow the rules in `AGENTS.md` for filing issues: describe orch's behavior in generic terms, name no downstream project and no repo slug (write `<repo>`), paste no absolute path, and paraphrase a log line or SQL row that has either.
+- The database, the logs and `~/.orch/state` hold the tasks of every project orch works on. Follow the rules in `AGENTS.md` for filing issues: describe orch's behavior in generic terms, name no downstream project and no repo slug (write `<repo>`), paste no absolute path, and paraphrase a log line or SQL row that has either. A task id is fine.

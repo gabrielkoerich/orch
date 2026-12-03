@@ -9,23 +9,26 @@ Analyze orch metrics from the last 7 days and file issues for patterns that need
 
 1. High failure rate agents (>50% failure rate with 3+ runs)
 2. Recurring error patterns (same error type 2+ times)
-3. Slow tasks: runs that used more than 80% of their time limit, or hit it. The limit is `workflow.timeout_seconds` (1800 by default), raised per complexity by `workflow.timeout_by_complexity`. `task_metrics` has `complexity` and `duration_seconds` for each run
+3. Slow tasks: runs that used more than 80% of their time limit, or hit it. The limit is `workflow.timeout_seconds` (1800 by default), raised per complexity by `workflow.timeout_by_complexity`. `task_metrics` has `complexity` and `duration_seconds` for each run. The limit follows the tier of the model that ran, which can differ from `complexity`, so treat a run close to the line as an estimate
 4. Persistent review loops (3+ tasks with 2+ review cycles)
 
 Use `orch task list`, `orch stats metrics`, `orch service doctor`, and SQLite queries to gather data.
 
-## Which orch version wrote the evidence
-
-The running service can be older than the code you read, so a log line may show a problem that a later commit already fixed.
-
-- Find the version that wrote the log. The service logs `orch/<version>: starting orch serve` at every start: `orch log 50000 | rg 'starting orch serve' | tail -1`. Look in the rotated logs when the start is older. Do not use `orch -V` for this: it is the installed binary, which can be newer than the running service.
-- Before you file, check that the problem is still in the code on HEAD. `git log v<version>..HEAD --oneline -- <file>` lists what changed in a file since that version. If a later commit fixed it, do not file.
-- Write `Observed on orch <version>` in every issue and in your final report.
-- State the version as a fact. Do not report that the service is behind `main`, and do not ask for an upgrade. `AGENTS.md` forbids both.
-
 ## Scope
 
-This job looks at what only shows over a week: rates, repeats and trends. The `agent-debugger` job runs every day and files the root cause of single failures, so do not file one failure here. This job runs three hours after it on Sundays, so its issues for the day are already open. Before you file a pattern, search the open issues for its error text. If the debugger already filed the cause, add the week's numbers to that issue as a comment and file nothing new.
+This job looks at what only shows over a week: rates, repeats and trends. The `agent-debugger` job runs every day and files the root cause of single failures, so do not file one failure here. This job runs three hours after it on Sundays, so its issues for the day are usually open by then. Before you file a pattern, search the open issues for its error text. If the debugger already filed the cause, add the week's numbers to that issue as a comment and file nothing new. A comment follows the same rules as an issue: no downstream project, no repo slug, no absolute path.
+
+## Which orch version wrote the evidence
+
+The service restarts often, and each start can be a newer version. So a log line or a failed run may come from a version older than the one that runs now, and a later commit may already have fixed what it shows.
+
+- Find the version for each piece of evidence. One version for the whole run is wrong when the evidence spans a restart. A log line written inside the service carries it, as `orch/<version>:` after the level. For a line without it, and for a database row, use the last service start at or before its timestamp.
+- List the starts, rotated logs included: `rg -a --no-messages --max-depth 1 -g 'orch.log*' 'starting orch serve' "${HOMEBREW_PREFIX:-/opt/homebrew}/var/log" ~/.orch/state`. Each line has the time of the start and `orch/<version>`. Do not use `orch log` for this: it shows only the end of the current file, and the start can be older than that.
+- Do not use `orch -V`. It is the installed binary, which can differ from the running service.
+- Before you file, check that the problem is still in the code on HEAD. `git log v<version>..HEAD --oneline -- <file>` lists what changed in a file since the version that wrote the evidence. For a pattern over several days, start from the oldest version in it, and check that the pattern goes on after the newest start.
+- If a later commit already fixed it, drop it. Do not file it, and do not mention it in an issue, in your report or in a post.
+- Write `Observed on orch <version>` in every issue. When the evidence spans restarts, write the range, such as `0.107.0 to 0.109.3`.
+- State the version as a fact about the evidence. Do not report that the service is behind `main`, that a fix is not live yet, or that an upgrade is needed. `AGENTS.md` forbids all three. The owner asked for this check so that a job does not file what is already fixed, and it reports nothing else about versions.
 
 ## File detailed issues (DO NOT fix code directly)
 

@@ -512,8 +512,8 @@ Install nextest: `cargo binstall cargo-nextest` (requires [cargo-binstall](https
 
 ### Logs
 
-- Service log: `~/.orch/state/orch.log`
-- Homebrew stdout: `/opt/homebrew/var/log/orch.log`
+- Service log, Homebrew (macOS): `/opt/homebrew/var/log/orch.log`
+- Service log, systemd (Linux): `~/.orch/state/orch.log`
 - Homebrew stderr: `/opt/homebrew/var/log/orch.error.log`
 - systemd stderr (Linux): `~/.orch/state/orch.error.log`
 

@@ -216,8 +216,8 @@ orch config agents          # list available agents and their status
 
 | Log | Location |
 |-----|----------|
-| Server log | `~/.orch/state/orch.log` |
-| Rotated server logs | `~/.orch/state/orch.log.1` to `orch.log.3`, rotated at startup when the log is over 2 MB |
+| Server log | `/opt/homebrew/var/log/orch.log` with Homebrew on macOS, `~/.orch/state/orch.log` with systemd on Linux |
+| Rotated server logs | `orch.log.1` to `orch.log.3` beside it, rotated at startup when the log is over 2 MB |
 | Task database | `~/.orch/orch.db` (SQLite — all task state) |
 | Per-task output | `~/.orch/state/<repo>/tasks/<id>/attempts/<n>/output.json` |
 | Per-task prompts | `~/.orch/state/<repo>/tasks/<id>/attempts/<n>/prompt-sys.md` |

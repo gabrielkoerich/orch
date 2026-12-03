@@ -29,12 +29,15 @@ End-of-week review covering the last 7 days. Your output is a summary post, and 
 
 ## Which orch version wrote the evidence
 
-The running service can be older than the code you read, so a log line may show a problem that a later commit already fixed.
+The service restarts often, and each start can be a newer version. So a log line or a failed run may come from a version older than the one that runs now, and a later commit may already have fixed what it shows.
 
-- Find the version that wrote the log. The service logs `orch/<version>: starting orch serve` at every start: `orch log 50000 | rg 'starting orch serve' | tail -1`. Look in the rotated logs when the start is older. Do not use `orch -V` for this: it is the installed binary, which can be newer than the running service.
-- Before you file, check that the problem is still in the code on HEAD. `git log v<version>..HEAD --oneline -- <file>` lists what changed in a file since that version. If a later commit fixed it, do not file.
-- Write `Observed on orch <version>` in the post and in every issue.
-- State the version as a fact. Do not report that the service is behind `main`, and do not ask for an upgrade. `AGENTS.md` forbids both.
+- Find the version for each piece of evidence. One version for the whole run is wrong when the evidence spans a restart. A log line written inside the service carries it, as `orch/<version>:` after the level. For a line without it, and for a database row, use the last service start at or before its timestamp.
+- List the starts, rotated logs included: `rg -a --no-messages --max-depth 1 -g 'orch.log*' 'starting orch serve' "${HOMEBREW_PREFIX:-/opt/homebrew}/var/log" ~/.orch/state`. Each line has the time of the start and `orch/<version>`. Do not use `orch log` for this: it shows only the end of the current file, and the start can be older than that.
+- Do not use `orch -V`. It is the installed binary, which can differ from the running service.
+- Before you file, check that the problem is still in the code on HEAD. `git log v<version>..HEAD --oneline -- <file>` lists what changed in a file since the version that wrote the evidence. For a pattern over several days, start from the oldest version in it, and check that the pattern goes on after the newest start.
+- If a later commit already fixed it, drop it. Do not file it, and do not mention it in an issue or in the post.
+- Write `Observed on orch <version>` in every issue, and next to each problem in the post. When the evidence spans restarts, write the range, such as `0.107.0 to 0.109.3`.
+- State the version as a fact about the evidence. Do not report that the service is behind `main`, that a fix is not live yet, or that an upgrade is needed. `AGENTS.md` forbids all three. The owner asked for this check so that a job does not file what is already fixed, and it reports nothing else about versions.
 
 ## Write the summary
 
@@ -43,7 +46,7 @@ If the file already exists, update it with new information or improvements. If t
 
 Include: what shipped (commits + closed issues), what failed and why, operational health, stuck tasks, routing accuracy, and clear priorities for next week.
 
-The post is published. The database, the logs and `~/.orch/state` hold the tasks of every project orch works on. Follow the rules in `AGENTS.md` for filing issues: describe orch's behavior in generic terms, name no downstream project and no repo slug (write `<repo>`), paste no absolute path, and paraphrase a log line or SQL row that has either. The same goes for the issues below.
+The post is published. The database, the logs and `~/.orch/state` hold the tasks of every project orch works on. Follow the rules in `AGENTS.md` for filing issues: describe orch's behavior in generic terms, name no downstream project and no repo slug (write `<repo>`), paste no absolute path, and paraphrase a log line or SQL row that has either. A task id is fine. The same goes for the issues below.
 
 ## Create GitHub issues if needed
 
@@ -57,7 +60,7 @@ Before creating any issue:
 - **Before filing about routing, performance, or config: `rg <term> src/` to verify no existing mechanism already addresses it.**
 
 - Maximum 2-3 issues. Only for operational problems found during this review.
-- The `agent-debugger` job files the root cause of single failures every day, and the `self-review` job files the week's failure patterns. Do not file either kind here. File what neither of them looks at: a task stuck with no failure, a broken workflow, a prompt that misleads agents. The post can still describe everything.
+- The `agent-debugger` job files the root cause of single failures every day, and the `self-review` job files the week's failure patterns. Do not file either kind here, unless a failure is older than 24 hours and no open issue covers it. File what neither of them looks at: a task stuck with no failure, a broken workflow, a prompt that misleads agents. The post can still describe everything.
 - Focus on ROOT CAUSES, not symptoms
 - Do NOT create feature/improvement issues — that's the development job's responsibility.
 
