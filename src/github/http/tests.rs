@@ -2,6 +2,7 @@
 mod closed_pr;
 mod leak_redaction;
 mod pagination;
+mod repository_query;
 
 use super::checks::is_no_branch_protection_error;
 use super::checks::merge_required_status_checks;
@@ -605,9 +606,7 @@ fn batch_get_issue_states_query_includes_labels_pagination() {
         .collect::<Vec<_>>()
         .join(" ");
 
-    let query = format!(
-        r"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {aliases} }} }}"
-    );
+    let query = repository_query(&aliases);
     assert!(query.contains("$owner"));
     assert!(query.contains("$name"));
     assert!(query.contains("issue1: issue(number: 1)"));

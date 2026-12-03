@@ -1270,7 +1270,7 @@ impl GhHttp {
         variables: Option<serde_json::Value>,
     ) -> anyhow::Result<serde_json::Value> {
         self.graphql_request_to_url(
-            &format!("{GITHUB_API}/graphql"),
+            &format!("{}/graphql", self.api_root()),
             query,
             extra_headers,
             variables,
@@ -1348,6 +1348,26 @@ impl GhHttp {
         self.graphql_request(query, &[], Some(variables)).await
     }
 
+    /// Run `aliases` inside `repository(owner, name)` for `repo` and return `/data/repository`
+    pub async fn graphql_repository(
+        &self,
+        repo: &str,
+        aliases: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let (owner, name) = repo
+            .split_once('/')
+            .ok_or_else(|| anyhow::anyhow!("invalid repo format: {repo}"))?;
+        let resp = self
+            .graphql_with_vars(
+                &repository_query(aliases),
+                serde_json::json!({ "owner": owner, "name": name }),
+            )
+            .await?;
+        resp.pointer("/data/repository")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing /data/repository in GraphQL response"))
+    }
+
     pub async fn graphql_with_headers(
         &self,
         query: &str,
@@ -1375,6 +1395,12 @@ impl GhHttp {
 /// number such as 1404 does not match
 pub fn has_status(text: &str, status: u16) -> bool {
     text.contains(&format!("failed ({status}")) || text.contains(&format!("HTTP {status}"))
+}
+
+fn repository_query(aliases: &str) -> String {
+    format!(
+        r"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {aliases} }} }}"
+    )
 }
 
 fn sanitize_github_issue_numbers(issue_numbers: &[u64]) -> (Vec<u64>, Vec<u64>) {
