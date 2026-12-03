@@ -6,17 +6,41 @@ use crate::github::app;
 use crate::github::app::{AppAuth, HookDelivery};
 use crate::store::TaskStore;
 use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Time of the last read that worked, where the next read stops
 const SINCE_KEY: &str = "relay_redeliver_since";
+/// Where a read that stopped at the page limit goes on, see `Resume`
+const RESUME_KEY: &str = "relay_redeliver_resume";
 const FIRST_READ: Duration = Duration::hours(1);
+// A delivery that starts just before a read and fails after it is in the next read
+const OVERLAP: Duration = Duration::minutes(5);
 const MAX_PAGES: usize = 3;
 const MAX_REDELIVERIES: usize = 20;
 // The relay would answer the same again: bad payload, bad signature, payload too large
 const REFUSED: [u16; 3] = [400, 401, 413];
+
+/// A read that stopped at the page limit before it reached `since`. The next pass reads on from
+/// `cursor`, and once it reaches `since` the read after it starts at `until`. A redelivery shows
+/// at the top of the log, which this read never sees, so `from_id` skips the webhooks already
+/// asked for that share their time with the first one left
+#[derive(Debug, Serialize, Deserialize)]
+struct Resume {
+    cursor: String,
+    until: DateTime<Utc>,
+    #[serde(default)]
+    from_id: u64,
+}
+
+/// The pages of one read and the cursor of the page after the last, set when the read stopped at
+/// the page limit before it reached `since`
+struct Read {
+    deliveries: Vec<HookDelivery>,
+    rest: Option<String>,
+}
 
 // One pass at a time, a reconnect right after a reconciliation pass must not read the log twice
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -76,12 +100,42 @@ pub(crate) async fn run(
         .await?
         .and_then(|v| DateTime::parse_from_rfc3339(&v).ok())
         .map_or(now - FIRST_READ, |t| t.with_timezone(&Utc));
+    let resume = store
+        .kv_get(RESUME_KEY)
+        .await?
+        .and_then(|v| serde_json::from_str::<Resume>(&v).ok());
+    let (start, until, from_id) = match resume {
+        Some(r) => (Some(r.cursor), r.until, r.from_id),
+        None => (None, now, 0),
+    };
 
-    let deliveries = read_log(app, since).await?;
-    let mut lost = lost(&deliveries, since);
-    let next = lost
-        .get(MAX_REDELIVERIES)
-        .map_or(now, |delivery| delivery.delivered_at);
+    let read = read_log(app, start.as_deref(), since).await?;
+    let mut lost = lost(&read.deliveries, since);
+    lost.retain(|d| (d.delivered_at, d.id) >= (since, from_id));
+    // Each case keeps everything after `next` for a later pass
+    let (next, resume) = if let Some(first_left) = lost.get(MAX_REDELIVERIES) {
+        let resume = start.map(|cursor| Resume {
+            cursor,
+            until,
+            from_id: first_left.id,
+        });
+        (first_left.delivered_at, resume)
+    } else if let Some(cursor) = read.rest {
+        tracing::info!(
+            pages = MAX_PAGES,
+            "GitHub App delivery log read stopped at the page limit, the next pass reads on from there"
+        );
+        (
+            since,
+            Some(Resume {
+                cursor,
+                until,
+                from_id,
+            }),
+        )
+    } else {
+        (until - OVERLAP, None)
+    };
     lost.truncate(MAX_REDELIVERIES);
 
     let mut asked = 0;
@@ -94,6 +148,14 @@ pub(crate) async fn run(
         }
     }
 
+    match resume {
+        Some(resume) => {
+            store
+                .kv_set(RESUME_KEY, &serde_json::to_string(&resume)?)
+                .await?;
+        }
+        None => store.kv_delete(RESUME_KEY).await?,
+    }
     store.kv_set(SINCE_KEY, &next.to_rfc3339()).await?;
     Ok(asked)
 }
@@ -102,9 +164,13 @@ pub(crate) async fn run(
  * GitHub lists the log newest first. A page stops the read only when it is in that order and its
  * last entry is older than `since`, so a log in another order reads up to `MAX_PAGES`, never less
  **/
-async fn read_log(app: &AppAuth, since: DateTime<Utc>) -> anyhow::Result<Vec<HookDelivery>> {
-    let mut all = Vec::new();
-    let mut cursor: Option<String> = None;
+async fn read_log(
+    app: &AppAuth,
+    start: Option<&str>,
+    since: DateTime<Utc>,
+) -> anyhow::Result<Read> {
+    let mut deliveries = Vec::new();
+    let mut cursor = start.map(str::to_string);
 
     for _ in 0..MAX_PAGES {
         let (page, next) = app.hook_deliveries(cursor.as_deref()).await?;
@@ -112,19 +178,23 @@ async fn read_log(app: &AppAuth, since: DateTime<Utc>) -> anyhow::Result<Vec<Hoo
             .windows(2)
             .all(|pair| pair[0].delivered_at >= pair[1].delivered_at);
         let reached = newest_first && page.last().is_some_and(|d| d.delivered_at < since);
-        all.extend(page);
+        deliveries.extend(page);
 
         match next {
             Some(next) if !reached => cursor = Some(next),
-            _ => return Ok(all),
+            _ => {
+                return Ok(Read {
+                    deliveries,
+                    rest: None,
+                });
+            }
         }
     }
 
-    tracing::debug!(
-        pages = MAX_PAGES,
-        "GitHub App delivery log read stopped at the page limit"
-    );
-    Ok(all)
+    Ok(Read {
+        deliveries,
+        rest: cursor,
+    })
 }
 
 /// The first attempt of each webhook since `since` with no 2xx attempt, no redelivery and no
@@ -234,7 +304,7 @@ mod tests {
 
         assert_eq!(run(&app(&server), &store, now()).await.unwrap(), 1);
         assert_eq!(asked(&server).await, [1]);
-        assert_eq!(since(&store).await, Some(now().to_rfc3339()));
+        assert_eq!(since(&store).await, Some((now() - OVERLAP).to_rfc3339()));
     }
 
     #[tokio::test]
@@ -368,6 +438,94 @@ mod tests {
 
         run(&app(&server), &store, now()).await.unwrap();
         assert_eq!(requests(&server, "GET").await.len(), MAX_PAGES);
+    }
+
+    #[tokio::test]
+    async fn a_read_that_stops_at_the_page_limit_goes_on_from_there_in_the_next_pass() {
+        let server = MockServer::start().await;
+        let pages: Vec<Vec<Value>> = (0..4_i64)
+            .map(|page| {
+                (0..100_i64)
+                    .map(|i| {
+                        let id = (400 - page * 100 - i).unsigned_abs();
+                        let status = if page == 3 && id <= 30 { 500 } else { 200 };
+                        delivery(id, &format!("g{id}"), 10 * (page + 1), status, false)
+                    })
+                    .collect()
+            })
+            .collect();
+        for (page, body) in pages.iter().enumerate() {
+            let mut response = ResponseTemplate::new(200).set_body_json(body);
+            if page < 3 {
+                let link = format!(
+                    "<{}/app/hook/deliveries?per_page=100&cursor=p{}>; rel=\"next\"",
+                    server.uri(),
+                    page + 1
+                );
+                response = response.insert_header("link", link.as_str());
+            }
+            let mock = Mock::given(method("GET")).and(path("/app/hook/deliveries"));
+            if page == 0 {
+                mock.respond_with(response).mount(&server).await;
+            } else {
+                mock.and(query_param("cursor", format!("p{page}")))
+                    .respond_with(response)
+                    .with_priority(1)
+                    .mount(&server)
+                    .await;
+            }
+        }
+        accept_redeliveries(&server).await;
+        let store = TaskStore::open_memory().await.unwrap();
+
+        assert_eq!(run(&app(&server), &store, now()).await.unwrap(), 0);
+        assert_eq!(requests(&server, "GET").await.len(), MAX_PAGES);
+        assert_eq!(
+            since(&store).await,
+            Some((now() - FIRST_READ).to_rfc3339()),
+            "the start of the read stays until a pass reaches it"
+        );
+
+        let later = now() + Duration::minutes(10);
+        assert_eq!(run(&app(&server), &store, later).await.unwrap(), 20);
+        assert_eq!(asked(&server).await, (1..=20).collect::<Vec<u64>>());
+        assert_eq!(requests(&server, "GET").await.len(), MAX_PAGES + 1);
+
+        assert_eq!(run(&app(&server), &store, later).await.unwrap(), 10);
+        assert_eq!(asked(&server).await, (1..=30).collect::<Vec<u64>>());
+        assert_eq!(store.kv_get(RESUME_KEY).await.unwrap(), None);
+        assert_eq!(since(&store).await, Some((now() - OVERLAP).to_rfc3339()));
+    }
+
+    #[tokio::test]
+    async fn a_delivery_that_fails_just_before_a_pass_is_asked_for_in_the_next() {
+        let server = MockServer::start().await;
+        let store = TaskStore::open_memory().await.unwrap();
+        Mock::given(method("GET"))
+            .and(path("/app/hook/deliveries"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(Vec::<Value>::new()))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        log_page(
+            &server,
+            vec![json!({
+                "id": 7,
+                "guid": "late",
+                "delivered_at": (now() - Duration::seconds(10)).to_rfc3339(),
+                "redelivery": false,
+                "status_code": 502,
+                "event": "check_run",
+            })],
+        )
+        .await;
+        accept_redeliveries(&server).await;
+
+        assert_eq!(run(&app(&server), &store, now()).await.unwrap(), 0);
+        let later = now() + Duration::minutes(10);
+        assert_eq!(run(&app(&server), &store, later).await.unwrap(), 1);
+        assert_eq!(asked(&server).await, [7]);
     }
 
     #[tokio::test]

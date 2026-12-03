@@ -186,11 +186,11 @@ With `gh.app.id`, a private key and `relay.url` all set, the leader reads `GET /
 
 | Rule | Value |
 |---|---|
-| Read back to | The last read that worked, in the KV key `relay_redeliver_since`. The first read goes back one hour |
-| Pages a read | At most 3 of 100 |
+| Read back to | The last read that worked less 5 minutes, in the KV key `relay_redeliver_since`. The first read goes back one hour. The overlap catches a webhook that started before a read and failed after it |
+| Pages a read | At most 3 of 100. A read that stops at the limit before it reaches its start keeps that start and stores the cursor of the next page in `relay_redeliver_resume`. The next pass reads on from that cursor, and only after it reaches the start does a read begin at the newest webhook again. It logs at info |
 | Asked for again | A webhook with no 2xx attempt and no attempt marked `redelivery`, so each one is asked for once |
 | Skipped | A webhook the relay refused with 400, 401 or 413, since it would answer the same again |
-| Asked for a read | At most 20, oldest first. When more are left, the next read starts at the first one left |
+| Asked for a read | At most 20, oldest first. When more are left, the next read goes back to the first one left |
 | A failed read | Changes nothing and logs one warning. The next pass tries again |
 
 The log shows `asked GitHub to send again webhooks the relay never answered` with the count, never a payload. orch does not retry a webhook until it is stored: one the relay cannot store would be asked for on every read for 3 days.
@@ -200,5 +200,6 @@ GitHub's docs do not say that the log lists newest first or that a redelivery ke
 Costs:
 
 - Up to 3 GitHub requests a read, and one for each webhook asked for again.
+- While a backlog drains, the newest webhooks wait until the read reaches its start. A read from a stored cursor cannot see the redeliveries at the top of the log, so a webhook someone else asked for again in that window may be asked for twice.
 - It does not cover a webhook GitHub never tried to deliver, one older than the read goes back, or one whose single redelivery also fails. The reconciliation pass finds those.
 - A webhook sent again arrives late and after newer events of the same issue or PR. orch reads the item from GitHub for each event, so the order does not matter.
