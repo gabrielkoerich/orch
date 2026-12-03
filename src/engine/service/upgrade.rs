@@ -5,12 +5,16 @@ mod notice;
 
 use std::env;
 use std::ffi::OsString;
+use std::fs;
+use std::io;
 use std::iter;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
+use tokio::task;
 use tokio::time;
 
 use crate::cli::service as cli_service;
@@ -28,6 +32,17 @@ const MAX_RETRY: Duration = Duration::from_secs(2 * 60 * 60);
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// The crate name orch publishes on crates.io
 const CRATE: &str = "orch-cli";
+/// The file in each release that lists the SHA-256 of every binary
+const CHECKSUMS: &str = "checksums.txt";
+const CHECKSUMS_TIMEOUT: Duration = Duration::from_secs(60);
+/// The release binary for this machine, as the release workflow names it
+const ASSET: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    Some("orch-x86_64-unknown-linux-gnu")
+} else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    Some("orch-arm64")
+} else {
+    None
+};
 
 /// How orch was installed, read from the path of the running binary
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,8 +103,9 @@ impl Install {
     }
 }
 
-/// `cargo binstall` of exactly `target` into the directory orch runs from. The version is
-/// printed from three numbers and passed as one argument, never through a shell
+/// `cargo binstall` of exactly `target` into `dir`, a staging directory, so the running binary
+/// stays until the new one is checked. The version is printed from three numbers and passed as
+/// one argument, never through a shell
 pub(crate) fn binstall_args(dir: &Path, target: Version) -> Vec<OsString> {
     vec![
         "binstall".into(),
@@ -100,6 +116,58 @@ pub(crate) fn binstall_args(dir: &Path, target: Version) -> Vec<OsString> {
         dir.into(),
         format!("{CRATE}@{target}").into(),
     ]
+}
+
+/// Where a release keeps its checksums
+pub(crate) fn checksums_url(target: Version) -> String {
+    format!(
+        "{}/releases/download/v{target}/{CHECKSUMS}",
+        env!("CARGO_PKG_REPOSITORY")
+    )
+}
+
+/// The SHA-256 a release lists for `asset`. A line is the hash and a path that ends in the name
+pub(crate) fn listed_hash<'a>(checksums: &'a str, asset: &str) -> Option<&'a str> {
+    checksums.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let path = parts.next()?.trim_start_matches('*');
+        let is_asset = Path::new(path).file_name().is_some_and(|n| n == asset);
+        (is_asset && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then_some(hash)
+    })
+}
+
+pub(crate) fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    io::copy(&mut file, &mut hasher)?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Move the staged binary over the running one only when the release lists its hash. Nothing
+/// runs the staged binary before this, so a wrong download is never executed
+pub(crate) fn install_checked(
+    staged: &Path,
+    dest: &Path,
+    checksums: &str,
+    asset: &str,
+) -> Result<(), UpgradeError> {
+    let Some(want) = listed_hash(checksums, asset) else {
+        return Err(UpgradeError::Failed(format!(
+            "the release lists no checksum for {asset}"
+        )));
+    };
+    let got = sha256_file(staged)
+        .map_err(|e| UpgradeError::Failed(format!("could not read the download: {e}")))?;
+    if !got.eq_ignore_ascii_case(want) {
+        return Err(UpgradeError::Failed(format!(
+            "checksum mismatch for {asset}: the release lists {want}, the download is {got}"
+        )));
+    }
+
+    fs::rename(staged, dest)
+        .map_err(|e| UpgradeError::Failed(format!("could not replace {}: {e}", dest.display())))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -358,6 +426,28 @@ struct SystemHost {
     install: Install,
 }
 
+/// The directory a release is downloaded into, removed when the upgrade ends either way
+pub(crate) struct Staging(pub(crate) PathBuf);
+
+impl Staging {
+    /// One fixed name, so a directory left by a killed upgrade is replaced and never piles up
+    pub(crate) fn create(dir: &Path) -> io::Result<Self> {
+        let path = dir.join(".orch-upgrade");
+        if path.exists() {
+            fs::remove_dir_all(&path)?;
+        }
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        // Best effort, the next upgrade replaces what is left
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 impl SystemHost {
     async fn run(program: &Path, args: &[OsString]) -> Result<(), UpgradeError> {
         let mut cmd = Command::new(program);
@@ -382,6 +472,43 @@ impl SystemHost {
             program.display(),
             out.status
         )))
+    }
+
+    async fn checksums(target: Version) -> Result<String, UpgradeError> {
+        let url = checksums_url(target);
+        let failed = |e: reqwest::Error| {
+            UpgradeError::Failed(format!("could not read the release checksums: {e}"))
+        };
+        reqwest::Client::new()
+            .get(&url)
+            .timeout(CHECKSUMS_TIMEOUT)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(failed)?
+            .text()
+            .await
+            .map_err(failed)
+    }
+
+    /// Download into a directory next to the binary, check it, then move it into place. The
+    /// staging directory is on the same filesystem, so the move replaces the binary in one step
+    async fn install(dir: &Path, binstall: &Path, target: Version) -> Result<(), UpgradeError> {
+        let Some(asset) = ASSET else {
+            return Err(UpgradeError::Unsupported(
+                "The releases have no binary for this machine".into(),
+            ));
+        };
+        let staging = Staging::create(dir)
+            .map_err(|e| UpgradeError::Failed(format!("no staging directory: {e}")))?;
+        Self::run(binstall, &binstall_args(&staging.0, target)).await?;
+        let checksums = Self::checksums(target).await?;
+
+        let staged = staging.0.join("orch");
+        let dest = dir.join("orch");
+        task::spawn_blocking(move || install_checked(&staged, &dest, &checksums, asset))
+            .await
+            .map_err(|e| UpgradeError::Failed(format!("the checksum check stopped: {e}")))?
     }
 
     async fn installed(orch: &Path) -> Result<Version, UpgradeError> {
@@ -417,7 +544,7 @@ impl Host for SystemHost {
                 dir,
                 binstall: Some(binstall),
             } => {
-                Self::run(binstall, &binstall_args(dir, target)).await?;
+                Self::install(dir, binstall, target).await?;
                 Self::installed(&dir.join("orch")).await
             }
             other => Err(UpgradeError::Unsupported(
