@@ -212,7 +212,7 @@ fn start_relay_client(store: &Arc<TaskStore>, signals: &UnboundedSender<relay::S
         let mut warned = false;
         let token = loop {
             let reference = token_ref.clone();
-            let read = task::spawn_blocking(move || secret_ref::resolve(&reference))
+            let read = task::spawn_blocking(move || secret_ref::resolve("relay.token", &reference))
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r);

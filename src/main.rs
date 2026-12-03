@@ -20,6 +20,7 @@ use orch::{
 
 use clap::{ArgAction, CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
+use orch::cli::service::notify::Sender;
 use orch::cli::task::session::ExportFormat;
 use tokio::runtime::Builder;
 
@@ -670,14 +671,25 @@ enum Commands {
     ///
     ///   orch notify "Backup completed successfully"
     ///   orch notify --target 602365815 "Deploy failed"
+    ///   orch notify --from backup "Backup finished"
     ///
     /// Falls back to channels.telegram.chat_id from config when --target is omitted.
+    /// With a `cluster` section in the config, the message starts with `[<node name>]`.
     Notify {
         /// Message text to send
         message: String,
         /// Telegram chat_id override (falls back to channels.telegram.chat_id from config)
         #[arg(long, short = 't')]
         target: Option<String>,
+        /// Start the message with `[NAME]` in place of the node name
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["from_node", "no_from"])]
+        from: Option<String>,
+        /// Start the message with `[<node name>]`, also without a `cluster` section
+        #[arg(long, conflicts_with = "no_from")]
+        from_node: bool,
+        /// Send the message with no name in front, also with a `cluster` section
+        #[arg(long)]
+        no_from: bool,
     },
 }
 
@@ -1622,8 +1634,20 @@ async fn async_main() -> anyhow::Result<()> {
                 }
             }
         }
-        Commands::Notify { message, target } => {
-            cli::service::notify::send(&message, target.as_deref()).await?;
+        Commands::Notify {
+            message,
+            target,
+            from,
+            from_node,
+            no_from,
+        } => {
+            let sender = match (from, from_node, no_from) {
+                (Some(name), _, _) => Sender::Named(name),
+                (None, true, _) => Sender::Node,
+                (None, false, true) => Sender::Nobody,
+                (None, false, false) => Sender::Default,
+            };
+            cli::service::notify::send(&message, target.as_deref(), &sender).await?;
         }
     }
 

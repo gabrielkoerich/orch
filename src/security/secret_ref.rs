@@ -14,9 +14,33 @@ use std::sync::OnceLock;
 use std::sync::PoisonError;
 use tokio::task;
 
-/// Blocking, it waits on passbox Touch ID or 1Password approval, so call it from `spawn_blocking`
-pub fn resolve(value: &str) -> anyhow::Result<String> {
-    resolve_with("passbox", "op", value)
+/// Blocking, it waits on passbox Touch ID or 1Password approval, so call it from `spawn_blocking`.
+/// `key` is the config key that holds `value`, named with the orch command in the passbox prompt
+pub fn resolve(key: &str, value: &str) -> anyhow::Result<String> {
+    resolve_for(&command(), key, value)
+}
+
+/// [`resolve`] for a caller that names its own command, blocking like it
+pub fn resolve_for(command: &str, key: &str, value: &str) -> anyhow::Result<String> {
+    resolve_as("passbox", "op", &agent(command, key), value)
+}
+
+/// What passbox shows as the caller in its approval prompt: the command and the key, never a value
+pub(crate) fn agent(command: &str, key: &str) -> String {
+    format!("{command} ({key})")
+}
+
+/// `orch` and its subcommand, such as `orch serve` or `orch notify`. No subcommand takes a global flag
+fn command() -> String {
+    static COMMAND: OnceLock<String> = OnceLock::new();
+    COMMAND
+        .get_or_init(|| {
+            env::args()
+                .skip(1)
+                .find(|arg| !arg.starts_with('-'))
+                .map_or_else(|| "orch".to_string(), |sub| format!("orch {sub}"))
+        })
+        .clone()
 }
 
 /// A config value resolved with [`resolve`], read once per daemon start: passbox waits on Touch ID
@@ -36,7 +60,8 @@ pub async fn config_secret(key: &str) -> anyhow::Result<String> {
     }
 
     let raw = value.clone();
-    let secret = task::spawn_blocking(move || resolve(&raw))
+    let name = key.to_string();
+    let secret = task::spawn_blocking(move || resolve(&name, &raw))
         .await?
         .inspect_err(|e| tracing::warn!(key, err = %e, "config secret unavailable"))?;
     cache
@@ -76,9 +101,14 @@ pub fn kind(value: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn resolve_with(passbox: &str, op: &str, value: &str) -> anyhow::Result<String> {
+pub(crate) fn resolve_as(
+    passbox: &str,
+    op: &str,
+    agent: &str,
+    value: &str,
+) -> anyhow::Result<String> {
     if let Some(name) = value.strip_prefix("passbox:") {
-        return read_passbox(passbox, name);
+        return read_passbox(passbox, agent, name);
     }
     if value.starts_with("op://") {
         return read_op(op, value);
@@ -86,11 +116,12 @@ pub(crate) fn resolve_with(passbox: &str, op: &str, value: &str) -> anyhow::Resu
     expand_env(value)
 }
 
-fn read_passbox(passbox: &str, name: &str) -> anyhow::Result<String> {
+fn read_passbox(passbox: &str, agent: &str, name: &str) -> anyhow::Result<String> {
     // `exec --stdin` hands the value to a child, so it works without a terminal and does not
     // depend on a flag of `get` that passbox versions differ on
     let out = Command::new(passbox)
         .args(["exec", "--stdin", name, "--", "/bin/cat"])
+        .env("PASSBOX_AGENT", agent)
         .stdin(Stdio::null())
         .output()?;
 
@@ -143,6 +174,10 @@ mod tests {
 
     const MISSING: &str = "/nonexistent";
 
+    fn resolve_with(passbox: &str, op: &str, value: &str) -> anyhow::Result<String> {
+        resolve_as(passbox, op, "orch test (test.key)", value)
+    }
+
     fn stub(dir: &Path, name: &str, script: &str) -> String {
         let path = dir.join(name);
         fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -187,6 +222,18 @@ mod tests {
         assert_eq!(
             resolve_with(&bin, MISSING, "passbox:orch/relay-token").unwrap(),
             "s3cret"
+        );
+    }
+
+    #[test]
+    fn a_passbox_read_names_the_command_and_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub(dir.path(), "passbox", r#"printf '%s\n' "$PASSBOX_AGENT""#);
+        let agent = agent("orch notify", "channels.telegram.bot_token");
+        assert_eq!(agent, "orch notify (channels.telegram.bot_token)");
+        assert_eq!(
+            resolve_as(&bin, MISSING, &agent, "passbox:orch/telegram").unwrap(),
+            "orch notify (channels.telegram.bot_token)"
         );
     }
 

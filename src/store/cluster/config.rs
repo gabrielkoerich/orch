@@ -37,7 +37,7 @@ impl ClusterConfig {
     /// None without a `cluster.secret`, which keeps orch on one machine. Blocking, a secret
     /// reference waits on passbox or 1Password, so call it from `spawn_blocking`
     pub fn load() -> anyhow::Result<Option<Self>> {
-        Self::load_with(secret_ref::resolve)
+        Self::load_with(|raw| secret_ref::resolve("cluster.secret", raw))
     }
 
     fn load_with(
@@ -168,7 +168,12 @@ mod tests {
     }
 
     fn real(value: &str) -> anyhow::Result<String> {
-        secret_ref::resolve_with("/nonexistent", "/nonexistent", value)
+        secret_ref::resolve_as(
+            "/nonexistent",
+            "/nonexistent",
+            "orch test (cluster.secret)",
+            value,
+        )
     }
 
     #[test]

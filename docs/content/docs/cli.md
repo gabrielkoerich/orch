@@ -121,6 +121,9 @@ orch cooldown clear <key>   # clear a cooldown (claude or claude:sonnet) and tha
 orch cooldown clear --all   # clear every cooldown and mark every configured agent as cleared
 orch task session export <id> [-a N] [-f markdown|json|raw] # export a task's session
 orch notify "message"       # send a Telegram notification (uses config target by default)
+orch notify --from backup "message"  # start the message with [backup]
+orch notify --from-node "message"    # start the message with [<node name>], also without a cluster
+orch notify --no-from "message"      # no name in front, also in a cluster
 orch config <key>           # read a live config value (dot-separated path)
 orch config agents          # list installed agent CLIs
 ```
