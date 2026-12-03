@@ -4,6 +4,7 @@
 pub(crate) mod apply;
 pub mod config;
 pub mod discovery;
+pub mod health;
 pub mod lease;
 pub mod local;
 pub mod network;
@@ -24,6 +25,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time as std_time;
 use std::time::Duration;
 
 use openraft::error::{ClientWriteError, InstallSnapshotError, RPCError, RaftError, Unreachable};
@@ -40,9 +42,11 @@ use crate::store::TaskStore;
 use futures::future::join_all;
 
 pub use crate::store::{Command, Reply, Request};
+use health::{Alert, Alerts, Failure, Health, Quorum, Timing, View, Watch};
 pub use storage::RaftStore;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
+use tokio::sync::broadcast;
 use tokio::sync::watch;
 use tokio::task;
 use tokio::time;
@@ -159,6 +163,19 @@ pub struct Member {
     /// Set when the node answered `hello` and proved the secret, and always for this machine
     #[serde(default)]
     pub answered: Option<Answered>,
+    /// Why the peer does not take this leader's entries. Only a leader knows
+    #[serde(default)]
+    pub problem: Option<Failure>,
+}
+
+/// The voters that take entries, when the machine that answered leads. None on a follower
+pub fn quorum_of(members: &[Member]) -> Option<Quorum> {
+    members.iter().find(|m| m.me && m.leader)?;
+    let voters: Vec<&Member> = members.iter().filter(|m| m.voter).collect();
+    Some(Quorum {
+        ready: voters.iter().filter(|m| m.problem.is_none()).count(),
+        voters: voters.len(),
+    })
 }
 
 /// What a node that answered says about its upgrades
@@ -214,6 +231,8 @@ pub fn members(node: &Node) -> Vec<Member> {
     let m = node.raft.metrics().borrow().clone();
     let membership = m.membership_config.membership();
     let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
+    let leads = m.current_leader == Some(m.id);
+    let failures = node.health.failures();
     membership
         .nodes()
         .map(|(id, n)| {
@@ -232,6 +251,7 @@ pub fn members(node: &Node) -> Vec<Member> {
                     name: node.name.to_string(),
                     manual: node.versions.manual(),
                 }),
+                problem: (leads && !me).then(|| failures.get(id).cloned()).flatten(),
             }
         })
         .collect()
@@ -277,6 +297,9 @@ pub struct Node {
     name: Arc<str>,
     /// The highest term of an assignment this node started, see `accept_assignment`
     fence: Arc<AtomicU64>,
+    health: Arc<Health>,
+    alerts: broadcast::Sender<Alert>,
+    write_timeout: Duration,
 }
 
 impl Debug for Node {
@@ -292,6 +315,20 @@ impl Node {
     /// the leader can be unknown or stale, so it waits and tries again, but only a write that was
     /// certainly not applied is sent again
     pub async fn write(&self, req: Request) -> anyhow::Result<Reply> {
+        if let Some(q) = self.no_majority() {
+            anyhow::bail!("no majority, the write was not proposed: {q}");
+        }
+
+        match time::timeout(self.write_timeout, self.write_once(req)).await {
+            Ok(r) => r,
+            Err(_) => anyhow::bail!(
+                "the write did not commit within {}s, no majority answered. It may still apply",
+                self.write_timeout.as_secs()
+            ),
+        }
+    }
+
+    async fn write_once(&self, req: Request) -> anyhow::Result<Reply> {
         let deadline = Instant::now() + Duration::from_secs(10);
         // A held node is stepping aside as leader, so the write waits for the next one
         while let Some(needed) = self.needs_upgrade()
@@ -348,6 +385,18 @@ impl Node {
                 MAJORITY_TIMEOUT.as_secs()
             ),
         }
+    }
+
+    /// Set while this node leads and too few voters have taken its entries for a write timeout
+    pub fn no_majority(&self) -> Option<Quorum> {
+        self.health
+            .no_majority(self.write_timeout, std_time::Instant::now())
+            .filter(|_| self.raft_leader())
+    }
+
+    /// The channel alerts about the majority, sent by the leader
+    pub fn subscribe_alerts(&self) -> broadcast::Receiver<Alert> {
+        self.alerts.subscribe()
     }
 
     /// True while this node knows a leader, itself or another. A node cut off from the voters
@@ -463,6 +512,9 @@ pub async fn start_single(store: &TaskStore, raft_db: &Path) -> anyhow::Result<N
         versions: Arc::new(Versions::new(None)),
         name: Arc::from(""),
         fence: Arc::default(),
+        health: Arc::default(),
+        alerts: broadcast::channel(4).0,
+        write_timeout: Timing::default().write_timeout,
     };
     store.attach_node(node.clone());
     Ok(node)
@@ -486,6 +538,17 @@ pub async fn start_node_on(
     cfg: NodeConfig,
     listener: TcpListener,
 ) -> anyhow::Result<Node> {
+    start_node_with(store, raft_db, cfg, listener, Timing::default()).await
+}
+
+/// Like `start_node_on`, with the timers tests shorten
+pub async fn start_node_with(
+    store: &TaskStore,
+    raft_db: &Path,
+    cfg: NodeConfig,
+    listener: TcpListener,
+    timing: Timing,
+) -> anyhow::Result<Node> {
     let secret: Arc<str> = Arc::from(cfg.secret);
     let versions = Arc::new(Versions::new(Some(cfg.version)).with_auto_upgrade(cfg.auto_upgrade));
     let raft_store = RaftStore::open_with(raft_db, store.clone(), Arc::clone(&versions)).await?;
@@ -495,9 +558,12 @@ pub async fn start_node_on(
         ..config()?
     }
     .validate()?;
+    let health = Arc::new(Health::default());
     let network = network::HttpNetwork {
         secret: Arc::clone(&secret),
         version: cfg.version,
+        health: Arc::clone(&health),
+        waits: timing.waits,
     };
     let raft = Raft::new(cfg.id, Arc::new(config), network, log, sm).await?;
     tokio::spawn(step_aside(raft.clone(), versions.subscribe()));
@@ -553,9 +619,59 @@ pub async fn start_node_on(
         versions,
         name,
         fence: Arc::default(),
+        health,
+        alerts: broadcast::channel(4).0,
+        write_timeout: timing.write_timeout,
     };
+    tokio::spawn(watch(node.clone(), timing));
     store.attach_node(node.clone());
     Ok(node)
+}
+
+/// What the node sees of its peers on one check. A peer's label is its address
+fn view(node: &Node) -> View {
+    let m = node.raft.metrics().borrow().clone();
+    let membership = m.membership_config.membership();
+    let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
+    View {
+        leader: m.current_leader == Some(m.id),
+        me: m.id,
+        voters: membership
+            .nodes()
+            .filter(|(id, _)| voters.contains(id))
+            .map(|(id, n)| (*id, n.addr.clone()))
+            .collect(),
+        failures: node.health.failures(),
+    }
+}
+
+/// Logs the waiting message and sends the channel alerts, once per state and never per attempt
+async fn watch(node: Node, timing: Timing) {
+    let mut watch = Watch::new(timing.reminder);
+    let mut alerts = Alerts::new(timing.alert_grace, timing.alert_repeat);
+    let mut every = time::interval(timing.watch_every);
+    loop {
+        every.tick().await;
+        if node.raft.metrics().borrow().running_state.is_err() {
+            return;
+        }
+
+        let now = std_time::Instant::now();
+        let (quorum, lines) = watch.step(&view(&node), now);
+        node.health.set_quorum(quorum, now);
+        for line in lines {
+            if line.warns() {
+                tracing::warn!("{line}");
+            } else {
+                tracing::info!("{line}");
+            }
+        }
+
+        if let Some(alert) = alerts.step(quorum, now) {
+            // Nobody listens on a node without channels, which is fine
+            let _ = node.alerts.send(alert);
+        }
+    }
 }
 
 /**

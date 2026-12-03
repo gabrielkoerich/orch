@@ -31,6 +31,7 @@ use crate::engine::{ProjectEngine, connect_project_engine};
 use crate::security::secret_ref;
 use crate::store;
 use crate::store::cluster;
+use crate::store::cluster::health::Alert;
 use crate::store::cluster::local;
 use crate::sys::home;
 use std::fs;
@@ -600,6 +601,18 @@ pub(super) async fn send_startup_escalation_notification(elapsed_secs: u64) {
          jobs are paused. Check service logs with `orch log -f`."
     );
 
+    send_direct(
+        "startup_escalation",
+        &msg_telegram,
+        &msg_discord,
+        &msg_slack,
+    )
+    .await;
+}
+
+/// Send one notice to every configured channel, built from the config alone. It needs neither the
+/// channel registry nor a cluster write, so it works before startup ends and without a majority
+pub(super) async fn send_direct(thread: &str, telegram: &str, discord: &str, slack: &str) {
     // Telegram
     let tg_token = secret_ref::config_secret("channels.telegram.bot_token").await;
     let tg_chat_id = config::get("channels.telegram.chat_id");
@@ -609,18 +622,18 @@ pub(super) async fn send_startup_escalation_notification(elapsed_secs: u64) {
         && let Ok(channel) = TelegramChannel::new(token.clone(), Some(chat_id.clone()))
     {
         let msg = OutgoingMessage {
-            thread_id: "startup_escalation".to_string(),
-            body: msg_telegram.clone(),
+            thread_id: thread.to_string(),
+            body: telegram.to_string(),
             reply_to: None,
             metadata: serde_json::json!({ "preformatted_html": true }),
             topic_id: config::get("channels.telegram.general_topic_id").ok(),
         };
         match channel.send(&msg).await {
             Err(e) => {
-                tracing::warn!(?e, "failed to send startup escalation via telegram");
+                tracing::warn!(?e, thread, "failed to send a notice via telegram");
             }
             _ => {
-                tracing::info!("startup escalation notification sent to telegram");
+                tracing::info!(thread, "notice sent to telegram");
             }
         }
     }
@@ -642,18 +655,18 @@ pub(super) async fn send_startup_escalation_notification(elapsed_secs: u64) {
                 .unwrap_or(1);
             if let Ok(gateway) = DiscordGateway::new(token, Some(cid), shard_id, shard_count) {
                 let msg = OutgoingMessage {
-                    thread_id: "startup_escalation".to_string(),
-                    body: msg_discord.clone(),
+                    thread_id: thread.to_string(),
+                    body: discord.to_string(),
                     reply_to: None,
                     metadata: serde_json::Value::Null,
                     topic_id: None,
                 };
                 match gateway.send(&msg).await {
                     Err(e) => {
-                        tracing::warn!(?e, "failed to send startup escalation via discord");
+                        tracing::warn!(?e, thread, "failed to send a notice via discord");
                     }
                     _ => {
-                        tracing::info!("startup escalation notification sent to discord");
+                        tracing::info!(thread, "notice sent to discord");
                     }
                 }
             }
@@ -668,20 +681,39 @@ pub(super) async fn send_startup_escalation_notification(elapsed_secs: u64) {
             && let Ok(channel) = SlackChannel::new(token, Some(cid))
         {
             let msg = OutgoingMessage {
-                thread_id: "startup_escalation".to_string(),
-                body: msg_slack.clone(),
+                thread_id: thread.to_string(),
+                body: slack.to_string(),
                 reply_to: None,
                 metadata: serde_json::Value::Null,
                 topic_id: None,
             };
             match channel.send(&msg).await {
                 Err(e) => {
-                    tracing::warn!(?e, "failed to send startup escalation via slack");
+                    tracing::warn!(?e, thread, "failed to send a notice via slack");
                 }
                 _ => {
-                    tracing::info!("startup escalation notification sent to slack");
+                    tracing::info!(thread, "notice sent to slack");
                 }
             }
         }
     }
+}
+
+/// Tell the channels that this leader lost or regained its majority
+pub(super) async fn send_cluster_alert(alert: &Alert) {
+    let title = alert.title();
+    let body = alert.body();
+    send_direct(
+        "cluster_majority",
+        &format!("⚠️ <b>{title}</b>\n\n{}", html_escape(&body)),
+        &format!("⚠️ **{title}**\n\n{body}"),
+        &format!("⚠️ *{title}*\n\n{body}"),
+    )
+    .await;
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }

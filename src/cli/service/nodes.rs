@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 
 use crate::cli;
 use crate::store::cluster;
+use crate::store::cluster::health::Failure;
 use crate::store::cluster::registry::{self, Entry};
 use crate::store::cluster::{discovery, local};
 use crate::store::{Task, TaskStatus};
@@ -21,6 +22,7 @@ pub async fn run() -> anyhow::Result<()> {
         anyhow::bail!("the orch service is not running");
     };
     let members = local::fetch_nodes(&endpoint).await?;
+    let leader = leader_state(&members);
     let tailnet = discovery::status().await.ok();
     let name_of = |addr: &str| {
         let ip = addr.split(':').next().unwrap_or_default();
@@ -48,7 +50,7 @@ pub async fn run() -> anyhow::Result<()> {
             state.push(needs.as_str());
         }
         if m.leader {
-            state.push("leader");
+            state.push(if m.me { leader.as_str() } else { "leader" });
         }
         if m.me {
             state.push("this machine");
@@ -62,6 +64,10 @@ pub async fn run() -> anyhow::Result<()> {
             .map(|e| format!("upgrade failed: {e}"));
         if let Some(failed) = &failed {
             state.push(failed.as_str());
+        }
+        let problem = m.problem.as_ref().map(problem_text);
+        if let Some(problem) = &problem {
+            state.push(problem.as_str());
         }
         println!(
             "{name:<20} {:<22} {role:<8} {version:<10} {}",
@@ -82,6 +88,43 @@ pub async fn run() -> anyhow::Result<()> {
     );
     print!("\n{}", hosting(&entries, &running, Utc::now()));
     Ok(())
+}
+
+/// `leader`, or `leader, no majority (1 of 3 voters answer)` when too few voters take its entries
+fn leader_state(members: &[cluster::Member]) -> String {
+    match cluster::quorum_of(members) {
+        Some(q) if !q.holds() => format!(
+            "leader, no majority ({} of {} voters answer)",
+            q.ready, q.voters
+        ),
+        _ => "leader".to_string(),
+    }
+}
+
+/// Why a peer does not take the leader's entries, in the words `orch nodes` uses
+fn problem_text(failure: &Failure) -> String {
+    match failure {
+        Failure::Rejects { status } => format!("rejects entries ({status})"),
+        other => format!("unreachable, {other}"),
+    }
+}
+
+/// One line for `orch service status` when this machine leads a cluster without a majority
+pub async fn print_majority() {
+    if !cluster::enabled() {
+        return;
+    }
+
+    let Some(endpoint) = local::daemon_endpoint().await else {
+        return;
+    };
+    let Ok(members) = local::fetch_nodes(&endpoint).await else {
+        return;
+    };
+    if let Some(q) = cluster::quorum_of(&members) {
+        let state = leader_state(&members);
+        println!("cluster: this machine is the {state}, {q}");
+    }
 }
 
 /**
@@ -157,6 +200,48 @@ mod tests {
             witness: false,
             seen: seen.to_rfc3339(),
         }
+    }
+
+    fn member(id: u64, leader: bool, me: bool, problem: Option<Failure>) -> cluster::Member {
+        cluster::Member {
+            id,
+            addr: format!("10.0.0.{id}:7400"),
+            voter: true,
+            leader,
+            me,
+            version: None,
+            needs_upgrade: None,
+            answered: None,
+            problem,
+        }
+    }
+
+    #[test]
+    fn a_leader_without_a_majority_says_so_and_names_each_reason() {
+        let members = [
+            member(1, true, true, None),
+            member(2, false, false, Some(Failure::Timeout)),
+            member(3, false, false, Some(Failure::Rejects { status: 422 })),
+        ];
+        assert_eq!(
+            leader_state(&members),
+            "leader, no majority (1 of 3 voters answer)"
+        );
+        assert_eq!(
+            problem_text(&Failure::Rejects { status: 422 }),
+            "rejects entries (422)"
+        );
+        assert_eq!(
+            problem_text(&Failure::Timeout),
+            "unreachable, does not answer"
+        );
+
+        let held = [
+            member(1, true, true, None),
+            member(2, false, false, None),
+            member(3, false, false, Some(Failure::Timeout)),
+        ];
+        assert_eq!(leader_state(&held), "leader", "the majority holds");
     }
 
     #[tokio::test]
