@@ -16,7 +16,6 @@ use tokio::time;
 use crate::cli::service as cli_service;
 use crate::store::cluster;
 use crate::store::cluster::version::{Version, Versions};
-
 use crate::store::cluster::{Member, Node, NodeId};
 use crate::sys::tmux::TmuxManager;
 pub(crate) use notice::notify;
