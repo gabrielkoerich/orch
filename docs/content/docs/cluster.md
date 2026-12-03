@@ -57,9 +57,9 @@ The timing is fixed in `src/store/cluster/mod.rs` and has no setting.
 |---|---|
 | Heartbeat, and the time one send of log entries may take | 250 ms |
 | Election timeout | 1 to 2 s |
-| One snapshot chunk, up to 3 MiB | 60 s |
+| One snapshot chunk, up to 256 KiB | 60 s |
 
-A machine that joins or falls far behind gets a snapshot. openraft allows 200 ms per chunk by default, which a machine on another continent never meets, so orch sets 60 s. The cost is that a dead peer holds one snapshot send for up to a minute. A send of log entries to a machine more than about 100 ms away can pass the 250 ms limit and is sent again, so keep the machines that can lead close to each other.
+A machine that joins or falls far behind gets a snapshot. openraft allows 200 ms per chunk by default, which a machine on another continent never meets, so orch sets 60 s. A chunk goes as JSON, which takes up to four times its size, so orch sends 256 KiB chunks instead of openraft's 3 MiB. That keeps a request under the 2 MiB body a machine accepts. The limit stays at 2 MiB, because a machine reads the body before it checks the secret. The cost is that a dead peer holds one snapshot send for up to a minute. A send of log entries to a machine more than about 100 ms away can pass the 250 ms limit and is sent again, so keep the machines that can lead close to each other.
 
 ## Sizes
 
