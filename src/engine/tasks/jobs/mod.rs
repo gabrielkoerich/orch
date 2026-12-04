@@ -555,6 +555,10 @@ pub async fn tick(
                     );
                     continue;
                 }
+                chore::Poll::Waiting => {
+                    tracing::debug!(job_id = job.id, "skipping: cannot read the bash job row");
+                    continue;
+                }
                 _ => {}
             }
         }

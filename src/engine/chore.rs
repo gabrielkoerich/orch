@@ -114,6 +114,8 @@ pub(crate) enum Poll {
     Pending(String),
     /// The node that held it is offline, so another one may take it
     Orphaned,
+    /// The row could not be read, so the leader waits and writes nothing
+    Waiting,
     /// The outcome. Reading it deleted the row
     Done(Outcome),
 }
@@ -202,8 +204,8 @@ pub(crate) async fn poll(store: &TaskStore, key: &str) -> Poll {
         },
         Ok(None) => return Poll::Absent,
         Err(e) => {
-            tracing::warn!(key, err = %e, "cannot read a work row");
-            return Poll::Absent;
+            tracing::warn!(key, err = %e, "cannot read a work row, the work waits");
+            return Poll::Waiting;
         }
     };
     if let Some(outcome) = row.outcome {
@@ -214,22 +216,29 @@ pub(crate) async fn poll(store: &TaskStore, key: &str) -> Poll {
     }
 
     let now = Utc::now();
-    let online = registry::read(store)
-        .await
-        .unwrap_or_default()
-        .iter()
-        .any(|e| e.node == row.node && e.online_at(now));
-    if online {
-        Poll::Pending(row.node)
-    } else {
-        Poll::Orphaned
+    match registry::read(store).await {
+        Ok(entries) => {
+            let online = entries
+                .iter()
+                .any(|e| e.node == row.node && e.online_at(now));
+            if online {
+                Poll::Pending(row.node)
+            } else {
+                Poll::Orphaned
+            }
+        }
+        Err(e) => {
+            tracing::warn!(key, err = %e, "cannot read the node registry, the work waits");
+            Poll::Pending(row.node)
+        }
     }
 }
 
 /**
  * Ask for `request` on `repo`. `Here` means run it in this process as before. Otherwise the
  * outcome when a node finished it, or the node that still runs it, or a wait for a host. A row
- * whose node went offline goes to another host. A wait writes nothing, so the next pass asks again
+ * whose node went offline goes to another host. A failed read of the row or the registry waits
+ * and writes nothing, so the next pass asks again
  **/
 pub(crate) async fn ask(store: &TaskStore, repo: &str, request: Request) -> Ask {
     let Some(node) = store.node() else {
@@ -239,6 +248,7 @@ pub(crate) async fn ask(store: &TaskStore, repo: &str, request: Request) -> Ask 
     let orphaned = match poll(store, &key).await {
         Poll::Done(outcome) => return Ask::Done(outcome),
         Poll::Pending(node) => return Ask::Pending(node),
+        Poll::Waiting => return Ask::Waiting,
         Poll::Orphaned => true,
         Poll::Absent => false,
     };
@@ -411,6 +421,7 @@ async fn finish(store: &TaskStore, key: &str, me: &str, outcome: Outcome) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::cluster::start_single;
 
     fn entry(node: &str, projects: &[&str], seen: DateTime<Utc>) -> Entry {
         Entry {
@@ -470,5 +481,51 @@ mod tests {
         assert_eq!(back.outcome, row.outcome);
         assert_eq!(back.request.key("o/r"), "chore:o/r#rebase#7");
         assert!(back.stale_at(Utc::now()));
+    }
+
+    #[tokio::test]
+    async fn a_kv_get_error_does_not_reassign() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TaskStore::open_single(&dir.path().join("orch.db"))
+            .await
+            .unwrap();
+        let raft = start_single(&store, &dir.path().join("raft.db"))
+            .await
+            .unwrap();
+        let me = store.node().unwrap().name().to_string();
+        let now = Utc::now();
+        registry::write(&store, &entry(&me, &[], now))
+            .await
+            .unwrap();
+        registry::write(&store, &entry("b", &["o/r"], now))
+            .await
+            .unwrap();
+        let request = Request::Rebase {
+            task_id: "7".into(),
+            pr_number: 9,
+            carry: false,
+        };
+        assign(&store, "o/r", "b", request.clone()).await.unwrap();
+        let key = request.key("o/r");
+        let before = store.kv_get(&key).await.unwrap();
+        store.fail_next_kv_gets(1);
+        assert_eq!(ask(&store, "o/r", request).await, Ask::Waiting);
+        assert_eq!(store.kv_get(&key).await.unwrap(), before);
+        raft.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_registry_error_does_not_orphan_a_row() {
+        let store = TaskStore::open_memory().await.unwrap();
+        let request = Request::Rebase {
+            task_id: "7".into(),
+            pr_number: 9,
+            carry: false,
+        };
+        assign(&store, "o/r", "b", request.clone()).await.unwrap();
+        let key = request.key("o/r");
+        store.fail_next_kv_lists(1);
+        assert_eq!(poll(&store, &key).await, Poll::Pending("b".into()));
+        assert!(store.kv_get(&key).await.unwrap().is_some());
     }
 }
