@@ -10,6 +10,7 @@ use tokio::process::Command;
 use tokio::time;
 
 use super::NodeId;
+use crate::sys::cmd::CommandErrorContext;
 
 #[derive(Deserialize)]
 struct Status {
@@ -108,7 +109,7 @@ pub async fn status() -> anyhow::Result<Tailnet> {
         Command::new("tailscale")
             .args(["status", "--json"])
             .kill_on_drop(true)
-            .output(),
+            .output_with_context(),
     )
     .await??;
     anyhow::ensure!(
