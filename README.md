@@ -1,6 +1,6 @@
 # Orch
 
-[![CI](https://github.com/gabrielkoerich/orch/actions/workflows/release.yml/badge.svg)](https://github.com/gabrielkoerich/orch/actions/workflows/release.yml) [![Release](https://img.shields.io/github/v/release/gabrielkoerich/orch)](https://github.com/gabrielkoerich/orch/releases/latest) [![Homebrew](https://img.shields.io/badge/homebrew-gabrielkoerich%2Ftap-orange)](https://github.com/gabrielkoerich/homebrew-tap) [![crates.io](https://img.shields.io/crates/v/orch-cli)](https://crates.io/crates/orch-cli) [![Docs](https://img.shields.io/badge/docs-orch.gabrielkoerich.com-blue)](https://orch.gabrielkoerich.com/docs/) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![CI](https://github.com/gabrielkoerich/orch/actions/workflows/release.yml/badge.svg)](https://github.com/gabrielkoerich/orch/actions/workflows/release.yml) [![Release](https://img.shields.io/github/v/release/gabrielkoerich/orch)](https://github.com/gabrielkoerich/orch/releases/latest) [![Homebrew](https://img.shields.io/badge/homebrew-gabrielkoerich%2Ftap-orange)](https://github.com/gabrielkoerich/homebrew-tap) [![crates.io](https://img.shields.io/crates/v/orch-cli)](https://crates.io/crates/orch-cli) [![Docs](https://img.shields.io/badge/docs-orch.works-blue)](https://orch.works/docs/) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 An autonomous task orchestration engine that delegates work to AI coding agents (Claude, Codex, OpenCode, Grok). Runs as a background service, manages isolated worktrees, syncs with GitHub Issues, and handles the full task lifecycle from routing to PR creation.
 
@@ -82,7 +82,7 @@ Tokens are resolved in this order (first match wins):
 
 ### Running as a service
 
-The background service (`brew services`, or a systemd user unit) does not inherit your shell's environment, but it runs as your user, so `gh auth token` reads the login from `gh auth login` and the service needs nothing else. To give it a different token, set `gh.auth.token` in `~/.orch/config.yml`, as the token, `${NAME}` or `passbox:<name>`. See [Getting started](https://orch.gabrielkoerich.com/docs/getting-started/#github-authentication).
+The background service (`brew services`, or a systemd user unit) does not inherit your shell's environment, but it runs as your user, so `gh auth token` reads the login from `gh auth login` and the service needs nothing else. To give it a different token, set `gh.auth.token` in `~/.orch/config.yml`, as the token, `${NAME}` or `passbox:<name>`. See [Getting started](https://orch.works/docs/getting-started/#github-authentication).
 
 orch writes no token into runner scripts on disk. It passes `GH_TOKEN` to an agent's tmux session with `tmux new-session -e`, so the token is briefly in that command's arguments.
 
