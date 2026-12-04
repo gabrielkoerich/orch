@@ -114,7 +114,7 @@ orch stats export [--repo owner/name] [--since 30d] [--out proof.json] # merged 
 orch task events [--repo X] [--task ID] # tail task events live
 orch log [N]                # tail server logs (last N lines)
 orch log -f                 # follow service logs
-orch service doctor [--fix] [--dry-run] [--full] # diagnose SQLite ↔ GitHub drift. A done task is reported, never moved out of done
+orch service doctor [--fix] [--dry-run] [--full] # diagnose SQLite ↔ GitHub drift. A done task is reported, never moved out of done. In a cluster, a task another node runs is not reset
 orch service prune [--dry-run] # remove orphaned worktrees
 orch cooldown list          # show active cooldowns and degraded agents
 orch cooldown clear <key>   # clear a cooldown (claude or claude:sonnet) and that agent's degraded rate-limit window
