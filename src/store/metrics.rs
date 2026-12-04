@@ -617,44 +617,23 @@ impl TaskStore {
     }
 
     /// Get cost summary over multiple time windows (24h, 7d, 30d).
-    ///
-    /// Uses separate static queries per window because SQLite's `datetime()`
-    /// modifier argument cannot be parameterised via `?` bind.
     pub async fn get_cost_summary(&self) -> anyhow::Result<CostSummary> {
-        // Each entry: (static SQL with the interval baked in, label)
-        let windows: &[(&'static str, &str)] = &[
-            (
-                "SELECT COALESCE(SUM(input_tokens), 0) as input_tokens,
-                    COALESCE(SUM(output_tokens), 0) as output_tokens,
-                    COALESCE(SUM(total_cost_usd), 0.0) as total_cost_usd,
-                    COUNT(*) as task_count
-             FROM task_metrics
-             WHERE datetime(completed_at) >= datetime('now', '-24 hours')",
-                "24h",
-            ),
-            (
-                "SELECT COALESCE(SUM(input_tokens), 0) as input_tokens,
-                    COALESCE(SUM(output_tokens), 0) as output_tokens,
-                    COALESCE(SUM(total_cost_usd), 0.0) as total_cost_usd,
-                    COUNT(*) as task_count
-             FROM task_metrics
-             WHERE datetime(completed_at) >= datetime('now', '-7 days')",
-                "7d",
-            ),
-            (
-                "SELECT COALESCE(SUM(input_tokens), 0) as input_tokens,
-                    COALESCE(SUM(output_tokens), 0) as output_tokens,
-                    COALESCE(SUM(total_cost_usd), 0.0) as total_cost_usd,
-                    COUNT(*) as task_count
-             FROM task_metrics
-             WHERE datetime(completed_at) >= datetime('now', '-30 days')",
-                "30d",
-            ),
-        ];
+        let windows: [(i64, &str); 3] = [(24, "24h"), (168, "7d"), (720, "30d")];
 
         let mut periods = Vec::new();
-        for (query, label) in windows {
-            let row = sqlx::query(*query).fetch_one(&self.pool).await?;
+        for (hours, label) in windows {
+            let interval = format!("-{hours} hours");
+            let row = sqlx::query(
+                "SELECT COALESCE(SUM(input_tokens), 0) as input_tokens,
+                    COALESCE(SUM(output_tokens), 0) as output_tokens,
+                    COALESCE(SUM(total_cost_usd), 0.0) as total_cost_usd,
+                    COUNT(*) as task_count
+             FROM task_metrics
+             WHERE datetime(completed_at) >= datetime('now', ?)",
+            )
+            .bind(&interval)
+            .fetch_one(&self.pool)
+            .await?;
             periods.push(CostPeriod {
                 label: label.to_string(),
                 input_tokens: row.try_get("input_tokens")?,
