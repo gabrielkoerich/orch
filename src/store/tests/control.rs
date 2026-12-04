@@ -1,6 +1,19 @@
 use super::super::*;
 use crate::store::control::parse_since_duration;
 
+async fn insert_control_at(store: &TaskStore, content: &str, created_at: &str) {
+    sqlx::query(
+        "INSERT INTO control_messages
+         (session_id, role, channel, content, created_at)
+         VALUES ('default', 'user', 'cli', ?, ?)",
+    )
+    .bind(content)
+    .bind(created_at)
+    .execute(store.pool())
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn subscribe_and_list_channel_subscriptions() {
     let store = TaskStore::open_memory().await.unwrap();
@@ -590,4 +603,65 @@ async fn control_search_messages_since_filters_old() {
         "expected 1 bean match after since filter, got: {recent_bean:?}"
     );
     assert!(recent_bean[0].content.contains("recent"));
+}
+
+#[tokio::test]
+async fn control_search_messages_returns_newest_first() {
+    let store = TaskStore::open_memory().await.unwrap();
+    insert_control_at(&store, "older bean match", "2024-01-01T00:00:00Z").await;
+    insert_control_at(&store, "newer bean match", "2024-06-01T00:00:00Z").await;
+
+    let results = store
+        .search_control_messages("default", "bean", None, 10)
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].content, "newer bean match");
+    assert_eq!(results[1].content, "older bean match");
+}
+
+#[tokio::test]
+async fn control_search_messages_escapes_like_wildcards() {
+    let store = TaskStore::open_memory().await.unwrap();
+    insert_control_at(&store, "plain text", "2024-01-01T00:00:00Z").await;
+    insert_control_at(&store, "50% off", "2024-06-01T00:00:00Z").await;
+    insert_control_at(&store, "foo_bar", "2024-12-01T00:00:00Z").await;
+
+    let percent = store
+        .search_control_messages("default", "%", None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        percent.len(),
+        1,
+        "query '%' must match only a literal percent, got: {percent:?}"
+    );
+    assert_eq!(percent[0].content, "50% off");
+
+    let underscore = store
+        .search_control_messages("default", "_", None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        underscore.len(),
+        1,
+        "query '_' must match only a literal underscore, got: {underscore:?}"
+    );
+    assert_eq!(underscore[0].content, "foo_bar");
+}
+
+#[tokio::test]
+async fn control_list_messages_limit_returns_newest_chronological() {
+    let store = TaskStore::open_memory().await.unwrap();
+    insert_control_at(&store, "oldest", "2024-01-01T00:00:00Z").await;
+    insert_control_at(&store, "middle", "2024-06-01T00:00:00Z").await;
+    insert_control_at(&store, "newest", "2024-12-01T00:00:00Z").await;
+
+    let messages = store
+        .list_control_messages("default", None, 2)
+        .await
+        .unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].content, "middle");
+    assert_eq!(messages[1].content, "newest");
 }

@@ -118,43 +118,19 @@ impl TaskStore {
         limit: i64,
     ) -> anyhow::Result<Vec<ControlMessage>> {
         // Subquery: get the N most recent, then re-sort chronologically
-        let rows = if let Some(ts) = since {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SELECT {CONTROL_MESSAGE_COLS} FROM (
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONTROL_MESSAGE_COLS} FROM (
                 SELECT {CONTROL_MESSAGE_COLS} FROM control_messages
-                WHERE session_id = ? AND created_at >= ?
-                ORDER BY created_at DESC, id DESC LIMIT ?
+                WHERE session_id = ?1 AND (?2 IS NULL OR created_at >= ?2)
+                ORDER BY created_at DESC, id DESC LIMIT ?3
             ) ORDER BY created_at ASC, id ASC"
-            )))
-            .bind(session_id)
-            .bind(ts)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SELECT {CONTROL_MESSAGE_COLS} FROM (
-                SELECT {CONTROL_MESSAGE_COLS} FROM control_messages
-                WHERE session_id = ?
-                ORDER BY created_at DESC, id DESC LIMIT ?
-            ) ORDER BY created_at ASC, id ASC"
-            )))
-            .bind(session_id)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?
-        };
-        rows.iter()
-            .map(|r| {
-                Self::row_to_control_message(r).with_context(|| {
-                    format!(
-                        "parsing control_message row id={:?} session_id={:?}",
-                        r.try_get::<i64, _>("id").ok(),
-                        r.try_get::<String, _>("session_id").ok()
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()
+        )))
+        .bind(session_id)
+        .bind(since)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Self::rows_to_control_messages(&rows)
     }
 
     /// Search control messages by content (LIKE match, most recent first).
@@ -175,41 +151,18 @@ impl TaskStore {
             .replace('%', "\\%")
             .replace('_', "\\_");
         let pattern = format!("%{escaped}%");
-        let rows = if let Some(ts) = since {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SELECT {CONTROL_MESSAGE_COLS} FROM control_messages \
-                 WHERE session_id = ? AND content LIKE ? ESCAPE '\\' AND created_at >= ? \
-                 ORDER BY created_at DESC LIMIT ?"
-            )))
-            .bind(session_id)
-            .bind(&pattern)
-            .bind(ts)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SELECT {CONTROL_MESSAGE_COLS} FROM control_messages \
-                 WHERE session_id = ? AND content LIKE ? ESCAPE '\\' \
-                 ORDER BY created_at DESC LIMIT ?"
-            )))
-            .bind(session_id)
-            .bind(&pattern)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?
-        };
-        rows.iter()
-            .map(|r| {
-                Self::row_to_control_message(r).with_context(|| {
-                    format!(
-                        "parsing control_message row id={:?} session_id={:?}",
-                        r.try_get::<i64, _>("id").ok(),
-                        r.try_get::<String, _>("session_id").ok()
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONTROL_MESSAGE_COLS} FROM control_messages \
+             WHERE session_id = ?1 AND content LIKE ?2 ESCAPE '\\' AND (?3 IS NULL OR created_at >= ?3) \
+             ORDER BY created_at DESC LIMIT ?4"
+        )))
+        .bind(session_id)
+        .bind(&pattern)
+        .bind(since)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Self::rows_to_control_messages(&rows)
     }
 
     /// Get the N most recent assistant message summaries (chronological order).
@@ -234,6 +187,20 @@ impl TaskStore {
             .map(|r| r.try_get::<String, _>("summary"))
             .collect::<Result<Vec<_>, _>>()
             .map_err(Into::into)
+    }
+
+    fn rows_to_control_messages(rows: &[SqliteRow]) -> anyhow::Result<Vec<ControlMessage>> {
+        rows.iter()
+            .map(|r| {
+                Self::row_to_control_message(r).with_context(|| {
+                    format!(
+                        "parsing control_message row id={:?} session_id={:?}",
+                        r.try_get::<i64, _>("id").ok(),
+                        r.try_get::<String, _>("session_id").ok()
+                    )
+                })
+            })
+            .collect()
     }
 
     fn row_to_control_message(row: &SqliteRow) -> Result<ControlMessage, sqlx::Error> {
