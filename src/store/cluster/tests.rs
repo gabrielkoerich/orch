@@ -908,6 +908,7 @@ async fn probe_never_sends_the_secret_and_rejects_a_peer_without_proof() {
                     needs_upgrade: None,
                     auto_upgrade: false,
                     upgrade_error: None,
+                    upgrade_wait: None,
                     manual: None,
                 })
             }

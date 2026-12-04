@@ -19,7 +19,7 @@ use tokio::time;
 
 use crate::cli::service as cli_service;
 use crate::store::cluster;
-use crate::store::cluster::version::{Version, Versions};
+use crate::store::cluster::version::{Version, Versions, WaitReport};
 use crate::store::cluster::{Member, Node, NodeId};
 use crate::sys::tmux::TmuxManager;
 pub(crate) use notice::notify;
@@ -276,6 +276,26 @@ pub(crate) enum Wait {
     Unsupported,
 }
 
+impl Wait {
+    /// What the node tells its peers. None for a node that is current, leads, has the setting
+    /// off or cannot upgrade itself, since `orch nodes` and the leader's notice already say those
+    pub(crate) fn report(&self) -> Option<WaitReport> {
+        let (kind, node, count) = match self {
+            Self::Off | Self::Leader | Self::Current | Self::Unsupported => return None,
+            Self::NoLeader => ("no_leader", None, None),
+            Self::VoterUnreachable(id) => ("voter_unreachable", Some(*id), None),
+            Self::Behind(id) => ("behind", Some(*id), None),
+            Self::Backoff => ("backoff", None, None),
+            Self::Sessions(n) => ("sessions", None, Some(*n as u64)),
+        };
+        Some(WaitReport {
+            kind: kind.into(),
+            node,
+            count,
+        })
+    }
+}
+
 /// The version to upgrade to now, or why not
 pub(crate) fn turn(v: &View) -> Result<Version, Wait> {
     if !v.auto_upgrade {
@@ -424,10 +444,16 @@ pub(crate) async fn run(node: Node) {
         let Some(view) = View::of(node.id(), node.versions(), &members) else {
             return;
         };
-        match upgrader.step(&view, node.versions(), Instant::now()).await {
+        let wait = match upgrader.step(&view, node.versions(), Instant::now()).await {
             Step::Restarted => return,
-            Step::Waited(why) => tracing::debug!(?why, "auto upgrade waits"),
-            Step::Failed => {}
+            Step::Waited(why) => why.report(),
+            Step::Failed => None,
+        };
+        // Once per reason, since the same wait repeats every check
+        if node.versions().set_upgrade_wait(wait.clone())
+            && let Some(wait) = wait
+        {
+            tracing::info!(kind = %wait.kind, node = ?wait.node, count = ?wait.count, "auto upgrade waits");
         }
     }
 }

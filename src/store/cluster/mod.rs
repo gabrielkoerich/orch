@@ -51,7 +51,7 @@ use tokio::sync::watch;
 use tokio::task;
 use tokio::time;
 use tokio::time::Instant;
-use version::{Version, Versions};
+use version::{Version, Versions, WaitReport};
 
 pub type NodeId = u64;
 
@@ -193,6 +193,9 @@ pub struct Answered {
     /// Why the node never upgrades itself although `cluster.auto_upgrade` is on
     #[serde(default)]
     pub manual: Option<String>,
+    /// Why the node is behind the leader and has not upgraded yet
+    #[serde(default)]
+    pub upgrade_wait: Option<WaitReport>,
 }
 
 /// The members with the version each one reports. Peers are asked over `hello`, which proves the secret
@@ -218,6 +221,7 @@ pub async fn describe(node: &Node) -> Vec<Member> {
             m.answered = Some(Answered {
                 auto_upgrade: hello.auto_upgrade,
                 upgrade_error: hello.upgrade_error.clone(),
+                upgrade_wait: hello.upgrade_wait.clone(),
                 name: hello.name.clone(),
                 manual: hello.manual.clone(),
             });
@@ -253,6 +257,7 @@ pub fn members(node: &Node) -> Vec<Member> {
                 answered: me.then(|| Answered {
                     auto_upgrade: node.versions.auto_upgrade(),
                     upgrade_error: node.versions.upgrade_error(),
+                    upgrade_wait: node.versions.upgrade_wait(),
                     name: node.name.to_string(),
                     manual: node.versions.manual(),
                 }),
@@ -611,6 +616,7 @@ pub async fn start_node_with(
         needs_upgrade: None,
         auto_upgrade: cfg.auto_upgrade,
         upgrade_error: None,
+        upgrade_wait: None,
         manual: None,
     };
     let app = network::router(

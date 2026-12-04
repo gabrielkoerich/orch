@@ -27,7 +27,7 @@ use serde::de::DeserializeOwned;
 use subtle::ConstantTimeEq;
 
 use super::health::{Failure, Health, Waits};
-use super::version::{Version, Versions};
+use super::version::{Version, Versions, WaitReport};
 use super::{NodeId, Raft, Reply, Request, TypeConfig};
 
 pub(crate) const SECRET_HEADER: &str = "x-orch-cluster-secret";
@@ -78,6 +78,9 @@ pub struct Hello {
     /// Why the node's last upgrade failed
     #[serde(default)]
     pub upgrade_error: Option<String>,
+    /// Why the node is behind the leader and has not upgraded yet
+    #[serde(default)]
+    pub upgrade_wait: Option<WaitReport>,
     /// Why the node never upgrades itself although `cluster.auto_upgrade` is on
     #[serde(default)]
     pub manual: Option<String>,
@@ -179,6 +182,7 @@ async fn hello(State(a): State<App>, headers: HeaderMap) -> Response {
         proof: mac(&a.secret, &["hello", &nonce, &a.me.name, &a.addr]),
         needs_upgrade: a.versions.needs_upgrade(),
         upgrade_error: a.versions.upgrade_error(),
+        upgrade_wait: a.versions.upgrade_wait(),
         manual: a.versions.manual(),
         ..(*a.me).clone()
     })

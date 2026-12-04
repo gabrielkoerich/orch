@@ -643,3 +643,42 @@ fn the_staging_directory_never_deletes_through_a_symlink() {
     assert!(staging.0.is_dir());
     assert!(!staging.0.is_symlink());
 }
+
+#[test]
+fn a_wait_is_reported_only_when_the_node_is_behind_and_could_upgrade() {
+    for quiet in [Wait::Off, Wait::Leader, Wait::Current, Wait::Unsupported] {
+        assert_eq!(quiet.report(), None, "{quiet:?}");
+    }
+
+    let unreachable = Wait::VoterUnreachable(7).report().unwrap();
+    assert_eq!(
+        (unreachable.kind.as_str(), unreachable.node),
+        ("voter_unreachable", Some(7))
+    );
+    let sessions = Wait::Sessions(2).report().unwrap();
+    assert_eq!(
+        (sessions.kind.as_str(), sessions.count),
+        ("sessions", Some(2))
+    );
+    assert_eq!(Wait::NoLeader.report().unwrap().kind, "no_leader");
+    assert_eq!(Wait::Behind(3).report().unwrap().node, Some(3));
+    assert_eq!(Wait::Backoff.report().unwrap().kind, "backoff");
+}
+
+#[test]
+fn the_wait_reason_changes_once_and_an_unknown_kind_still_parses() {
+    let v = versions(OLD, true);
+    let wait = Wait::VoterUnreachable(7).report();
+
+    assert!(v.set_upgrade_wait(wait.clone()));
+    // The same reason at the next check is not a change, so it is logged once
+    assert!(!v.set_upgrade_wait(wait.clone()));
+    assert_eq!(v.upgrade_wait(), wait);
+    assert!(v.set_upgrade_wait(None));
+
+    // An older node reads a reason it has no name for, and a hello without the field
+    let newer: WaitReport = serde_json::from_str(r#"{"kind":"disk_full","extra":1}"#).unwrap();
+    assert_eq!(newer.kind, "disk_full");
+    let hello: Hello = serde_json::from_str(r#"{"name":"n","id":1,"witness":false}"#).unwrap();
+    assert_eq!(hello.upgrade_wait, None);
+}
