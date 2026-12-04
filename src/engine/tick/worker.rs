@@ -76,19 +76,25 @@ pub(crate) async fn end_moved_sessions(store: &TaskStore, tmux: &TmuxManager, no
         }
     };
     'ids: for id in ids {
-        if let Ok(task) = store.get(id).await {
-            let ext = tasks::store_task_to_external(&task);
-            for name in [ext.id.0.clone(), format!("{}-review", ext.id.0)] {
-                let session = tmux.session_name(&task.repo, &name);
-                if !tmux.session_exists(&session).await {
-                    continue;
-                }
+        // Keep the move until this node knows its sessions are gone
+        let task = match store.get(id).await {
+            Ok(task) => task,
+            Err(e) => {
+                tracing::warn!(task_id = id, err = %e, "failed to read a moved task, its session stays until the next pass");
+                continue;
+            }
+        };
+        let ext = tasks::store_task_to_external(&task);
+        for name in [ext.id.0.clone(), format!("{}-review", ext.id.0)] {
+            let session = tmux.session_name(&task.repo, &name);
+            if !tmux.session_exists(&session).await {
+                continue;
+            }
 
-                tracing::info!(task_id = %ext.id.0, session, "the task moved to another node, killing its session here");
-                if let Err(e) = tmux.kill_session(&session).await {
-                    tracing::warn!(session, err = %e, "failed to kill the session of a moved task");
-                    continue 'ids;
-                }
+            tracing::info!(task_id = %ext.id.0, session, "the task moved to another node, killing its session here");
+            if let Err(e) = tmux.kill_session(&session).await {
+                tracing::warn!(session, err = %e, "failed to kill the session of a moved task");
+                continue 'ids;
             }
         }
 

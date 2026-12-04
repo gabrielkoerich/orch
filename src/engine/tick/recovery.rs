@@ -162,8 +162,13 @@ impl InProgressStuck<'_> {
         updated_at: &str,
     ) -> Option<StuckTaskTiming> {
         // Another node runs it, so its lease stands in for this node's tmux view
-        if assign::held_elsewhere_by_ref(self.store, repo, session_task_id).await {
-            return None;
+        match assign::held_elsewhere_by_ref(self.store, repo, session_task_id).await {
+            Ok(false) => {}
+            Ok(true) => return None,
+            Err(e) => {
+                tracing::warn!(task_id = session_task_id, repo, err = %e, "cannot tell which node holds the task, skipping stuck-task check");
+                return None;
+            }
         }
 
         let (since, task_config) = in_progress_stuck_clock(
