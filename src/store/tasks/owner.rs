@@ -34,15 +34,16 @@ impl TaskStore {
         !self.runs_elsewhere(task) || (task.owner_node.is_none() && task.status == TaskStatus::Done)
     }
 
-    /// `runs_elsewhere` for a task known by its repo and id. False when the task is not found
-    pub async fn runs_elsewhere_by_ref(&self, repo: &str, task_id: &str) -> bool {
+    /// `runs_elsewhere` for a task known by its repo and id. False when the task is not found, an
+    /// error when the lookup fails, so the caller leaves a task it cannot place alone
+    pub async fn runs_elsewhere_by_ref(&self, repo: &str, task_id: &str) -> anyhow::Result<bool> {
         if self.node().is_none() {
-            return false;
+            return Ok(false);
         }
 
-        match self.resolve_task_id(repo, task_id).await {
-            Ok(Some(id)) => self.get(id).await.is_ok_and(|t| self.runs_elsewhere(&t)),
-            _ => false,
+        match self.resolve_task_id(repo, task_id).await? {
+            Some(id) => Ok(self.runs_elsewhere(&self.get(id).await?)),
+            None => Ok(false),
         }
     }
 
@@ -118,6 +119,19 @@ impl TaskStore {
             return false;
         };
         task.owner_node.as_deref().is_some_and(|o| o != node.name())
+    }
+
+    /// `moved_away` for a task known by its repo and id. False when the task is not found, an
+    /// error when the lookup fails
+    pub async fn moved_away_by_ref(&self, repo: &str, task_id: &str) -> anyhow::Result<bool> {
+        if self.node().is_none() {
+            return Ok(false);
+        }
+
+        match self.resolve_task_id(repo, task_id).await? {
+            Some(id) => Ok(self.moved_away(&self.get(id).await?)),
+            None => Ok(false),
+        }
     }
 
     /// Give the task to `node`, see `apply::move_to`. False when the task is done or waiting

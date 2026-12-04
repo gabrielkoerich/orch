@@ -852,3 +852,106 @@ async fn startup_reconciliation_on_a_worker_covers_only_its_own_tasks() {
     );
     stop(members).await;
 }
+
+/**
+ * Give `store` a task `ext_id` in repo `o/x` whose row fails to load, on this node only. An engine
+ * for `o/x` whose task manager lists `o/r` then lists a healthy task and fails to look it up
+ **/
+async fn unreadable(store: &TaskStore, ext_id: &str) -> i64 {
+    let id = routed(store, "o/x", ext_id, "claude").await;
+    sqlx::query("UPDATE tasks SET status = 'bogus' WHERE id = ?")
+        .bind(id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    id
+}
+
+fn split_engine(store: &Arc<TaskStore>, backend: Arc<dyn ExternalBackend>) -> ProjectEngine {
+    ProjectEngine {
+        repo: "o/x".into(),
+        ..engine_on(store, backend)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_shutdown_leaves_a_run_it_cannot_look_up() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (members, leader) = three_nodes(&dirs).await;
+    let a = &members[&leader];
+    let b = name(other(leader));
+    let lease = lease_from(chrono::Utc::now());
+    let task = routed(&a.store, "o/r", "1", "claude").await;
+    let review = routed(&a.store, "o/r", "2", "claude").await;
+    held(&a.store, task, &b, TaskStatus::InProgress, &lease).await;
+    held(&a.store, review, &b, TaskStatus::InReview, &lease).await;
+    unreadable(&a.store, "1").await;
+    unreadable(&a.store, "2").await;
+    assert!(a.store.runs_elsewhere_by_ref("o/x", "1").await.is_err());
+
+    let mock = MockBackend::new();
+    let updates = Arc::clone(&mock.status_updates);
+    let resets = shutdown::reset_own_runs(&[split_engine(&a.store, Arc::new(mock))]).await;
+
+    assert_eq!((resets.tasks, resets.reviews), (0, 0));
+    assert_eq!(
+        a.store.get(task).await.unwrap().status,
+        TaskStatus::InProgress
+    );
+    assert_eq!(
+        a.store.get(review).await.unwrap().status,
+        TaskStatus::InReview
+    );
+    assert!(updates.lock().unwrap().is_empty());
+    stop(members).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_skips_a_run_whose_holder_it_cannot_look_up() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (members, leader) = three_nodes(&dirs).await;
+    let a = &members[&leader];
+    let b = name(other(leader));
+    let id = routed(&a.store, "o/r", "1", "claude").await;
+    held(
+        &a.store,
+        id,
+        &b,
+        TaskStatus::InProgress,
+        &lease_from(chrono::Utc::now()),
+    )
+    .await;
+    age(&a.store, id).await;
+    let broken = unreadable(&a.store, "1").await;
+    assert!(
+        assign::held_elsewhere_by_ref(&a.store, "o/x", "1")
+            .await
+            .is_err()
+    );
+
+    let backend: Arc<dyn ExternalBackend> = Arc::new(MockBackend::new());
+    let engine = split_engine(&a.store, Arc::clone(&backend));
+    tick_recover_stuck_tasks(
+        &backend,
+        &Arc::new(TmuxManager::new()),
+        &engine.repo,
+        &engine.task_manager,
+        &EngineConfig::default(),
+        &a.store,
+        &HashMap::new(),
+        &Arc::new(DashMap::new()),
+    )
+    .await
+    .unwrap();
+
+    let t = a.store.get(id).await.unwrap();
+    assert_eq!(t.status, TaskStatus::InProgress);
+    assert_eq!(t.owner_node.as_deref(), Some(b.as_str()));
+    let (status,): (String,) = sqlx::query_as("SELECT status FROM tasks WHERE id = ?")
+        .bind(broken)
+        .fetch_one(a.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(status, "bogus");
+    stop(members).await;
+}

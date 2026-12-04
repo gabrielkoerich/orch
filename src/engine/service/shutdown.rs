@@ -87,6 +87,22 @@ pub(crate) async fn reset_own_runs(engines: &[ProjectEngine]) -> Resets {
     }
 }
 
+/// True when this node runs the task. A failed lookup counts as elsewhere, so a run is never reset
+/// on a guess
+async fn runs_here(engine: &ProjectEngine, task_id: &str) -> bool {
+    match engine
+        .store
+        .runs_elsewhere_by_ref(&engine.repo, task_id)
+        .await
+    {
+        Ok(elsewhere) => !elsewhere,
+        Err(e) => {
+            tracing::warn!(task_id, err = %e, "cannot tell which node runs the task, leaving it on shutdown");
+            false
+        }
+    }
+}
+
 async fn reset_leader_runs(engines: &[ProjectEngine]) -> Resets {
     let mut reset_count = 0u32;
     let mut review_reset_count = 0u32;
@@ -98,11 +114,7 @@ async fn reset_leader_runs(engines: &[ProjectEngine]) -> Resets {
         {
             for task in &tasks {
                 // A run on another node keeps going while this one stops
-                if engine
-                    .store
-                    .runs_elsewhere_by_ref(&engine.repo, &task.id.0)
-                    .await
-                {
+                if !runs_here(engine, &task.id.0).await {
                     continue;
                 }
                 if let Err(e) = engine
@@ -174,11 +186,7 @@ async fn reset_leader_runs(engines: &[ProjectEngine]) -> Resets {
             .await
         {
             for task in &tasks {
-                if engine
-                    .store
-                    .runs_elsewhere_by_ref(&engine.repo, &task.id.0)
-                    .await
-                {
+                if !runs_here(engine, &task.id.0).await {
                     continue;
                 }
                 if let Err(e) = engine

@@ -221,18 +221,20 @@ pub(crate) async fn held_elsewhere(store: &TaskStore, task: &Task) -> bool {
     true
 }
 
-/// `held_elsewhere` for a task known by its repo and id. False when the task is not found
-pub(crate) async fn held_elsewhere_by_ref(store: &TaskStore, repo: &str, task_id: &str) -> bool {
+/// `held_elsewhere` for a task known by its repo and id. False when the task is not found, an
+/// error when the lookup fails, so the caller leaves a task it cannot place alone
+pub(crate) async fn held_elsewhere_by_ref(
+    store: &TaskStore,
+    repo: &str,
+    task_id: &str,
+) -> anyhow::Result<bool> {
     if store.node().is_none() {
-        return false;
+        return Ok(false);
     }
 
-    let Ok(Some(id)) = store.resolve_task_id(repo, task_id).await else {
-        return false;
-    };
-    match store.get(id).await {
-        Ok(task) => held_elsewhere(store, &task).await,
-        Err(_) => false,
+    match store.resolve_task_id(repo, task_id).await? {
+        Some(id) => Ok(held_elsewhere(store, &store.get(id).await?).await),
+        None => Ok(false),
     }
 }
 

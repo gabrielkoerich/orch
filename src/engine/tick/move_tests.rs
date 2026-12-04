@@ -173,3 +173,39 @@ async fn a_task_moved_to_an_offline_node_waits_for_it() {
     assert_eq!(task.owner_node.as_deref(), Some(name(new).as_str()));
     stop(members).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_task_the_old_node_cannot_read_keeps_its_move() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (members, leader) = three_nodes(&dirs).await;
+    let (old, _) = roles(leader);
+    let a = &members[&leader];
+    let o = &members[&old];
+    let id = routed(&a.store, "o/r", "1", "claude").await;
+    wait_for_owner(&o.store, id, None).await;
+    a.store
+        .kv_set(&format!("moved:{id}"), &name(old))
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if !o.store.moved_from(&name(old)).await.unwrap().is_empty() {
+            break;
+        }
+
+        time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(o.store.moved_from(&name(old)).await.unwrap(), vec![id]);
+    // The row fails to load on the old node only
+    sqlx::query("UPDATE tasks SET status = 'bogus' WHERE id = ?")
+        .bind(id)
+        .execute(o.store.pool())
+        .await
+        .unwrap();
+
+    worker::end_moved_sessions(&o.store, &TmuxManager::new(), &o.node).await;
+
+    time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(a.store.moved_from(&name(old)).await.unwrap(), vec![id]);
+    assert_eq!(o.store.moved_from(&name(old)).await.unwrap(), vec![id]);
+    stop(members).await;
+}

@@ -401,17 +401,23 @@ pub(super) async fn start_run(
             route_result.as_ref(),
         ))
         .await;
-        let moved = match store_for_spawn.resolve_task_id(&repo_owned, &task_id).await {
-            Ok(Some(id)) => store_for_spawn
-                .get(id)
-                .await
-                .is_ok_and(|t| store_for_spawn.moved_away(&t)),
-            _ => false,
+        // A failed lookup applies nothing either, the task may belong to another node now
+        let keep = match store_for_spawn
+            .moved_away_by_ref(&repo_owned, &task_id)
+            .await
+        {
+            Ok(true) => {
+                tracing::info!(task_id, "the task moved to another node, its status stays as is");
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                tracing::warn!(task_id, err = %e, "cannot tell if the task moved to another node, its status stays as is");
+                true
+            }
         };
         match outcome {
-            _ if moved => {
-                tracing::info!(task_id, "the task moved to another node, its status stays as is");
-            }
+            _ if keep => {}
             Ok(signal) => {
                 tracing::info!(task_id, "task runner completed");
 
