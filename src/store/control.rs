@@ -144,17 +144,7 @@ impl TaskStore {
             .fetch_all(&self.pool)
             .await?
         };
-        rows.iter()
-            .map(|r| {
-                Self::row_to_control_message(r).with_context(|| {
-                    format!(
-                        "parsing control_message row id={:?} session_id={:?}",
-                        r.try_get::<i64, _>("id").ok(),
-                        r.try_get::<String, _>("session_id").ok()
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()
+        Self::rows_to_control_messages(&rows)
     }
 
     /// Search control messages by content (LIKE match, most recent first).
@@ -199,17 +189,7 @@ impl TaskStore {
             .fetch_all(&self.pool)
             .await?
         };
-        rows.iter()
-            .map(|r| {
-                Self::row_to_control_message(r).with_context(|| {
-                    format!(
-                        "parsing control_message row id={:?} session_id={:?}",
-                        r.try_get::<i64, _>("id").ok(),
-                        r.try_get::<String, _>("session_id").ok()
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()
+        Self::rows_to_control_messages(&rows)
     }
 
     /// Get the N most recent assistant message summaries (chronological order).
@@ -234,6 +214,20 @@ impl TaskStore {
             .map(|r| r.try_get::<String, _>("summary"))
             .collect::<Result<Vec<_>, _>>()
             .map_err(Into::into)
+    }
+
+    fn rows_to_control_messages(rows: &[SqliteRow]) -> anyhow::Result<Vec<ControlMessage>> {
+        rows.iter()
+            .map(|r| {
+                Self::row_to_control_message(r).with_context(|| {
+                    format!(
+                        "parsing control_message row id={:?} session_id={:?}",
+                        r.try_get::<i64, _>("id").ok(),
+                        r.try_get::<String, _>("session_id").ok()
+                    )
+                })
+            })
+            .collect()
     }
 
     fn row_to_control_message(row: &SqliteRow) -> Result<ControlMessage, sqlx::Error> {
