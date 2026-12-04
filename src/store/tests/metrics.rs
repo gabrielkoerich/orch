@@ -642,6 +642,56 @@ async fn cost_summary_returns_three_periods() {
 }
 
 #[tokio::test]
+async fn cost_summary_empty_store_returns_zeros() {
+    let store = TaskStore::open_memory().await.unwrap();
+    let summary = store.get_cost_summary().await.unwrap();
+    assert_eq!(summary.periods.len(), 3);
+    for period in &summary.periods {
+        assert_eq!(period.input_tokens, 0);
+        assert_eq!(period.output_tokens, 0);
+        assert!(period.total_cost_usd.abs() < f64::EPSILON);
+        assert_eq!(period.task_count, 0);
+    }
+}
+
+#[tokio::test]
+async fn cost_summary_excludes_25h_old_metric_from_24h_only() {
+    let store = TaskStore::open_memory().await.unwrap();
+    let completed = Utc::now() - TimeDelta::hours(25);
+
+    store
+        .insert_task_metric(&InsertTaskMetric {
+            repo: "",
+            task_id: "old1",
+            agent: "claude",
+            model: Some("sonnet"),
+            complexity: None,
+            outcome: "success",
+            duration_seconds: 10.0,
+            started_at: &completed,
+            completed_at: &completed,
+            attempts: 1,
+            files_changed: 1,
+            error_type: None,
+            input_tokens: Some(1000),
+            output_tokens: Some(500),
+            total_cost_usd: Some(0.0105),
+        })
+        .await
+        .unwrap();
+
+    let summary = store.get_cost_summary().await.unwrap();
+    let counts: Vec<(&str, i64)> = summary
+        .periods
+        .iter()
+        .map(|p| (p.label.as_str(), p.task_count))
+        .collect();
+    assert_eq!(counts, vec![("24h", 0), ("7d", 1), ("30d", 1)]);
+    assert_eq!(summary.periods[1].input_tokens, 1000);
+    assert_eq!(summary.periods[2].output_tokens, 500);
+}
+
+#[tokio::test]
 async fn metrics_summary_by_repo_filters_correctly() {
     let store = TaskStore::open_memory().await.unwrap();
 
