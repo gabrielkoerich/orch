@@ -1,4 +1,4 @@
-base_url = "https://orch.gabrielkoerich.com"
+base_url = "https://orch.works"
 theme = "zola-docs"
 compile_sass = true
 build_search_index = false
