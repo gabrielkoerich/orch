@@ -1,6 +1,8 @@
 use super::{SqlitePool, TaskStore};
 use crate::store::{Command, Reply};
 use sqlx::SqliteConnection;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 /// Key prefixes that stay on this node: metrics and the node's own Raft position
 const LOCAL_PREFIXES: [&str; 2] = ["metrics:", "raft:"];
@@ -110,7 +112,20 @@ pub(crate) async fn replace_replicated(
 }
 
 impl TaskStore {
+    #[cfg(test)]
+    pub fn fail_next_kv_gets(&self, n: u32) {
+        self.fail_kv_gets.store(n, Ordering::SeqCst);
+    }
+
     pub async fn kv_get(&self, key: &str) -> anyhow::Result<Option<String>> {
+        #[cfg(test)]
+        {
+            let n = self.fail_kv_gets.load(Ordering::SeqCst);
+            if n > 0 {
+                self.fail_kv_gets.store(n - 1, Ordering::SeqCst);
+                anyhow::bail!("injected kv get failure");
+            }
+        }
         let result: Option<(String,)> = sqlx::query_as("SELECT value FROM kv WHERE key = ?")
             .bind(key)
             .fetch_optional(&self.pool)
@@ -168,11 +183,24 @@ impl TaskStore {
         self.write(cmd).await
     }
 
+    #[cfg(test)]
+    pub fn fail_next_kv_lists(&self, n: u32) {
+        self.fail_kv_lists.store(n, Ordering::SeqCst);
+    }
+
     /// List all (key, value) pairs where the key starts with `prefix`.
     ///
     /// The prefix is escaped so that literal `%` and `_` characters are treated as
     /// plain text rather than SQLite LIKE wildcards.
     pub async fn kv_list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
+        #[cfg(test)]
+        {
+            let n = self.fail_kv_lists.load(Ordering::SeqCst);
+            if n > 0 {
+                self.fail_kv_lists.store(n - 1, Ordering::SeqCst);
+                anyhow::bail!("injected kv list failure");
+            }
+        }
         // Escape LIKE metacharacters so a prefix containing '%' or '_' (or the chosen
         // escape char '\') is matched literally.
         let escaped = prefix

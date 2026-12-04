@@ -104,6 +104,10 @@ pub struct TaskStore {
     pub(crate) fail_status_writes: Arc<AtomicU32>,
     #[cfg(test)]
     pub(crate) fail_job_state_writes: Arc<AtomicU32>,
+    #[cfg(test)]
+    pub(crate) fail_kv_gets: Arc<AtomicU32>,
+    #[cfg(test)]
+    pub(crate) fail_kv_lists: Arc<AtomicU32>,
 }
 
 impl Debug for TaskStore {
@@ -184,6 +188,10 @@ impl TaskStore {
             fail_status_writes: Arc::new(AtomicU32::new(0)),
             #[cfg(test)]
             fail_job_state_writes: Arc::new(AtomicU32::new(0)),
+            #[cfg(test)]
+            fail_kv_gets: Arc::new(AtomicU32::new(0)),
+            #[cfg(test)]
+            fail_kv_lists: Arc::new(AtomicU32::new(0)),
         }
     }
 
