@@ -348,6 +348,16 @@ When a machine shows `needs upgrade` and will not upgrade itself, the leader sen
 
 orch takes only the binary from the GitHub release, never a third-party build. Before the new binary replaces the running one, orch reads `checksums.txt` from the GitHub release of that version and compares the SHA-256 of the download with the line for this machine. On a mismatch, or when the release lists no checksum for the machine, orch deletes the download and keeps the running version. Nothing runs the download before the check.
 
+A machine that is behind the leader and could upgrade, but has not yet, says why. `orch nodes` on any machine shows it in `STATE`, and the machine logs it once when the reason changes:
+
+| `STATE` | Meaning |
+|---|---|
+| `waits: <machine> does not answer it` | A voter upgrades only when every other voter answers its own check. The leader can reach a machine that this one cannot, for example when a firewall allows the cluster port from one address only |
+| `waits: <machine> upgrades first` | One machine at a time, the lowest node id first |
+| `waits: N sessions run on it` | A task or review session runs on it |
+| `waits: it knows no leader` | It follows the leader's version, and it sees no leader or no version from it |
+| `waits: it retries after a failed upgrade` | See the next paragraph |
+
 A failed upgrade, for example a version that crates.io does not have yet, is retried after 5 minutes, then 10, up to 2 hours. `orch nodes` shows the last error as `upgrade failed: <error>` in `STATE`.
 
 Costs:

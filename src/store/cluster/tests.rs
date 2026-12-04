@@ -908,6 +908,7 @@ async fn probe_never_sends_the_secret_and_rejects_a_peer_without_proof() {
                     needs_upgrade: None,
                     auto_upgrade: false,
                     upgrade_error: None,
+                    upgrade_wait: None,
                     manual: None,
                 })
             }
@@ -1474,6 +1475,12 @@ async fn describe_reports_each_answering_node_and_its_last_upgrade_error() {
     b.node
         .versions()
         .set_upgrade_error(Some("crates.io has no 0.111.0".into()));
+    let waits = WaitReport {
+        kind: "voter_unreachable".into(),
+        node: Some(3),
+        count: None,
+    };
+    b.node.versions().set_upgrade_wait(Some(waits.clone()));
 
     let seen = describe(&a.node).await;
     let peer = seen.iter().find(|m| m.id == 2).unwrap();
@@ -1486,6 +1493,8 @@ async fn describe_reports_each_answering_node_and_its_last_upgrade_error() {
     );
     assert!(!answered.name.is_empty());
     assert_eq!(answered.manual, None);
+    // The peer's own reason reaches the machine that asked
+    assert_eq!(answered.upgrade_wait, Some(waits));
     assert!(seen.iter().find(|m| m.me).unwrap().answered.is_some());
 
     let view = upgrade::View::of(2, b.node.versions(), &describe(&b.node).await).unwrap();

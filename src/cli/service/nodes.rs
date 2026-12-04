@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 use std::iter;
 
@@ -8,7 +8,8 @@ use crate::cli;
 use crate::store::cluster;
 use crate::store::cluster::health::Failure;
 use crate::store::cluster::registry::{self, Entry};
-use crate::store::cluster::{discovery, local};
+use crate::store::cluster::version::WaitReport;
+use crate::store::cluster::{NodeId, discovery, local};
 use crate::store::{Task, TaskStatus};
 
 /// The cluster's members as this machine's service sees them
@@ -40,6 +41,8 @@ pub async fn run() -> anyhow::Result<()> {
         "{:<20} {:<22} {:<8} {:<10} STATE",
         "NODE", "ADDRESS", "ROLE", "VERSION"
     );
+    let names: HashMap<NodeId, String> =
+        members.iter().map(|m| (m.id, name_of(&m.addr).0)).collect();
     for m in members {
         let (name, online) = name_of(&m.addr);
         let role = if m.voter { "voter" } else { "learner" };
@@ -57,6 +60,14 @@ pub async fn run() -> anyhow::Result<()> {
         }
         if !online {
             state.push("offline");
+        }
+        let waits = m
+            .answered
+            .as_ref()
+            .and_then(|a| a.upgrade_wait.as_ref())
+            .map(|w| waits_text(w, &names));
+        if let Some(waits) = &waits {
+            state.push(waits.as_str());
         }
         let failed = m
             .answered
@@ -105,7 +116,33 @@ fn leader_state(members: &[cluster::Member]) -> String {
     }
 }
 
-/// Why a peer does not take the leader's entries, in the words `orch nodes` uses
+/// Why a machine that is behind the leader has not upgraded, with the other machine by name
+fn waits_text(wait: &WaitReport, names: &HashMap<NodeId, String>) -> String {
+    let node = wait.node.map_or_else(
+        || "a machine".to_string(),
+        |id| {
+            names
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| format!("node {id}"))
+        },
+    );
+    let why = match wait.kind.as_str() {
+        "no_leader" => "it knows no leader".into(),
+        "voter_unreachable" => format!("{node} does not answer it"),
+        "behind" => format!("{node} upgrades first"),
+        "backoff" => "it retries after a failed upgrade".into(),
+        "sessions" => match wait.count {
+            Some(1) => "1 session runs on it".into(),
+            Some(n) => format!("{n} sessions run on it"),
+            None => "sessions run on it".into(),
+        },
+        // A reason from a newer orch than this one
+        other => other.replace('_', " "),
+    };
+    format!("waits: {why}")
+}
+
 /// None for a peer that has every entry, so a healthy cluster prints nothing more
 fn behind_text(entries: u64) -> Option<String> {
     match entries {
@@ -115,6 +152,7 @@ fn behind_text(entries: u64) -> Option<String> {
     }
 }
 
+/// Why a peer does not take the leader's entries, in the words `orch nodes` uses
 fn problem_text(failure: &Failure) -> String {
     match failure {
         Failure::Rejects { status } => format!("rejects entries ({status})"),
@@ -296,5 +334,45 @@ mod tests {
         assert_eq!(behind_text(0), None);
         assert_eq!(behind_text(1).as_deref(), Some("1 entry behind"));
         assert_eq!(behind_text(240).as_deref(), Some("240 entries behind"));
+    }
+
+    #[test]
+    fn a_waiting_machine_names_its_reason_and_the_other_machine() {
+        let names: HashMap<NodeId, String> = [(7, "node-c".to_string())].into();
+        let wait = |kind: &str, node, count| WaitReport {
+            kind: kind.into(),
+            node,
+            count,
+        };
+
+        assert_eq!(
+            waits_text(&wait("voter_unreachable", Some(7), None), &names),
+            "waits: node-c does not answer it"
+        );
+        assert_eq!(
+            waits_text(&wait("behind", Some(7), None), &names),
+            "waits: node-c upgrades first"
+        );
+        assert_eq!(
+            waits_text(&wait("sessions", None, Some(1)), &names),
+            "waits: 1 session runs on it"
+        );
+        assert_eq!(
+            waits_text(&wait("sessions", None, Some(3)), &names),
+            "waits: 3 sessions run on it"
+        );
+        assert_eq!(
+            waits_text(&wait("no_leader", None, None), &names),
+            "waits: it knows no leader"
+        );
+        // A node this machine does not list, and a reason from a newer orch
+        assert_eq!(
+            waits_text(&wait("voter_unreachable", Some(9), None), &names),
+            "waits: node 9 does not answer it"
+        );
+        assert_eq!(
+            waits_text(&wait("disk_full", None, None), &names),
+            "waits: disk full"
+        );
     }
 }

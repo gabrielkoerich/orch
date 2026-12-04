@@ -64,6 +64,18 @@ pub fn may_apply(mine: Version, stamp: Option<Version>) -> bool {
     stamp.is_none_or(|v| v <= mine)
 }
 
+/// Why a node that is behind the leader does not upgrade yet, as it travels in `hello`. Plain
+/// fields, so an older node reads a kind it does not know and still parses the answer
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitReport {
+    pub kind: String,
+    /// The node the wait is about, for a voter that does not answer or one that goes first
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+}
+
 /**
  * What one node knows about versions: its own, the newer version an entry or snapshot asked for
  * once the node stopped applying, and the highest version a peer that proved the secret reported.
@@ -77,6 +89,7 @@ pub struct Versions {
     auto_upgrade: bool,
     upgrade_error: Mutex<Option<String>>,
     manual: Mutex<Option<String>>,
+    upgrade_wait: Mutex<Option<WaitReport>>,
 }
 
 impl Versions {
@@ -88,6 +101,7 @@ impl Versions {
             auto_upgrade: false,
             upgrade_error: Mutex::new(None),
             manual: Mutex::new(None),
+            upgrade_wait: Mutex::new(None),
         }
     }
 
@@ -127,6 +141,27 @@ impl Versions {
 
     pub fn set_manual(&self, why: Option<String>) {
         *self.manual.lock().unwrap_or_else(PoisonError::into_inner) = why;
+    }
+
+    /// Why this node is behind the leader and has not upgraded yet, or None
+    pub fn upgrade_wait(&self) -> Option<WaitReport> {
+        self.upgrade_wait
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns true when the kind or the node changed, so the caller logs a reason once. A
+    /// session count that moves up and down is the same reason
+    pub fn set_upgrade_wait(&self, wait: Option<WaitReport>) -> bool {
+        let mut held = self
+            .upgrade_wait
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let reason = |w: &Option<WaitReport>| w.as_ref().map(|w| (w.kind.clone(), w.node));
+        let changed = reason(&held) != reason(&wait);
+        *held = wait;
+        changed
     }
 
     pub fn mine(&self) -> Option<Version> {
