@@ -151,13 +151,15 @@ impl Versions {
             .clone()
     }
 
-    /// Returns true when the reason changed, so the caller logs it once
+    /// Returns true when the kind or the node changed, so the caller logs a reason once. A
+    /// session count that moves up and down is the same reason
     pub fn set_upgrade_wait(&self, wait: Option<WaitReport>) -> bool {
         let mut held = self
             .upgrade_wait
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let changed = *held != wait;
+        let reason = |w: &Option<WaitReport>| w.as_ref().map(|w| (w.kind.clone(), w.node));
+        let changed = reason(&held) != reason(&wait);
         *held = wait;
         changed
     }

@@ -278,10 +278,13 @@ pub(crate) enum Wait {
 
 impl Wait {
     /// What the node tells its peers. None for a node that is current, leads, has the setting
-    /// off or cannot upgrade itself, since `orch nodes` and the leader's notice already say those
-    pub(crate) fn report(&self) -> Option<WaitReport> {
+    /// off or cannot upgrade itself, since `orch nodes` and the leader's notice already say those.
+    /// `behind` is the node's own evidence that a newer version exists. With no leader known the
+    /// check stops before it compares versions, so a current node in an election reports nothing
+    pub(crate) fn report(&self, behind: bool) -> Option<WaitReport> {
         let (kind, node, count) = match self {
             Self::Off | Self::Leader | Self::Current | Self::Unsupported => return None,
+            Self::NoLeader if !behind => return None,
             Self::NoLeader => ("no_leader", None, None),
             Self::VoterUnreachable(id) => ("voter_unreachable", Some(*id), None),
             Self::Behind(id) => ("behind", Some(*id), None),
@@ -379,6 +382,8 @@ impl<H: Host> Upgrader<H> {
             return Step::Waited(Wait::Sessions(sessions));
         }
 
+        // The wait is over, and an install can take minutes
+        versions.set_upgrade_wait(None);
         tracing::info!(from = %view.mine, to = %target, "upgrading orch to the leader's version");
         let done = match self.host.upgrade(target).await {
             Ok(installed) if installed > view.mine => {
@@ -420,6 +425,11 @@ fn retry_delay(failures: u32) -> Duration {
     doubled.min(MAX_RETRY)
 }
 
+/// True when a log entry asked for a newer version or a peer runs one
+pub(crate) fn knows_newer(versions: &Versions, mine: Version) -> bool {
+    versions.needs_upgrade().is_some() || versions.highest_peer().is_some_and(|h| h > mine)
+}
+
 /// Check the peers every minute and upgrade when it is this node's turn
 pub(crate) async fn run(node: Node) {
     let exe = env::current_exe().unwrap_or_default();
@@ -446,14 +456,19 @@ pub(crate) async fn run(node: Node) {
         };
         let wait = match upgrader.step(&view, node.versions(), Instant::now()).await {
             Step::Restarted => return,
-            Step::Waited(why) => why.report(),
+            Step::Waited(why) => why.report(knows_newer(node.versions(), view.mine)),
             Step::Failed => None,
         };
         // Once per reason, since the same wait repeats every check
         if node.versions().set_upgrade_wait(wait.clone())
             && let Some(wait) = wait
         {
-            tracing::info!(kind = %wait.kind, node = ?wait.node, count = ?wait.count, "auto upgrade waits");
+            tracing::info!(
+                kind = %wait.kind,
+                node = wait.node,
+                count = wait.count,
+                "auto upgrade waits"
+            );
         }
     }
 }

@@ -116,7 +116,6 @@ fn leader_state(members: &[cluster::Member]) -> String {
     }
 }
 
-/// Why a peer does not take the leader's entries, in the words `orch nodes` uses
 /// Why a machine that is behind the leader has not upgraded, with the other machine by name
 fn waits_text(wait: &WaitReport, names: &HashMap<NodeId, String>) -> String {
     let node = wait.node.map_or_else(
@@ -153,6 +152,7 @@ fn behind_text(entries: u64) -> Option<String> {
     }
 }
 
+/// Why a peer does not take the leader's entries, in the words `orch nodes` uses
 fn problem_text(failure: &Failure) -> String {
     match failure {
         Failure::Rejects { status } => format!("rejects entries ({status})"),

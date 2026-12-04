@@ -647,34 +647,58 @@ fn the_staging_directory_never_deletes_through_a_symlink() {
 #[test]
 fn a_wait_is_reported_only_when_the_node_is_behind_and_could_upgrade() {
     for quiet in [Wait::Off, Wait::Leader, Wait::Current, Wait::Unsupported] {
-        assert_eq!(quiet.report(), None, "{quiet:?}");
+        assert_eq!(quiet.report(true), None, "{quiet:?}");
     }
 
-    let unreachable = Wait::VoterUnreachable(7).report().unwrap();
+    let unreachable = Wait::VoterUnreachable(7).report(false).unwrap();
     assert_eq!(
         (unreachable.kind.as_str(), unreachable.node),
         ("voter_unreachable", Some(7))
     );
-    let sessions = Wait::Sessions(2).report().unwrap();
+    let sessions = Wait::Sessions(2).report(false).unwrap();
     assert_eq!(
         (sessions.kind.as_str(), sessions.count),
         ("sessions", Some(2))
     );
-    assert_eq!(Wait::NoLeader.report().unwrap().kind, "no_leader");
-    assert_eq!(Wait::Behind(3).report().unwrap().node, Some(3));
-    assert_eq!(Wait::Backoff.report().unwrap().kind, "backoff");
+    assert_eq!(Wait::Behind(3).report(false).unwrap().node, Some(3));
+    assert_eq!(Wait::Backoff.report(false).unwrap().kind, "backoff");
+}
+
+#[test]
+fn a_current_node_with_no_leader_reports_nothing() {
+    // The check stops at "no leader" before it compares versions, as in every election
+    let current = versions(NEW, true);
+    assert!(!knows_newer(&current, NEW));
+    assert_eq!(Wait::NoLeader.report(knows_newer(&current, NEW)), None);
+
+    // A peer on a newer version is this node's own evidence that it is behind
+    let behind = versions(OLD, true);
+    behind.saw_peer(NEW);
+    assert!(knows_newer(&behind, OLD));
+    assert_eq!(
+        Wait::NoLeader
+            .report(knows_newer(&behind, OLD))
+            .unwrap()
+            .kind,
+        "no_leader"
+    );
 }
 
 #[test]
 fn the_wait_reason_changes_once_and_an_unknown_kind_still_parses() {
     let v = versions(OLD, true);
-    let wait = Wait::VoterUnreachable(7).report();
+    let wait = Wait::VoterUnreachable(7).report(true);
 
     assert!(v.set_upgrade_wait(wait.clone()));
     // The same reason at the next check is not a change, so it is logged once
     assert!(!v.set_upgrade_wait(wait.clone()));
     assert_eq!(v.upgrade_wait(), wait);
     assert!(v.set_upgrade_wait(None));
+
+    // A session count that moves is the same reason, and the new count is kept
+    assert!(v.set_upgrade_wait(Wait::Sessions(1).report(true)));
+    assert!(!v.set_upgrade_wait(Wait::Sessions(2).report(true)));
+    assert_eq!(v.upgrade_wait().unwrap().count, Some(2));
 
     // An older node reads a reason it has no name for, and a hello without the field
     let newer: WaitReport = serde_json::from_str(r#"{"kind":"disk_full","extra":1}"#).unwrap();
