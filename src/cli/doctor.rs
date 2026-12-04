@@ -8,6 +8,7 @@ use crate::engine::git::cleanup::{
 };
 use crate::engine::git::git_ops;
 use crate::github::http::GhHttp;
+use crate::store::cluster::{discovery, local};
 use crate::store::{Task, TaskStatus, TaskStore};
 use crate::sys::home;
 use crate::sys::tmux::TmuxManager;
@@ -74,6 +75,52 @@ impl Severity {
     }
 }
 
+/// This machine's node in a cluster. A task another node runs has its tmux session there
+struct Here {
+    name: String,
+    leader: bool,
+}
+
+impl Here {
+    /**
+     * Asks the local service for this node's name and role. Without a service, the Tailscale name
+     * still tells an owned task apart, and an unowned one counts as this node's, as on one machine.
+     * None on one machine, where every session is local
+     **/
+    async fn find() -> Option<Self> {
+        if let Some(endpoint) = local::daemon_endpoint().await
+            && let Ok(members) = local::fetch_nodes(&endpoint).await
+        {
+            let me = members.into_iter().find(|m| m.me)?;
+            let name = me.answered.map(|a| a.name).unwrap_or_default();
+            return (!name.is_empty()).then_some(Self {
+                name,
+                leader: me.leader,
+            });
+        }
+
+        discovery::status().await.ok().map(|t| Self {
+            name: t.me.name,
+            leader: true,
+        })
+    }
+}
+
+/// True when another node runs the task, so a missing local session says nothing about it
+fn runs_elsewhere(store: &TaskStore, here: Option<&Here>, task: &Task) -> bool {
+    if store.runs_elsewhere(task) {
+        return true;
+    }
+
+    let Some(here) = here else {
+        return false;
+    };
+    match task.owner_node.as_deref() {
+        Some(owner) => owner != here.name,
+        None => !here.leader,
+    }
+}
+
 /// Run all diagnostic checks and print findings.
 ///
 /// When called outside a project directory (no `.orch.yml`), runs across all
@@ -131,6 +178,8 @@ async fn run_checks(
     gh: &GhHttp,
     tmux: &TmuxManager,
 ) -> anyhow::Result<()> {
+    let here = Here::find().await;
+    let here = here.as_ref();
     let mut all_findings: Vec<Finding> = Vec::new();
 
     for repo in repos {
@@ -232,7 +281,7 @@ async fn run_checks(
 
             // 6. Stale in_progress tasks (no tmux session)
             for task in &in_progress_tasks {
-                check_stale_in_progress(task, repo, tmux, &mut findings).await;
+                check_stale_in_progress(task, repo, store, here, tmux, &mut findings).await;
             }
 
             // 7. Orphaned worktrees (needs all tasks to match worktree paths to owners)
@@ -240,7 +289,7 @@ async fn run_checks(
 
             // 9. Dead review sessions
             for task in &in_review_tasks {
-                check_dead_review_session(task, repo, tmux, &mut findings).await;
+                check_dead_review_session(task, repo, store, here, tmux, &mut findings).await;
             }
         } else {
             // Fast path: only consider active (non-done) tasks and open PRs via REST.
@@ -270,12 +319,12 @@ async fn run_checks(
             for task in &active_tasks {
                 // Stale in_progress
                 if task.status == TaskStatus::InProgress {
-                    check_stale_in_progress(task, repo, tmux, &mut findings).await;
+                    check_stale_in_progress(task, repo, store, here, tmux, &mut findings).await;
                 }
 
                 // Dead review sessions
                 if task.status == TaskStatus::InReview {
-                    check_dead_review_session(task, repo, tmux, &mut findings).await;
+                    check_dead_review_session(task, repo, store, here, tmux, &mut findings).await;
                 }
 
                 // PR merged check for tasks that have a PR recorded — make one REST call per active task (few)
@@ -397,7 +446,7 @@ async fn run_checks(
                 errors,
                 warnings,
             );
-            apply_fixes(&findings, store, repo, &backend, gh, dry_run).await?;
+            apply_fixes(&findings, store, here, repo, &backend, gh, dry_run).await?;
         }
 
         all_findings.extend(findings);
@@ -750,9 +799,15 @@ fn check_label_mismatch(
 async fn check_stale_in_progress(
     task: &Task,
     repo: &str,
+    store: &TaskStore,
+    here: Option<&Here>,
     tmux: &TmuxManager,
     findings: &mut Vec<Finding>,
 ) {
+    if runs_elsewhere(store, here, task) {
+        return;
+    }
+
     let task_id_str = match &task.external_id {
         Some(id) => id.clone(),
         None => format!("internal:{}", task.id),
@@ -889,9 +944,15 @@ fn check_pr_merged_not_done(
 async fn check_dead_review_session(
     task: &Task,
     repo: &str,
+    store: &TaskStore,
+    here: Option<&Here>,
     tmux: &TmuxManager,
     findings: &mut Vec<Finding>,
 ) {
+    if runs_elsewhere(store, here, task) {
+        return;
+    }
+
     let task_id_str = match &task.external_id {
         Some(id) => id.clone(),
         None => format!("internal:{}", task.id),
@@ -940,6 +1001,7 @@ async fn worktree_has_work(wt: &Path, branch: &str) -> bool {
 async fn apply_fixes(
     findings: &[Finding],
     store: &Arc<TaskStore>,
+    here: Option<&Here>,
     repo: &str,
     backend: &Arc<dyn ExternalBackend>,
     gh: &GhHttp,
@@ -1062,6 +1124,11 @@ async fn apply_fixes(
                 }
             }
             FixAction::ResetToRouted { store_id } => {
+                if runs_elsewhere(store, here, &store.get(*store_id).await?) {
+                    skipped += 1;
+                    continue;
+                }
+
                 if dry_run {
                     println!(
                         "  {}would reset #{} to 'routed' (re-dispatch on next tick)",
@@ -1221,6 +1288,11 @@ async fn apply_fixes(
                 fixed += 1;
             }
             FixAction::ResetDeadReview { store_id } => {
+                if runs_elsewhere(store, here, &store.get(*store_id).await?) {
+                    skipped += 1;
+                    continue;
+                }
+
                 if dry_run {
                     println!("  {}would set #{} needs_review", prefix, f.task_id);
                     fixed += 1;
@@ -1525,7 +1597,7 @@ mod done_is_terminal_tests {
 
         let backend: Arc<dyn ExternalBackend> = Arc::new(NoopBackend);
         let gh = GhHttp::new().unwrap();
-        apply_fixes(&findings, &store, "owner/repo", &backend, &gh, false)
+        apply_fixes(&findings, &store, None, "owner/repo", &backend, &gh, false)
             .await
             .unwrap();
 
@@ -1603,10 +1675,134 @@ mod done_is_terminal_tests {
         }];
         let backend: Arc<dyn ExternalBackend> = Arc::new(NoopBackend);
         let gh = GhHttp::new().unwrap();
-        apply_fixes(&findings, &store, "owner/repo", &backend, &gh, false)
+        apply_fixes(&findings, &store, None, "owner/repo", &backend, &gh, false)
             .await
             .unwrap();
 
         assert_eq!(store.get(store_id).await.unwrap().status, TaskStatus::Done);
+    }
+
+    async fn task_owned_by(store: &TaskStore, status: TaskStatus, owner: &str) -> Task {
+        let store_id = store
+            .create(&NewTask {
+                repo: "owner/repo".to_string(),
+                origin: "internal".to_string(),
+                title: format!("{} task", status.as_str()),
+                ..NewTask::default()
+            })
+            .await
+            .unwrap();
+        store.update_status(store_id, status).await.unwrap();
+        store
+            .set_fields(store_id, &[("owner_node", serde_json::json!(owner))])
+            .await
+            .unwrap();
+        store.get(store_id).await.unwrap()
+    }
+
+    fn here(name: &str, leader: bool) -> Here {
+        Here {
+            name: name.to_string(),
+            leader,
+        }
+    }
+
+    /// Another node runs the task, so its session is there and no reset is filed here (#4294)
+    #[tokio::test]
+    async fn no_reset_for_a_task_another_node_runs() {
+        let store = TaskStore::open_memory().await.unwrap();
+        let tmux = TmuxManager::new();
+        let me = here("a", true);
+        let mut findings = Vec::new();
+
+        let running = task_owned_by(&store, TaskStatus::InProgress, "b").await;
+        check_stale_in_progress(
+            &running,
+            "owner/repo",
+            &store,
+            Some(&me),
+            &tmux,
+            &mut findings,
+        )
+        .await;
+        let reviewing = task_owned_by(&store, TaskStatus::InReview, "b").await;
+        check_dead_review_session(
+            &reviewing,
+            "owner/repo",
+            &store,
+            Some(&me),
+            &tmux,
+            &mut findings,
+        )
+        .await;
+
+        assert!(
+            findings.is_empty(),
+            "no finding for a task another node runs: {:?}",
+            findings.iter().map(|f| &f.message).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unowned_task_runs_on_the_leader() {
+        let store = TaskStore::open_memory().await.unwrap();
+        let task = task_owned_by(&store, TaskStatus::InProgress, "b").await;
+        store
+            .set_fields(task.id, &[("owner_node", serde_json::Value::Null)])
+            .await
+            .unwrap();
+        let task = store.get(task.id).await.unwrap();
+        assert_eq!(task.owner_node, None);
+        assert!(!runs_elsewhere(&store, Some(&here("a", true)), &task));
+        assert!(runs_elsewhere(&store, Some(&here("a", false)), &task));
+        assert!(!runs_elsewhere(&store, None, &task));
+    }
+
+    /// A finding from before the task moved to another node must not reset it
+    #[tokio::test]
+    async fn fix_skips_a_reset_for_a_task_another_node_runs() {
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let running = task_owned_by(&store, TaskStatus::InProgress, "b").await;
+        let reviewing = task_owned_by(&store, TaskStatus::InReview, "b").await;
+        let findings = vec![
+            Finding {
+                severity: Severity::Error,
+                task_id: task_label(&running),
+                message: "no session".to_string(),
+                fix: FixAction::ResetToRouted {
+                    store_id: running.id,
+                },
+            },
+            Finding {
+                severity: Severity::Error,
+                task_id: task_label(&reviewing),
+                message: "no review session".to_string(),
+                fix: FixAction::ResetDeadReview {
+                    store_id: reviewing.id,
+                },
+            },
+        ];
+        let backend: Arc<dyn ExternalBackend> = Arc::new(NoopBackend);
+        let gh = GhHttp::new().unwrap();
+        apply_fixes(
+            &findings,
+            &store,
+            Some(&here("a", true)),
+            "owner/repo",
+            &backend,
+            &gh,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            store.get(running.id).await.unwrap().status,
+            TaskStatus::InProgress
+        );
+        assert_eq!(
+            store.get(reviewing.id).await.unwrap().status,
+            TaskStatus::InReview
+        );
     }
 }
