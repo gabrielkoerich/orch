@@ -118,32 +118,18 @@ impl TaskStore {
         limit: i64,
     ) -> anyhow::Result<Vec<ControlMessage>> {
         // Subquery: get the N most recent, then re-sort chronologically
-        let rows = if let Some(ts) = since {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SELECT {CONTROL_MESSAGE_COLS} FROM (
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONTROL_MESSAGE_COLS} FROM (
                 SELECT {CONTROL_MESSAGE_COLS} FROM control_messages
-                WHERE session_id = ? AND created_at >= ?
-                ORDER BY created_at DESC, id DESC LIMIT ?
+                WHERE session_id = ?1 AND (?2 IS NULL OR created_at >= ?2)
+                ORDER BY created_at DESC, id DESC LIMIT ?3
             ) ORDER BY created_at ASC, id ASC"
-            )))
-            .bind(session_id)
-            .bind(ts)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SELECT {CONTROL_MESSAGE_COLS} FROM (
-                SELECT {CONTROL_MESSAGE_COLS} FROM control_messages
-                WHERE session_id = ?
-                ORDER BY created_at DESC, id DESC LIMIT ?
-            ) ORDER BY created_at ASC, id ASC"
-            )))
-            .bind(session_id)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?
-        };
+        )))
+        .bind(session_id)
+        .bind(since)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
         Self::rows_to_control_messages(&rows)
     }
 
@@ -165,30 +151,17 @@ impl TaskStore {
             .replace('%', "\\%")
             .replace('_', "\\_");
         let pattern = format!("%{escaped}%");
-        let rows = if let Some(ts) = since {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SELECT {CONTROL_MESSAGE_COLS} FROM control_messages \
-                 WHERE session_id = ? AND content LIKE ? ESCAPE '\\' AND created_at >= ? \
-                 ORDER BY created_at DESC LIMIT ?"
-            )))
-            .bind(session_id)
-            .bind(&pattern)
-            .bind(ts)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SELECT {CONTROL_MESSAGE_COLS} FROM control_messages \
-                 WHERE session_id = ? AND content LIKE ? ESCAPE '\\' \
-                 ORDER BY created_at DESC LIMIT ?"
-            )))
-            .bind(session_id)
-            .bind(&pattern)
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?
-        };
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONTROL_MESSAGE_COLS} FROM control_messages \
+             WHERE session_id = ?1 AND content LIKE ?2 ESCAPE '\\' AND (?3 IS NULL OR created_at >= ?3) \
+             ORDER BY created_at DESC LIMIT ?4"
+        )))
+        .bind(session_id)
+        .bind(&pattern)
+        .bind(since)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
         Self::rows_to_control_messages(&rows)
     }
 
