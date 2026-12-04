@@ -24,6 +24,7 @@ use crate::engine::tasks::TaskManager;
 use crate::engine::tasks::events::TaskEvent;
 use crate::github::http::{GhHttp, rate_limit_metrics};
 use crate::store::TaskStore;
+use crate::sys::cmd;
 use crate::sys::tmux::TmuxManager;
 use async_trait::async_trait;
 use tokio::sync::broadcast;
@@ -271,8 +272,10 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                 Err(e) => {
                     let elapsed = start.elapsed().as_secs();
                     let escalation = config.startup_failure_escalation_secs;
-                    // Escalates once like a project that will not start, then keeps retrying
-                    if escalation > 0 && !escalated && elapsed >= escalation {
+                    // Escalates once like a project that will not start, then keeps retrying. A missing
+                    // program stays missing in this process's PATH, so that escalates on the first failure
+                    let due = cmd::is_spawn_failure(&e) || elapsed >= escalation;
+                    if escalation > 0 && !escalated && due {
                         escalated = true;
                         tracing::error!(
                             elapsed_secs = elapsed,

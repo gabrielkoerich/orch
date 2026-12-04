@@ -27,7 +27,7 @@ All runtime configuration lives in `~/.orch/config.yml` (`ORCH_HOME`), unless ov
 | `engine` | `silence_cooldown` | Seconds a model detected as silent stays in cooldown | `3600` |
 | `engine` | `graceful_shutdown_timeout` | Seconds to wait for in-flight tasks on SIGTERM | `600` |
 | `engine` | `upgrade_check_interval` | How often to check for new orch versions and notify channels (seconds). Upgrading is operator-only — the service never runs `brew` itself | `3600` |
-| `engine` | `startup_failure_escalation_secs` | Seconds of continuous startup failure before escalating to ERROR log + push notification (0 disables) | `3600` |
+| `engine` | `startup_failure_escalation_secs` | Seconds of continuous startup failure before escalating to ERROR log + push notification (0 disables). A program that cannot start, such as `tailscale` missing from `PATH`, escalates on the first failure | `3600` |
 | `workflow` | `auto_close` | Auto-close GitHub issues when tasks are `done` | `true` |
 | `workflow` | `enable_review_agent` | Run a [review agent](@/docs/review-agent.md) after task completion | `true` |
 | `workflow` | `max_attempts` | Max attempts before marking task as blocked | `5` |

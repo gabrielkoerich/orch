@@ -66,9 +66,9 @@ export PATH="$HOME/.local/bin:$PATH"
 
 Orch sources this file before launching agents, so any tool on your PATH will be available to agents when the runner is configured to inherit the shell environment.
 
-**Option 2: Default fallback**
+**Option 2: Well-known directories**
 
-If `~/.path` doesn't exist, orch automatically prepends these well-known directories (only when they exist on disk):
+After `~/.path`, or without it, orch prepends each of these directories that exists on disk and is not on `PATH` yet:
 
 - `/opt/homebrew/bin`
 - `/opt/homebrew/sbin`

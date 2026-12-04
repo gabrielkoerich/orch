@@ -30,7 +30,7 @@ const MAX_ROTATED_SERVICE_LOGS: usize = 3;
 /// Ensure common tool directories are on PATH.
 ///
 /// Sources `$HOME/.path` if it exists (user-managed PATH exports), then adds
-/// well-known directories as a fallback. This is needed because launchd services
+/// the well-known directories that are still missing. This is needed because launchd services
 /// inherit a minimal PATH that excludes Homebrew, Cargo, npm globals, etc.
 fn ensure_path() {
     let home = env::var("HOME").unwrap_or_default();
@@ -70,11 +70,10 @@ fn ensure_path() {
         if path != current {
             // SAFETY: main calls this before it builds the tokio runtime, so the process has one thread
             unsafe { env::set_var("PATH", &path) };
-            return;
         }
     }
 
-    // Fallback: add well-known directories if ~/.path doesn't exist.
+    // Also add each well-known directory ~/.path left out, a service may need a tool from any of them
     let extra = [
         "/opt/homebrew/bin",
         "/opt/homebrew/sbin",

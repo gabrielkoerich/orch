@@ -4,6 +4,7 @@
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
+use std::{error, fmt, io};
 
 use tokio::process;
 
@@ -11,6 +12,27 @@ use std::future::Future;
 use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Output;
+
+/// A program that could not start, usually because it is not on `PATH`. It stays in the error chain
+/// so a caller can tell a missing binary from a failure of the program itself
+#[derive(Debug)]
+pub struct SpawnError {
+    pub program: String,
+    pub source: io::Error,
+}
+
+impl fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "failed to execute `{}`: {}", self.program, self.source)
+    }
+}
+
+impl error::Error for SpawnError {}
+
+/// True when a program in the error chain could not start
+pub fn is_spawn_failure(err: &anyhow::Error) -> bool {
+    err.chain().any(<dyn error::Error>::is::<SpawnError>)
+}
 
 /// Extension trait that maps spawn errors to include the program path.
 pub trait CommandErrorContext {
@@ -21,9 +43,13 @@ pub trait CommandErrorContext {
 impl CommandErrorContext for process::Command {
     async fn output_with_context(&mut self) -> anyhow::Result<Output> {
         let prog = program_name(self.as_std());
-        self.output()
-            .await
-            .map_err(|e| anyhow::anyhow!("failed to execute `{prog}`: {e}"))
+        self.output().await.map_err(|source| {
+            SpawnError {
+                program: prog,
+                source,
+            }
+            .into()
+        })
     }
 }
 
@@ -36,14 +62,24 @@ pub trait SyncCommandErrorContext {
 impl SyncCommandErrorContext for Command {
     fn output_with_context(&mut self) -> anyhow::Result<Output> {
         let prog = program_name(self);
-        self.output()
-            .map_err(|e| anyhow::anyhow!("failed to execute `{prog}`: {e}"))
+        self.output().map_err(|source| {
+            SpawnError {
+                program: prog,
+                source,
+            }
+            .into()
+        })
     }
 
     fn status_with_context(&mut self) -> anyhow::Result<ExitStatus> {
         let prog = program_name(self);
-        self.status()
-            .map_err(|e| anyhow::anyhow!("failed to execute `{prog}`: {e}"))
+        self.status().map_err(|source| {
+            SpawnError {
+                program: prog,
+                source,
+            }
+            .into()
+        })
     }
 }
 
@@ -73,4 +109,29 @@ fn program_name(cmd: &Command) -> String {
     let prog: &OsStr = cmd.get_program();
     let path = PathBuf::from(prog);
     path.display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_missing_program_names_itself_and_is_a_spawn_failure() {
+        let err = process::Command::new("orch-no-such-program-4292")
+            .output_with_context()
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("failed to execute `orch-no-such-program-4292`: "),
+            "{err:#}"
+        );
+        assert!(is_spawn_failure(&err));
+        assert!(is_spawn_failure(&err.context("starting the cluster")));
+    }
+
+    #[test]
+    fn other_errors_are_not_spawn_failures() {
+        let err = anyhow::Error::new(io::Error::from(io::ErrorKind::NotFound));
+        assert!(!is_spawn_failure(&err));
+    }
 }
