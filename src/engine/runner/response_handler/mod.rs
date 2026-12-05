@@ -1449,23 +1449,13 @@ fn is_retryable_blocked_reason(reason: &str) -> bool {
 }
 
 /// Apply tracing and store writes that depend on the final status decision.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the decision and its context arrive as separate values"
-)]
 async fn apply_post_decision_effects(
     ctx: &StoreCtx<'_>,
     final_status: &str,
-    resp_status: &str,
+    input: &DecisionInput<'_>,
     push_state: &PushFailureState,
     is_no_code_reroute: bool,
-    has_pr: bool,
-    has_pushed: bool,
-    is_pr_base_invalid: bool,
-    has_delegations: bool,
     is_external: bool,
-    no_code_reroutes: u64,
-    max_reroutes: u32,
     agent_name: &str,
 ) {
     if push_state.is_workflow_scope_failure {
@@ -1537,15 +1527,15 @@ async fn apply_post_decision_effects(
                 "agent done but push failed ({push_failures}/3) — rerouting to different agent"
             );
         }
-    } else if resp_status == "done" && !has_pr && has_delegations {
+    } else if input.agent_status == "done" && !input.has_pr && input.has_delegations {
         tracing::info!(
             task_id = ctx.task_id,
             "agent reported done with delegations but no PR — setting blocked"
         );
-    } else if (resp_status == "done" || resp_status == "completed")
-        && !has_pr
-        && has_pushed
-        && is_pr_base_invalid
+    } else if (input.agent_status == "done" || input.agent_status == "completed")
+        && !input.has_pr
+        && input.has_pushed
+        && input.is_pr_base_invalid
     {
         tracing::error!(
             task_id = ctx.task_id,
@@ -1559,7 +1549,7 @@ async fn apply_post_decision_effects(
             ),
         )])
         .await;
-    } else if resp_status == "done" && !has_pr && has_pushed {
+    } else if input.agent_status == "done" && !input.has_pr && input.has_pushed {
         // Push succeeded but PR creation failed after retries.
         tracing::warn!(
             task_id = ctx.task_id,
@@ -1592,6 +1582,8 @@ async fn apply_post_decision_effects(
                     "agent {agent_name} completed without code changes twice — same-agent loop detected, blocking for human review"
                 )
             } else {
+                let no_code_reroutes = input.no_code_reroutes;
+                let max_reroutes = input.max_reroutes;
                 tracing::error!(
                     task_id = ctx.task_id,
                     no_code_reroutes,
@@ -1626,14 +1618,14 @@ async fn apply_post_decision_effects(
             ("model", serde_json::json!(null)),
         ])
         .await;
-    } else if resp_status == "done" && !has_pr && is_external {
+    } else if input.agent_status == "done" && !input.has_pr && is_external {
         // External task with non-code labels (e.g. documentation, research) —
         // allowed to be marked done without a PR.
         tracing::info!(
             task_id = ctx.task_id,
             "external task with non-code labels reported done — marking done without PR"
         );
-    } else if resp_status == "done" && !has_pr {
+    } else if input.agent_status == "done" && !input.has_pr {
         tracing::info!(
             task_id = ctx.task_id,
             "internal task reported done with no PR — marking done"
@@ -1828,7 +1820,7 @@ pub async fn handle_success(
 
     // ── Pure status decision ─────────────────────────────────────────────────
 
-    let final_status_owned = classify_final_status(&DecisionInput {
+    let decision_input = DecisionInput {
         agent_status: &resp.status,
         is_workflow_scope_failure: push_state.is_workflow_scope_failure,
         is_large_file_failure: push_state.is_large_file_failure,
@@ -1847,7 +1839,8 @@ pub async fn handle_success(
         is_completed_status: resp.status == "completed",
         is_retryable_blocked,
         is_superseded_conflict: superseded_pr.is_some(),
-    });
+    };
+    let final_status_owned = classify_final_status(&decision_input);
     let final_status = final_status_owned.as_str();
 
     // ── Post-decision side effects (tracing + store updates) ─────────────────
@@ -1855,16 +1848,10 @@ pub async fn handle_success(
     apply_post_decision_effects(
         &ctx,
         final_status,
-        &resp.status,
+        &decision_input,
         &push_state,
         is_no_code_reroute,
-        git.has_pr,
-        git.has_pushed,
-        git.pr_base_invalid,
-        has_delegations,
         is_external,
-        no_code_reroutes,
-        max_reroutes,
         agent_name,
     )
     .await;
