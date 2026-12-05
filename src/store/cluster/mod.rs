@@ -38,6 +38,7 @@ use openraft::storage::Adaptor;
 use openraft::{BasicNode, SnapshotPolicy};
 
 use crate::config as crate_config;
+use crate::github::{app, token};
 use crate::store::TaskStore;
 use futures::future::join_all;
 
@@ -76,10 +77,13 @@ pub async fn start(store: &TaskStore, raft_db: &Path) -> anyhow::Result<Node> {
         .ok_or_else(|| anyhow::anyhow!("no cluster.secret in the config"))?;
     let tailnet = discovery::status().await?;
     let plan = config::plan(&cfg, &tailnet)?;
+    // Only the leader calls GitHub, so a voter with no token must not become one
+    let held = plan.elect && !github_login().await;
+    let elect = plan.elect && !held;
     tracing::info!(
         name = %plan.name,
         addr = %plan.addr,
-        elect = plan.elect,
+        elect,
         learner = plan.learner,
         "starting cluster node"
     );
@@ -91,18 +95,57 @@ pub async fn start(store: &TaskStore, raft_db: &Path) -> anyhow::Result<Node> {
             id: plan.id,
             addr: plan.addr.clone(),
             secret: cfg.secret.clone(),
-            voters: plan.voters.clone(),
-            elect: plan.elect,
+            // A held node starts like a witness, which waits for the leader and never initializes
+            voters: if held {
+                BTreeMap::new()
+            } else {
+                plan.voters.clone()
+            },
+            elect,
             version: Version::current(),
             auto_upgrade: cfg.auto_upgrade,
         },
     )
     .await?;
+    if held {
+        tracing::warn!(
+            "this machine has no GitHub auth token, so it acts as a witness and never leads. Log in with `gh auth login` or set gh.auth.token"
+        );
+        node.versions.hold_for_login();
+        tokio::spawn(wait_for_login(node.clone()));
+    }
     if plan.learner {
         tokio::spawn(join_loop(node.clone(), plan, cfg));
     }
 
     Ok(node)
+}
+
+/// A GitHub auth token from the usual places, or the GitHub App. Makes no call to GitHub, so a
+/// rejected token or an outage never turns a machine into a witness
+async fn github_login() -> bool {
+    app::configured() || matches!(token::shared().get_token().await, Ok(Some(_)))
+}
+
+/// End the hold: the node stands for election and stops reporting itself as a witness
+fn release(node: &Node) {
+    node.versions.login_found();
+    node.raft.runtime_config().elect(true);
+}
+
+/// Let a held node lead once a token is there, with no restart. One way only: a node that may
+/// lead keeps that until it restarts, so a token lookup that fails once does not move the lead
+async fn wait_for_login(node: Node) {
+    let mut ticker = time::interval(LOGIN_CHECK_EVERY);
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        if github_login().await {
+            release(&node);
+            tracing::info!("found a GitHub auth token, this machine may lead now");
+            return;
+        }
+    }
 }
 
 async fn join_loop(node: Node, plan: config::Plan, cfg: config::ClusterConfig) {
@@ -196,6 +239,9 @@ pub struct Answered {
     /// Why the node is behind the leader and has not upgraded yet
     #[serde(default)]
     pub upgrade_wait: Option<WaitReport>,
+    /// The node is set up to lead and acts as a witness, since it has no GitHub auth token
+    #[serde(default)]
+    pub no_github_login: bool,
 }
 
 /// The members with the version each one reports. Peers are asked over `hello`, which proves the secret
@@ -222,6 +268,7 @@ pub async fn describe(node: &Node) -> Vec<Member> {
                 auto_upgrade: hello.auto_upgrade,
                 upgrade_error: hello.upgrade_error.clone(),
                 upgrade_wait: hello.upgrade_wait.clone(),
+                no_github_login: hello.no_github_login,
                 name: hello.name.clone(),
                 manual: hello.manual.clone(),
             });
@@ -258,6 +305,7 @@ pub fn members(node: &Node) -> Vec<Member> {
                     auto_upgrade: node.versions.auto_upgrade(),
                     upgrade_error: node.versions.upgrade_error(),
                     upgrade_wait: node.versions.upgrade_wait(),
+                    no_github_login: node.versions.no_github_login(),
                     name: node.name.to_string(),
                     manual: node.versions.manual(),
                 }),
@@ -283,6 +331,9 @@ pub const SINGLE_NODE_ID: NodeId = 1;
 
 /// How long a leader waits for the majority before it gives up on a GitHub write
 pub const MAJORITY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often a node held as a witness looks for a GitHub auth token
+const LOGIN_CHECK_EVERY: Duration = Duration::from_secs(120);
 
 /// openraft has one number for the heartbeat and for the time a send of entries may take. At
 /// 250 ms, half of the sends to a node 170 ms away timed out
@@ -446,6 +497,11 @@ impl Node {
         let m = self.raft.metrics();
         let m = m.borrow();
         m.current_leader == Some(m.id)
+    }
+
+    /// True while this node acts as a witness only because it has no GitHub auth token
+    pub fn no_github_login(&self) -> bool {
+        self.versions.no_github_login()
     }
 
     /// The version this node stamps on its writes. None on a single node
@@ -617,6 +673,7 @@ pub async fn start_node_with(
         auto_upgrade: cfg.auto_upgrade,
         upgrade_error: None,
         upgrade_wait: None,
+        no_github_login: false,
         manual: None,
     };
     let app = network::router(

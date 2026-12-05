@@ -909,6 +909,7 @@ async fn probe_never_sends_the_secret_and_rejects_a_peer_without_proof() {
                     auto_upgrade: false,
                     upgrade_error: None,
                     upgrade_wait: None,
+                    no_github_login: false,
                     manual: None,
                 })
             }
@@ -1769,4 +1770,71 @@ fn entries_behind_counts_from_the_last_confirmed_index() {
     assert_eq!(entries_behind(None, None), None);
     // A stale metric must not underflow
     assert_eq!(entries_behind(Some(5), Some(9)), Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_voter_with_no_github_token_never_leads_until_it_has_one() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (voters, mut listeners) = voters(3).await;
+    let mut members = BTreeMap::new();
+    for id in 1..=3 {
+        // Node 2 is set up to lead and held for its missing token, node 3 is a configured witness
+        let m = start_member(
+            dirs[usize::try_from(id - 1).unwrap()].path(),
+            id,
+            &voters,
+            "s3cret",
+            id == 1,
+            listeners.remove(&id).unwrap(),
+        )
+        .await;
+        members.insert(id, m);
+    }
+    members[&2].node.versions().hold_for_login();
+    assert_eq!(leader_of(&members).await, 1);
+
+    // Its peers hear the reason, and that it is a witness for now
+    let seen = describe(&members[&1].node).await;
+    let held = seen.iter().find(|m| m.id == 2).unwrap().answered.clone();
+    assert!(held.unwrap().no_github_login);
+    let plain = seen.iter().find(|m| m.id == 3).unwrap().answered.clone();
+    assert!(!plain.unwrap().no_github_login);
+    assert!(members[&2].node.no_github_login());
+
+    // With the only leader gone, the held node has a majority with the witness and still waits
+    members.remove(&1).unwrap().node.stop().await;
+    time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !members[&2].node.is_leader(),
+        "a node with no token took the lead"
+    );
+    assert!(!members[&3].node.is_leader());
+
+    release(&members[&2].node);
+    assert_eq!(leader_of(&members).await, 2);
+    assert!(!members[&2].node.no_github_login());
+    let seen = describe(&members[&3].node).await;
+    let freed = seen.iter().find(|m| m.id == 2).unwrap().answered.clone();
+    assert!(!freed.unwrap().no_github_login);
+    for (_, m) in members {
+        m.node.stop().await;
+    }
+}
+
+#[test]
+fn a_node_reports_itself_as_a_witness_while_it_is_held() {
+    let v = Versions::new(Some(NEW));
+    // Without a hold the config decides
+    assert!(!v.reports_witness(false));
+    assert!(v.reports_witness(true));
+    assert!(!v.no_github_login());
+
+    v.hold_for_login();
+    assert!(v.reports_witness(false));
+    assert!(v.no_github_login());
+
+    // It started as a witness for the hold, and is none once the token is there
+    v.login_found();
+    assert!(!v.reports_witness(true));
+    assert!(!v.no_github_login());
 }
