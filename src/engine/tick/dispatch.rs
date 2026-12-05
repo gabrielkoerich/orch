@@ -10,7 +10,9 @@ use crate::config;
 use crate::cooldown::{is_agent_in_cooldown, is_model_in_cooldown};
 use crate::engine;
 use crate::engine::router::config as router_config;
-use crate::engine::router::{RouteResult, RouteResultError, Router, get_route_result};
+use crate::engine::router::{
+    RouteResult, RouteResultError, Router, RouterConfig, get_route_result,
+};
 use crate::engine::runner::{NoProjectDir, TaskRunner, WeightSignal};
 use crate::engine::tasks;
 use crate::engine::tasks::dependencies;
@@ -248,6 +250,16 @@ async fn dispatch_tasks_for_repo(
             }
         };
 
+        // An empty model starts the CLI with no `--model` flag. If this agent has a
+        // pool, send the task back to routing so the next pass picks one (#4314)
+        if let Some(route) = route_result.as_ref() {
+            let missing_model = route.model.as_deref().is_none_or(str::is_empty);
+            if missing_model && RouterConfig::from_config().agent_has_model_pool(&route.agent) {
+                reset_empty_model_route_to_new(task_manager, &task.id, route).await;
+                continue;
+            }
+        }
+
         // A cooldown after routing would burn a run (#3599). An unpinned task goes
         // back to New so the next route pass picks a live agent (#4203), a label pin waits
         if let Some(route) = route_result.as_ref() {
@@ -284,8 +296,8 @@ async fn dispatch_tasks_for_repo(
                 assign_elsewhere(task_manager, &task.id, &a).await;
                 continue; // dispatch_guard drops here, removing the key
             }
-            Placement::Waiting => {
-                assign::note_waiting(store, repo, &task_id).await;
+            Placement::Waiting(reason) => {
+                assign::note_wait(store, repo, &task_id, &reason).await;
                 continue; // dispatch_guard drops here, removing the key
             }
         };
@@ -687,11 +699,40 @@ async fn reset_cooled_route_to_new(
     task_id: &ExternalId,
     route: &RouteResult,
 ) {
+    reset_route_to_new(
+        task_manager,
+        task_id,
+        route,
+        "routed agent/model entered cooldown after routing — resetting to new for re-route",
+    )
+    .await;
+}
+
+async fn reset_empty_model_route_to_new(
+    task_manager: &TaskManager,
+    task_id: &ExternalId,
+    route: &RouteResult,
+) {
+    reset_route_to_new(
+        task_manager,
+        task_id,
+        route,
+        "routed task has no model — resetting to new for re-routing",
+    )
+    .await;
+}
+
+async fn reset_route_to_new(
+    task_manager: &TaskManager,
+    task_id: &ExternalId,
+    route: &RouteResult,
+    message: &str,
+) {
     tracing::info!(
         task_id = %task_id.0,
         agent = %route.agent,
         model = route.model.as_deref().unwrap_or(""),
-        "routed agent/model entered cooldown after routing — resetting to new for re-route"
+        "{message}"
     );
     if let Err(e) = task_manager
         .update_task_status_and_result(
@@ -709,7 +750,7 @@ async fn reset_cooled_route_to_new(
         tracing::error!(
             task_id = %task_id.0,
             error = %e,
-            "failed to reset cooled route to new"
+            "failed to reset route to new"
         );
     }
 }

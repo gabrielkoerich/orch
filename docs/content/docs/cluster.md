@@ -171,7 +171,7 @@ The web UI has the same view on its Nodes page: each machine's name, role, state
 
 The leader decides which machine runs each task and each review. Every machine runs its own share.
 
-Each machine writes an entry to the node registry in the replicated state: its node name, the projects in its config, the agent CLIs its config lists and finds on `PATH`, `engine.max_parallel` and its version. It writes the entry on start, after a config reload and every 30 seconds. An entry older than 90 seconds marks the machine offline. The entry stays, so its projects stay known.
+Each machine writes an entry to the node registry in the replicated state: its node name, the projects in its config, the agent CLIs its config lists and finds on `PATH`, `engine.max_parallel` and its version. It writes the entry on start, after a config reload and every 30 seconds on its own timer, so a slow tick does not age it. An entry older than 90 seconds marks another machine offline. This machine treats itself as online while it runs. The entry stays, so its projects stay known. A machine that cannot write during a lost majority keeps its last entry, and its peers judge it by that age.
 
 When the leader dispatches a routed task, it picks a machine that:
 
@@ -184,7 +184,7 @@ The machine with the most free slots wins, then the leader itself, then the lowe
 
 Each machine checks the replicated state on every tick for runs assigned to it that it does not run yet, and starts them in tmux through the same runner as on one machine. It reports the result through Raft like any other write. A machine that already started a run from one term rejects an assignment from an older term: it moves the task back to `routed` (or `needs_review`) and the current leader assigns it again. Any status change clears the owner.
 
-The router only offers agents that an online machine with the project has. When no machine with the project is online, routing goes on, and the task stays `routed` with `waiting for a node with <owner/repo>` in its last error. It burns no attempt, and the next tick tries again. A review with no machine to run it stays in `needs_review`.
+The router only offers agents that an online machine with the project has. When no machine with the project is online, routing goes on, and the task stays `routed` with `waiting for a node with <owner/repo>` in its last error. When every machine that hosts it is full, the last error is `waiting for a free slot on <node>`. It burns no attempt, and the next tick tries again. A review with no machine to run it stays in `needs_review`.
 
 A task with no owner runs on the leader.
 
@@ -202,7 +202,7 @@ Leader work that needs a checkout goes to a machine that hosts the project, the 
 | Local `shipcheck run` | A review whose PR head has no CI run yet |
 | `bash` jobs | The job scheduler |
 
-The leader writes the request to the replicated state, the machine runs it in its checkout, writes the result back, and the leader goes on with it on a later pass. When no machine with the project is online, the work waits: the task shows `waiting for a node with <owner/repo>` in its last error, and a `bash` job shows it as its last status. No counter changes and no attempt is used. The next tick asks again.
+The leader writes the request to the replicated state, the machine runs it in its checkout, writes the result back, and the leader goes on with it on a later pass. When no machine with the project is online, the work waits: the task shows `waiting for a node with <owner/repo>` in its last error, and a `bash` job shows it as its last status. When the hosts are online and full, a dispatched task shows `waiting for a free slot on <node>`. No counter changes and no attempt is used. The next tick asks again.
 
 Costs:
 

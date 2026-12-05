@@ -11,10 +11,14 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
 use super::*;
+use crate::backends::test_helpers::NoopBackend;
+use crate::engine::tasks::dependencies::reconcile_dependencies;
+use crate::store::BlockerSnapshot;
 use crate::store::DepSource;
 use crate::store::JobState;
 use crate::store::NewDependency;
 use crate::store::NewTask;
+use crate::store::ObservedPullRequest;
 use crate::store::Task;
 use crate::store::TaskStatus;
 use crate::store::kv;
@@ -1922,4 +1926,204 @@ fn a_node_reports_itself_as_a_witness_while_it_is_held() {
     v.login_found();
     assert!(!v.reports_witness(true));
     assert!(!v.no_github_login());
+}
+
+fn is_dep_write(cmd: &Command) -> bool {
+    match cmd {
+        Command::DepBlockClaim { .. }
+        | Command::DepReplace { .. }
+        | Command::DepLinkKnown { .. } => true,
+        Command::KvSet { key, .. } => {
+            key.starts_with("dep_synced_at:")
+                || key.starts_with("dep_blocker:")
+                || key.starts_with("dep_blocker_read_at:")
+        }
+        _ => false,
+    }
+}
+
+fn dep_write_count(store: &TaskStore) -> usize {
+    store
+        .recorded_writes()
+        .iter()
+        .filter(|cmd| is_dep_write(cmd))
+        .count()
+}
+
+#[tokio::test]
+async fn a_task_with_an_open_dependency_stays_held_until_the_blocker_is_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    let raft = start_single(&store, &dir.path().join("raft.db"))
+        .await
+        .unwrap();
+    let waiter = store.create(&new_task("waiter", "")).await.unwrap();
+    store
+        .replace_dependencies(
+            waiter,
+            slice::from_ref(&NewDependency {
+                repo: "owner/repo".into(),
+                number: 1,
+                source: DepSource::Github,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.block_claim_if_waiting(waiter).await.unwrap(),
+        Some(vec!["#1".to_string()])
+    );
+    assert_eq!(store.get(waiter).await.unwrap().status, TaskStatus::Waiting);
+
+    store
+        .save_blocker_snapshot(
+            "owner/repo",
+            1,
+            &BlockerSnapshot::observe(
+                "closed",
+                Some("completed"),
+                Some(&ObservedPullRequest {
+                    merged: true,
+                    base_is_default: true,
+                    approved: true,
+                    closed_unmerged: false,
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.block_claim_if_waiting(waiter).await.unwrap(), None);
+    assert_eq!(store.get(waiter).await.unwrap().status, TaskStatus::New);
+    raft.stop().await;
+}
+
+#[tokio::test]
+async fn claim_check_on_a_task_with_no_dependency_proposes_no_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    let raft = start_single(&store, &dir.path().join("raft.db"))
+        .await
+        .unwrap();
+    let id = store.create(&new_task("ready", "")).await.unwrap();
+    let before = log_len(dir.path()).await;
+    store.clear_recorded_writes();
+    assert_eq!(store.block_claim_if_waiting(id).await.unwrap(), None);
+    assert_eq!(log_len(dir.path()).await, before);
+    assert_eq!(dep_write_count(&store), 0);
+    raft.stop().await;
+}
+
+#[tokio::test]
+async fn unchanged_dependency_set_is_not_written_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    let raft = start_single(&store, &dir.path().join("raft.db"))
+        .await
+        .unwrap();
+    let id = store.create(&new_task("waiter", "")).await.unwrap();
+    let rows = [NewDependency {
+        repo: "owner/repo".into(),
+        number: 7,
+        source: DepSource::Cli,
+    }];
+    store.replace_dependencies(id, &rows).await.unwrap();
+    let before = log_len(dir.path()).await;
+    store.clear_recorded_writes();
+    store.replace_dependencies(id, &rows).await.unwrap();
+    assert_eq!(log_len(dir.path()).await, before);
+    assert_eq!(dep_write_count(&store), 0);
+    raft.stop().await;
+}
+
+#[tokio::test]
+async fn a_changed_dependency_set_is_written_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    let raft = start_single(&store, &dir.path().join("raft.db"))
+        .await
+        .unwrap();
+    let id = store.create(&new_task("waiter", "")).await.unwrap();
+    store
+        .replace_dependencies(
+            id,
+            slice::from_ref(&NewDependency {
+                repo: "owner/repo".into(),
+                number: 1,
+                source: DepSource::Cli,
+            }),
+        )
+        .await
+        .unwrap();
+    let before = log_len(dir.path()).await;
+    store.clear_recorded_writes();
+    let changed = [NewDependency {
+        repo: "owner/repo".into(),
+        number: 2,
+        source: DepSource::Cli,
+    }];
+    store.replace_dependencies(id, &changed).await.unwrap();
+    assert_eq!(log_len(dir.path()).await, before + 1);
+    assert_eq!(dep_write_count(&store), 1);
+    store.clear_recorded_writes();
+    store.replace_dependencies(id, &changed).await.unwrap();
+    assert_eq!(log_len(dir.path()).await, before + 1);
+    assert_eq!(dep_write_count(&store), 0);
+    raft.stop().await;
+}
+
+#[tokio::test]
+async fn two_idle_ticks_propose_no_dependency_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    let raft = start_single(&store, &dir.path().join("raft.db"))
+        .await
+        .unwrap();
+    let waiter = store.create(&new_task("waiter", "")).await.unwrap();
+    let rows = [NewDependency {
+        repo: "owner/repo".into(),
+        number: 99,
+        source: DepSource::Cli,
+    }];
+    store.replace_dependencies(waiter, &rows).await.unwrap();
+    store
+        .update_status(waiter, TaskStatus::Waiting)
+        .await
+        .unwrap();
+    let now = chrono::Utc::now().timestamp().to_string();
+    store
+        .kv_set(&format!("dep_synced_at:{waiter}"), &now)
+        .await
+        .unwrap();
+    store
+        .kv_set("dep_blocker_read_at:owner/repo#99", &now)
+        .await
+        .unwrap();
+    store.remember_dep_sync(waiter, chrono::Utc::now().timestamp());
+
+    let backend = NoopBackend;
+    store.clear_recorded_writes();
+    let before = log_len(dir.path()).await;
+    reconcile_dependencies(&backend, &store, None)
+        .await
+        .unwrap();
+    store.block_claim_if_waiting(waiter).await.unwrap();
+    store.replace_dependencies(waiter, &rows).await.unwrap();
+    let after_first = log_len(dir.path()).await;
+    let first_deps = dep_write_count(&store);
+
+    store.clear_recorded_writes();
+    reconcile_dependencies(&backend, &store, None)
+        .await
+        .unwrap();
+    store.block_claim_if_waiting(waiter).await.unwrap();
+    store.replace_dependencies(waiter, &rows).await.unwrap();
+    let after_second = log_len(dir.path()).await;
+    assert_eq!(
+        first_deps, 0,
+        "an idle pass over unchanged dependencies proposes no dependency write"
+    );
+    assert_eq!(after_first, before);
+    assert_eq!(dep_write_count(&store), 0);
+    assert_eq!(after_second, after_first);
+    raft.stop().await;
 }

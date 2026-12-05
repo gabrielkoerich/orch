@@ -9,4 +9,5 @@ pub mod progress;
 pub mod push_retry;
 pub mod screenshots;
 pub mod shipcheck;
+pub mod trash;
 pub mod worktree;

@@ -96,6 +96,37 @@ fn parse_claude_envelope_rate_limit_error() {
 }
 
 #[test]
+fn parse_claude_envelope_per_model_quota_is_rate_limit() {
+    // Regression for #4314: a 429 usage-credits envelope was AgentFailed because
+    // the classifier ignored api_error, api_error_status, and error
+    let envelopes = [
+        concat!(
+            r#"{"type":"result","is_error":true,"api_error_status":429,"#,
+            r#""api_error":"model_requires_usage_credits","result":""#,
+            "You've reached your Fable limit. Switch to another model, or manage ",
+            "usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, ",
+            r#"to continue."}"#,
+        ),
+        r#"{"type":"result","is_error":true,"api_error_status":429,"result":"Switch to another model."}"#,
+        r#"{"type":"result","is_error":true,"api_error":"model_requires_usage_credits","result":"Switch to another model."}"#,
+        r#"{"type":"result","is_error":true,"error":"rate_limit","result":"Switch to another model."}"#,
+        r#"{"type":"result","is_error":true,"error":{"type":"rate_limit"},"result":"Switch to another model."}"#,
+    ];
+    for raw in envelopes {
+        let parsed = runner().parse_response(raw).unwrap_err();
+        assert!(
+            matches!(parsed, AgentError::RateLimit { .. }),
+            "parse_response: {parsed:?} for {raw}"
+        );
+        let classified = runner().classify_error(1, raw, "");
+        assert!(
+            matches!(classified, AgentError::RateLimit { .. }),
+            "classify_error: {classified:?} for {raw}"
+        );
+    }
+}
+
+#[test]
 fn parse_envelope_no_false_positive_from_work_product_result() {
     // Regression test for issue #1292: when is_error=false but the result
     // text contains rate-limit keywords (agent describing work it did),

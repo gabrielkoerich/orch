@@ -80,6 +80,7 @@ pub struct SchedulableTask {
     pub external_id: Option<String>,
     pub body: String,
     pub title: String,
+    pub labels: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -290,11 +291,17 @@ impl TaskStore {
     }
 
     /// Replace one task's dependency rows in a single transaction.
+    ///
+    /// An equal set is left alone, so a tick that saw no change does not fill the log
     pub async fn replace_dependencies(
         &self,
         task_id: i64,
         rows: &[NewDependency],
     ) -> anyhow::Result<()> {
+        let existing = self.list_dependencies(task_id).await?;
+        if same_dependency_rows(&existing, rows) {
+            return Ok(());
+        }
         let cmd = Command::DepReplace {
             task_id,
             rows: rows.to_vec(),
@@ -303,12 +310,27 @@ impl TaskStore {
     }
 
     /// Point dependency rows at a task orch now knows.
+    ///
+    /// Written once per link. A later pass that finds the id already set skips the log
     pub async fn link_known_task(
         &self,
         task_id: i64,
         repo: &str,
         number: i64,
     ) -> anyhow::Result<()> {
+        let needs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM task_dependencies
+             WHERE depends_on_repo = ? AND depends_on_number = ?
+               AND (depends_on_task_id IS NULL OR depends_on_task_id != ?)",
+        )
+        .bind(repo)
+        .bind(number)
+        .bind(task_id)
+        .fetch_one(&self.pool)
+        .await?;
+        if needs == 0 {
+            return Ok(());
+        }
         let cmd = Command::DepLinkKnown {
             task_id,
             repo: repo.to_string(),
@@ -378,7 +400,7 @@ impl TaskStore {
 
     pub async fn list_schedulable(&self) -> anyhow::Result<Vec<SchedulableTask>> {
         let rows = sqlx::query(
-            "SELECT id, repo, status, external_id, body, title
+            "SELECT id, repo, status, external_id, body, title, labels
              FROM tasks
              WHERE status IN ('new', 'routed', 'waiting')
              ORDER BY id",
@@ -387,6 +409,7 @@ impl TaskStore {
         .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
+            let labels_str: String = row.try_get("labels").unwrap_or_default();
             out.push(SchedulableTask {
                 id: row.try_get("id")?,
                 repo: row.try_get("repo")?,
@@ -394,6 +417,7 @@ impl TaskStore {
                 external_id: row.try_get("external_id")?,
                 body: row.try_get("body")?,
                 title: row.try_get("title")?,
+                labels: serde_json::from_str(&labels_str).unwrap_or_default(),
             });
         }
         Ok(out)
@@ -475,7 +499,11 @@ impl TaskStore {
         snap: &BlockerSnapshot,
     ) -> anyhow::Result<()> {
         let raw = serde_json::to_string(snap).context("encode blocker snapshot")?;
-        self.kv_set(&blocker_snapshot_key(repo, number), &raw).await
+        let key = blocker_snapshot_key(repo, number);
+        if self.kv_get(&key).await?.as_deref() == Some(raw.as_str()) {
+            return Ok(());
+        }
+        self.kv_set(&key, &raw).await
     }
 
     pub async fn blocker_snapshot(
@@ -497,28 +525,66 @@ impl TaskStore {
         state: &str,
         reason: Option<&str>,
     ) -> anyhow::Result<()> {
-        let mut snap = match self.blocker_snapshot(repo, number).await? {
-            Some(existing) => existing,
-            None => BlockerSnapshot::observe(state, reason, None),
+        let Some(mut snap) = self.blocker_snapshot(repo, number).await? else {
+            let snap = BlockerSnapshot::observe(state, reason, None);
+            return self.save_blocker_snapshot(repo, number, &snap).await;
         };
+        let before = snap.clone();
         snap.note_issue_state(state, reason);
+        if snap == before {
+            return Ok(());
+        }
         self.save_blocker_snapshot(repo, number, &snap).await
     }
 
     /// Hold the task when a dependency is open.
     ///
     /// `None` means the task may be claimed. `Some` means it is waiting, and the
-    /// vec is the blocking issue labels. The check and the status write share one
-    /// immediate transaction, so two ticks cannot both route the same waiting task.
-    /// `in_progress` and `in_review` are not rewritten
+    /// vec is the blocking issue labels. A check that would leave status alone is a
+    /// local read. Moving to `waiting` or back to `new` still goes through one Raft
+    /// write, and that write takes the row lock so two ticks cannot both route the
+    /// same waiting task. `in_progress` and `in_review` are not rewritten
     pub async fn block_claim_if_waiting(
         &self,
         task_id: i64,
     ) -> anyhow::Result<Option<Vec<String>>> {
+        let Some((status, unmet)) = self.claim_preview(task_id).await? else {
+            return Ok(None);
+        };
+        if !claim_write_needed(&status, &unmet) {
+            return Ok((!unmet.is_empty()).then_some(unmet));
+        }
         match self.write(Command::DepBlockClaim { task_id }).await? {
             Reply::Unmet(unmet) => Ok(unmet),
             other => anyhow::bail!("block_claim_if_waiting got {other:?}"),
         }
+    }
+
+    /// Status and unmet labels from this node's SQLite, with no Raft write
+    async fn claim_preview(&self, task_id: i64) -> anyhow::Result<Option<(String, Vec<String>)>> {
+        let mut conn = self.pool.acquire().await?;
+        let row = sqlx::query("SELECT status, repo, body FROM tasks WHERE id = ?")
+            .bind(task_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let status: String = row.try_get("status")?;
+        let repo: String = row.try_get("repo")?;
+        let body: String = row.try_get("body").unwrap_or_default();
+        let views = load_blockers(&mut conn, task_id, &repo).await?;
+        let mut unmet: Vec<String> = views
+            .into_iter()
+            .filter(|view| !view.satisfied)
+            .map(|view| view.label)
+            .collect();
+        for id in blocked_external_from_body(&body) {
+            if !unmet.iter().any(|have| have == &id) {
+                unmet.push(id);
+            }
+        }
+        Ok(Some((status, unmet)))
     }
 
     /// Where `unblock` should leave a task. Waiting when any dependency is still open
@@ -603,6 +669,38 @@ async fn load_blockers(
     Ok(views)
 }
 
+/// True when `DepBlockClaim` would change status, matching `apply::block_claim`
+fn claim_write_needed(status: &str, unmet: &[String]) -> bool {
+    if unmet.is_empty() {
+        status == "waiting"
+    } else {
+        matches!(status, "new" | "routed" | "blocked" | "needs_review")
+    }
+}
+
+fn same_dependency_rows(existing: &[TaskDependency], rows: &[NewDependency]) -> bool {
+    if existing.len() != rows.len() {
+        return false;
+    }
+    let mut have: Vec<(&str, i64, &str)> = existing
+        .iter()
+        .map(|dep| {
+            (
+                dep.depends_on_repo.as_str(),
+                dep.depends_on_number,
+                dep.source.as_str(),
+            )
+        })
+        .collect();
+    let mut want: Vec<(&str, i64, &str)> = rows
+        .iter()
+        .map(|dep| (dep.repo.as_str(), dep.number, dep.source.as_str()))
+        .collect();
+    have.sort_unstable();
+    want.sort_unstable();
+    have == want
+}
+
 #[cfg(test)]
 mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
@@ -613,7 +711,22 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::store::{NewTask, TaskStore};
+    use crate::store::{Command, NewTask, TaskStore};
+
+    fn dep_writes(store: &TaskStore) -> usize {
+        store
+            .recorded_writes()
+            .iter()
+            .filter(|cmd| {
+                matches!(
+                    cmd,
+                    Command::DepBlockClaim { .. }
+                        | Command::DepReplace { .. }
+                        | Command::DepLinkKnown { .. }
+                )
+            })
+            .count()
+    }
 
     async fn task(store: &TaskStore, repo: &str, number: &str, title: &str) -> i64 {
         task_with_body(store, repo, number, title, "").await
@@ -1069,5 +1182,112 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn claim_check_with_no_dependency_proposes_no_write() {
+        let store = TaskStore::open_memory().await.unwrap();
+        let id = task(&store, "owner/repo", "1", "A").await;
+        store.clear_recorded_writes();
+        assert_eq!(store.block_claim_if_waiting(id).await.unwrap(), None);
+        assert_eq!(dep_writes(&store), 0);
+        assert_eq!(store.get(id).await.unwrap().status, TaskStatus::New);
+    }
+
+    #[tokio::test]
+    async fn claim_check_on_already_waiting_proposes_no_write() {
+        let store = TaskStore::open_memory().await.unwrap();
+        let id = task(&store, "owner/repo", "2", "B").await;
+        store
+            .replace_dependencies(
+                id,
+                &[NewDependency {
+                    repo: "owner/repo".to_string(),
+                    number: 1,
+                    source: DepSource::Github,
+                }],
+            )
+            .await
+            .unwrap();
+        store.block_claim_if_waiting(id).await.unwrap();
+        assert_eq!(store.get(id).await.unwrap().status, TaskStatus::Waiting);
+        store.clear_recorded_writes();
+        assert_eq!(
+            store.block_claim_if_waiting(id).await.unwrap(),
+            Some(vec!["#1".to_string()])
+        );
+        assert_eq!(dep_writes(&store), 0);
+    }
+
+    #[tokio::test]
+    async fn replace_dependencies_skips_an_equal_set() {
+        let store = TaskStore::open_memory().await.unwrap();
+        let id = task(&store, "owner/repo", "2", "B").await;
+        let rows = [NewDependency {
+            repo: "owner/repo".to_string(),
+            number: 1,
+            source: DepSource::Github,
+        }];
+        store.replace_dependencies(id, &rows).await.unwrap();
+        store.clear_recorded_writes();
+        store.replace_dependencies(id, &rows).await.unwrap();
+        assert_eq!(dep_writes(&store), 0);
+        store
+            .replace_dependencies(
+                id,
+                &[NewDependency {
+                    repo: "owner/repo".to_string(),
+                    number: 9,
+                    source: DepSource::Body,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(dep_writes(&store), 1);
+        store.clear_recorded_writes();
+        store
+            .replace_dependencies(
+                id,
+                &[NewDependency {
+                    repo: "owner/repo".to_string(),
+                    number: 9,
+                    source: DepSource::Body,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(dep_writes(&store), 0);
+    }
+
+    #[tokio::test]
+    async fn link_known_task_writes_once_per_link() {
+        let store = TaskStore::open_memory().await.unwrap();
+        let waiter = task(&store, "owner/repo", "2", "B").await;
+        store
+            .replace_dependencies(
+                waiter,
+                &[NewDependency {
+                    repo: "owner/repo".to_string(),
+                    number: 1,
+                    source: DepSource::Github,
+                }],
+            )
+            .await
+            .unwrap();
+        let blocker = task(&store, "owner/repo", "1", "A").await;
+        store.clear_recorded_writes();
+        store
+            .link_known_task(blocker, "owner/repo", 1)
+            .await
+            .unwrap();
+        assert_eq!(dep_writes(&store), 1);
+        store.clear_recorded_writes();
+        store
+            .link_known_task(blocker, "owner/repo", 1)
+            .await
+            .unwrap();
+        assert_eq!(dep_writes(&store), 0);
+        let linked = store.list_dependencies(waiter).await.unwrap();
+        assert_eq!(linked[0].depends_on_task_id, Some(blocker));
     }
 }

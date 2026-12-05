@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
@@ -49,7 +50,9 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::atomic::AtomicU32;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tasks::{StoreRouteCmd, UpsertExternalCmd};
 
@@ -100,6 +103,10 @@ pub struct TaskStore {
     raft: Arc<OnceLock<Node>>,
     /// Set on the CLI when a daemon runs, so its writes go through the daemon's log
     daemon: Arc<OnceLock<Endpoint>>,
+    /// Replicated writes proposed since [`Self::take_write_count`], including direct applies when no Raft is attached
+    write_count: Arc<AtomicU64>,
+    /// Leader-local last successful dependency sync, used to pace `dep_synced_at` kv writes
+    dep_sync_at: Arc<Mutex<HashMap<i64, i64>>>,
     #[cfg(test)]
     pub(crate) fail_status_writes: Arc<AtomicU32>,
     #[cfg(test)]
@@ -108,6 +115,8 @@ pub struct TaskStore {
     pub(crate) fail_kv_gets: Arc<AtomicU32>,
     #[cfg(test)]
     pub(crate) fail_kv_lists: Arc<AtomicU32>,
+    #[cfg(test)]
+    writes: Arc<Mutex<Vec<Command>>>,
 }
 
 impl Debug for TaskStore {
@@ -184,6 +193,8 @@ impl TaskStore {
             pool,
             raft: Arc::default(),
             daemon: Arc::default(),
+            write_count: Arc::new(AtomicU64::new(0)),
+            dep_sync_at: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             fail_status_writes: Arc::new(AtomicU32::new(0)),
             #[cfg(test)]
@@ -192,6 +203,8 @@ impl TaskStore {
             fail_kv_gets: Arc::new(AtomicU32::new(0)),
             #[cfg(test)]
             fail_kv_lists: Arc::new(AtomicU32::new(0)),
+            #[cfg(test)]
+            writes: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -231,6 +244,9 @@ impl TaskStore {
 
     /// Propose a replicated write through Raft, or apply it directly when no Raft is attached
     pub(crate) async fn write(&self, cmd: Command) -> anyhow::Result<Reply> {
+        self.write_count.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.writes.lock().expect("write log").push(cmd.clone());
         let Some(node) = self.raft.get() else {
             if let Some(endpoint) = self.daemon.get() {
                 match local::send(endpoint, &cmd).await {
@@ -251,6 +267,36 @@ impl TaskStore {
             version: node.version(),
         };
         reply_result(node.write(req).await?)
+    }
+
+    /// Writes proposed since the last take, then resets the counter
+    pub(crate) fn take_write_count(&self) -> u64 {
+        self.write_count.swap(0, Ordering::Relaxed)
+    }
+
+    pub(crate) fn last_dep_sync(&self, task_id: i64) -> Option<i64> {
+        self.dep_sync_at
+            .lock()
+            .expect("dep sync cache")
+            .get(&task_id)
+            .copied()
+    }
+
+    pub(crate) fn remember_dep_sync(&self, task_id: i64, ts: i64) {
+        self.dep_sync_at
+            .lock()
+            .expect("dep sync cache")
+            .insert(task_id, ts);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recorded_writes(&self) -> Vec<Command> {
+        self.writes.lock().expect("write log").clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_recorded_writes(&self) {
+        self.writes.lock().expect("write log").clear();
     }
 
     pub(crate) async fn write_int(&self, cmd: Command) -> anyhow::Result<i64> {

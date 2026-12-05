@@ -59,6 +59,16 @@ Filing an issue triggered by something you observed in a downstream project is *
 
 Cautionary tale — issue #3339 named a specific downstream project throughout the body and SQL output while describing behavior that was actually working as intended per the settled architecture (per-task block at merge time on GitHub Actions billing failure). It was deleted.
 
+## An issue starts work when it is created
+
+orch routes a new issue in this repo to an agent within a minute, and the agent works from the text the issue has at that moment. An issue is the finished spec on the day it is created.
+
+- Verify every claim and settle the design before you create the issue. Do not file a draft.
+- Do not edit an issue to change what a running agent builds. The edit does not reach that agent.
+- To hold an issue back, create it with the `no-agent` label. To make it wait for another issue, create it with `orch task add --depends-on <n>`.
+
+The steps, and what to do when a spec changes after work started, are in `SKILL.md` under "Filing an issue starts the work".
+
 ## Commit only the change
 
 Never commit a report, notes or summary file about your own work: no `REVIEW.md`, `CHANGES.md`, `NOTES.md`, `SUMMARY.md` or the like, at the root or anywhere else. The summary of a change goes in the PR body, and lasting decisions go in `docs/`. Two such files sat at the repository root for months after the tasks that wrote them were done. Before committing, check `git status` for files you created only to describe your work, and delete them.

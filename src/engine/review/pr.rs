@@ -13,6 +13,7 @@ use crate::config;
 use crate::engine::ci::bootstrap;
 use crate::engine::git::git_ops;
 use crate::engine::git::worktree;
+use crate::engine::runner;
 use crate::engine::tasks::TaskManager;
 use crate::github::http::GhHttp;
 use crate::store::TaskStore;
@@ -675,17 +676,7 @@ pub(super) async fn ensure_pr_exists(
                 // Use a dedicated circuit-breaker counter persisted in the store so
                 // repeated reroutes across separate runs are counted. This prevents
                 // internal tasks from looping new→in_progress→needs_review→new indefinitely.
-                // Prefer a dedicated config key `workflow.max_reroute_attempts` (fallback to
-                // `workflow.max_attempts` for backwards compatibility).
-                let max_reroutes: u32 = config::get("workflow.max_reroute_attempts")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .or_else(|| {
-                        config::get("workflow.max_attempts")
-                            .ok()
-                            .and_then(|s| s.parse().ok())
-                    })
-                    .unwrap_or(3);
+                let max_reroutes: u32 = runner::max_reroute_attempts();
 
                 tracing::warn!(
                     task_id = task.id.0,

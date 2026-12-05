@@ -20,6 +20,8 @@ use crate::store::TaskStore;
 use crate::store::UpsertExternal;
 use crate::sys::tmux::TmuxManager;
 use std::collections::HashMap;
+use std::env;
+use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -248,6 +250,51 @@ async fn dispatch_resets_a_cooled_unpinned_route_to_new() {
         harness.dispatching.is_empty(),
         "dispatch guard must be released when resetting a stale-cooldown task"
     );
+}
+
+/// An empty stored model with no label and no map entry for this complexity goes back to New (#4314)
+#[tokio::test]
+#[serial_test::serial(orch_home)]
+async fn dispatch_resets_a_routed_task_with_no_model_to_new() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        home.path().join("config.yml"),
+        "model_map:\n  simple:\n    claude: haiku\n",
+    )
+    .unwrap();
+    // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+    unsafe { env::set_var("ORCH_HOME", home.path()) };
+
+    let harness = DispatchHarness::new().await;
+    let id = harness
+        .insert_routed(
+            "4314",
+            "claude",
+            "",
+            "test",
+            &[("attempts", serde_json::json!(1))],
+        )
+        .await;
+
+    harness.dispatch().await;
+
+    let task = harness.store.get(id).await.unwrap();
+    // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+    unsafe { env::remove_var("ORCH_HOME") };
+
+    assert_eq!(
+        task.status,
+        DbStatus::New,
+        "a routed task with no model must go back to New so routing can pick one"
+    );
+    assert!(task.agent.is_none(), "stored agent must be cleared");
+    assert!(task.model.is_none() || task.model.as_deref() == Some(""));
+    assert!(
+        task.route_reason.is_empty(),
+        "stored route reason must be cleared"
+    );
+    assert_eq!(task.attempts, 1);
+    assert!(harness.dispatching.is_empty());
 }
 
 /// An `agent:` label pin waits out the cooled agent instead of re-routing
