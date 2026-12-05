@@ -7,7 +7,9 @@ use crate::engine::agents;
 
 use crate::backends::{ExternalBackend, ExternalId, ExternalTask};
 use crate::config;
-use crate::engine::router::{RouteResultError, get_route_result};
+use crate::engine::router::{
+    RouteResultError, RouterConfig, extract_model_from_labels, get_route_result,
+};
 use crate::store;
 use crate::store::TaskStore;
 use crate::sys::tmux::TmuxManager;
@@ -18,7 +20,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{agent, context};
-use crate::engine::RouterConfig;
 use crate::engine::RunTimeouts;
 use crate::engine::git::cleanup;
 use crate::engine::git::git_ops;
@@ -183,7 +184,8 @@ pub async fn prepare_task(
         .as_ref()
         .map(|t| t.title.clone())
         .unwrap_or_default();
-    let stored_model = initial_task.and_then(|t| t.model);
+    let stored_model = initial_task.as_ref().and_then(|t| t.model.clone());
+    let stored_labels: &[String] = initial_task.as_ref().map_or(&[], |t| t.labels.as_slice());
 
     // Set up worktree
     let wt = worktree::setup_worktree(task_id, &title_for_branch, project_dir, store, repo).await?;
@@ -235,13 +237,21 @@ pub async fn prepare_task(
         .or_else(|| route_result.as_ref().map(|r| r.agent.clone()))
         .unwrap_or_else(|| "claude".to_string());
 
+    let complexity = route_result.as_ref().map(|r| r.complexity.clone());
+
     let model_name = resolve_model_name(
         model,
         route_result.as_ref().and_then(|r| r.model.as_deref()),
         stored_model.as_deref(),
-    );
-
-    let complexity = route_result.as_ref().map(|r| r.complexity.clone());
+    )
+    .or_else(|| extract_model_from_labels(stored_labels))
+    .or_else(|| {
+        RouterConfig::from_config().model_for_complexity(
+            &agent_name,
+            complexity.as_deref().unwrap_or("medium"),
+            task_id,
+        )
+    });
 
     // Build a minimal ExternalTask for prompt building
     let pseudo_task = build_pseudo_task(task_id, store, repo).await;
@@ -377,19 +387,18 @@ pub async fn prepare_task(
         branch: wt.branch.clone(),
     };
 
-    // Increment attempts counter — must succeed so max_attempts guard cannot be bypassed.
-    // Also clears last_error, so a failover's error never reads as this run's outcome
-    if let Err(e) = store::store_set_result(
-        store,
-        repo,
-        task_id,
-        &[
-            ("attempts", serde_json::json!(next_attempt)),
-            ("last_error", serde_json::json!("")),
-        ],
-    )
-    .await
+    // Increment attempts so max_attempts cannot be bypassed, and clear last_error
+    // Persist a model filled from a label or the complexity map so cooldowns attach (#4314)
+    let mut persist_fields = vec![
+        ("attempts", serde_json::json!(next_attempt)),
+        ("last_error", serde_json::json!("")),
+    ];
+    if stored_model.as_deref().is_none_or(str::is_empty)
+        && let Some(ref filled) = model_name
     {
+        persist_fields.push(("model", serde_json::json!(filled)));
+    }
+    if let Err(e) = store::store_set_result(store, repo, task_id, &persist_fields).await {
         if let Some(s) = store {
             let _ = cleanup::cleanup_task_worktree(task_id, repo, s).await;
         }
@@ -411,10 +420,14 @@ pub async fn prepare_task(
 #[cfg(test)]
 mod tests {
     use std::env;
+    use std::fs;
     use std::mem;
     use std::process::Command;
 
     use super::*;
+    use crate::engine::agents::AgentRunner;
+    use crate::engine::agents::PermissionRules;
+    use crate::engine::agents::claude::ClaudeRunner;
     use crate::engine::runner::{WeightSignal, needs_review_signal};
     use crate::engine::tick::display_status_for;
     use crate::store::NewTask;
@@ -429,20 +442,7 @@ mod tests {
         mem::forget(orch_home);
 
         let project = tempfile::tempdir().unwrap();
-        for args in [
-            &["init", "-b", "main"][..],
-            &["config", "user.email", "t@t.com"],
-            &["config", "user.name", "T"],
-            &["commit", "--allow-empty", "-m", "base"],
-        ] {
-            let out = Command::new("git")
-                .args(["-c", "commit.gpgsign=false"])
-                .args(args)
-                .current_dir(project.path())
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?} failed");
-        }
+        init_git_repo(project.path());
 
         let task_store = Arc::new(TaskStore::open_memory().await.unwrap());
         let store_id = task_store
@@ -520,6 +520,95 @@ mod tests {
         let signal = needs_review_signal(&stored_last_error(&store, id).await, "claude");
         assert!(matches!(signal, WeightSignal::Failed { .. }));
         assert_eq!(display_status_for(&signal, true, false), "needs_review");
+    }
+
+    fn init_git_repo(project: &Path) {
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "t@t.com"],
+            &["config", "user.name", "T"],
+            &["commit", "--allow-empty", "-m", "base"],
+        ] {
+            let out = Command::new("git")
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(project)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(orch_home)]
+    async fn prepare_task_puts_a_chosen_model_on_the_command_when_stored_model_is_empty() {
+        let orch_home = tempfile::tempdir().unwrap();
+        fs::write(
+            orch_home.path().join("config.yml"),
+            "model_map:\n  medium:\n    claude: haiku\n  complex:\n    claude: sonnet\n",
+        )
+        .unwrap();
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::set_var("ORCH_HOME", orch_home.path()) };
+
+        let project = tempfile::tempdir().unwrap();
+        init_git_repo(project.path());
+
+        let task_store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let store_id = task_store
+            .create(&NewTask {
+                repo: "owner/repo".to_string(),
+                origin: "internal".to_string(),
+                title: "Fill empty model".to_string(),
+                labels: vec!["model:sonnet".to_string()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        task_store
+            .set_fields(
+                store_id,
+                &[
+                    ("agent", serde_json::json!("claude")),
+                    ("model", serde_json::json!("")),
+                    ("complexity", serde_json::json!("medium")),
+                ],
+            )
+            .await
+            .unwrap();
+        let task_id = format!("internal:{store_id}");
+        let store = Some(Arc::clone(&task_store));
+
+        let init = prepare_task(
+            &task_id,
+            Some("claude"),
+            None,
+            None,
+            "owner/repo",
+            project.path(),
+            0,
+            &store,
+        )
+        .await
+        .expect("prepare_task should succeed");
+        let stored = task_store.get(store_id).await.unwrap().model;
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::remove_var("ORCH_HOME") };
+
+        assert_eq!(init.model_name.as_deref(), Some("sonnet"));
+        assert_eq!(init.invocation.model.as_deref(), Some("sonnet"));
+        assert_eq!(stored.as_deref(), Some("sonnet"));
+        let cmd = ClaudeRunner::new("claude").build_command(
+            init.model_name.as_deref(),
+            "",
+            "/tmp/sys.txt",
+            "/tmp/msg.txt",
+            &PermissionRules::default(),
+        );
+        assert!(
+            cmd.contains("--model 'sonnet'"),
+            "empty stored model must still pass a model orch chose: {cmd}"
+        );
     }
 
     #[test]

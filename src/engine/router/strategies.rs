@@ -49,6 +49,19 @@ pub(super) fn extract_complexity_from_labels(labels: &[String]) -> String {
     "medium".to_string()
 }
 
+/// The first `model:` label on the task, if it names a non-empty model
+pub(crate) fn extract_model_from_labels(labels: &[String]) -> Option<String> {
+    for label in labels {
+        if let Some(model) = label.strip_prefix("model:") {
+            let model = model.trim();
+            if !model.is_empty() {
+                return Some(model.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Route using stateless modulo round-robin (task-ID based).
 ///
 /// Kept for backward compatibility and unit tests. The project prefers

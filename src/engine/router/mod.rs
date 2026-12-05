@@ -39,6 +39,7 @@ use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::sync::Arc;
+pub(crate) use strategies::extract_model_from_labels;
 use tokio::task;
 pub use weights::AgentWeights;
 
@@ -1569,6 +1570,28 @@ impl Router {
     }
 }
 
+/// True when `model` is in the agent's configured pools, or the agent has no pools to check
+fn model_allowed_for_agent(
+    config: &RouterConfig,
+    agent: &str,
+    model: &str,
+    profile: &AgentProfile,
+) -> bool {
+    let complexities = ["simple", "medium", "complex", "review"];
+    let all_pools: Vec<Vec<String>> = complexities
+        .iter()
+        .filter_map(|comp| config.model_pool_for_complexity(agent, comp))
+        .collect();
+    if all_pools.is_empty() {
+        return true;
+    }
+    all_pools.iter().flatten().any(|m| m == model)
+        || profile
+            .execution
+            .as_ref()
+            .is_some_and(|p| p.matches_route(agent, Some(model)))
+}
+
 /// Retrieve routing result from the task store.
 pub async fn get_route_result(
     store: &Arc<TaskStore>,
@@ -1616,21 +1639,7 @@ pub async fn get_route_result(
     // failover, so we verify against the router's model pools (#1604).
     let config = RouterConfig::from_config();
     let model = model.filter(|m| {
-        let complexities = ["simple", "medium", "complex", "review"];
-        // Collect all model pools configured for this agent across complexity tiers.
-        let all_pools: Vec<Vec<String>> = complexities
-            .iter()
-            .filter_map(|comp| config.model_pool_for_complexity(&agent, comp))
-            .collect();
-        // If the agent has no model pools configured, we can't validate — pass through.
-        if all_pools.is_empty() {
-            return true;
-        }
-        let valid = all_pools.iter().any(|pool| pool.contains(m))
-            || profile
-                .execution
-                .as_ref()
-                .is_some_and(|p| p.matches_route(&agent, Some(m)));
+        let valid = model_allowed_for_agent(&config, &agent, m, &profile);
         if !valid {
             tracing::warn!(
                 task_id,
@@ -1642,12 +1651,20 @@ pub async fn get_route_result(
         valid
     });
 
-    // A stale model is replaced by the agent's model for the task's complexity, an empty
-    // model would reach the agent as `--model ""`. last_error keeps the reason (#2527)
+    // A stale or empty model is filled from a `model:` label or the complexity map
+    // so dispatch never starts the CLI with no `--model` when this agent has a pool (#4314)
     let original_model = task.model.clone().filter(|m| !m.is_empty());
     let mut model = model;
-    if original_model.is_some() && model.is_none() {
+    if model.is_none()
+        && let Some(label_model) = strategies::extract_model_from_labels(&task.labels)
+        && model_allowed_for_agent(&config, &agent, &label_model, &profile)
+    {
+        model = Some(label_model);
+    }
+    if model.is_none() {
         model = config.model_for_complexity(&agent, &complexity, task_id);
+    }
+    if original_model.is_some() && original_model != model {
         let stale_model = original_model.as_deref().unwrap_or("unknown");
         let stale_err = format!(
             "stale model discarded: {stale_model} not in {agent} model pools, using {}",
@@ -1666,9 +1683,15 @@ pub async fn get_route_result(
             )
             .await
         {
-            // Log the error so transient DB failures are visible and diagnosable.
             tracing::warn!(task_id = %task_id, error = %e, "failed to clear stale model from store — will retry on next dispatch");
         }
+    } else if original_model.is_none()
+        && let Some(ref filled) = model
+        && let Err(e) = store
+            .set_fields(store_id, &[("model", serde_json::json!(filled))])
+            .await
+    {
+        tracing::warn!(task_id = %task_id, error = %e, "failed to persist filled model — will retry on next dispatch");
     }
 
     Ok(RouteResult {
