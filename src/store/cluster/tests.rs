@@ -1879,7 +1879,7 @@ async fn a_leader_that_restarts_and_may_lead_keeps_the_lead() {
     for (_, m) in members {
         m.node.stop().await;
     }
-||||||| d13f0e69
+}
 
 fn is_dep_write(cmd: &Command) -> bool {
     match cmd {
