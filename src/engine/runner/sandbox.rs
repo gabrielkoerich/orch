@@ -11,6 +11,9 @@ use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::fs;
+use std::fs::DirBuilder;
+use std::io::ErrorKind;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -80,9 +83,51 @@ const XCRUN_DB: &str = "Library/Caches/orch/xcrun_db";
 /// The calendar, which scheduled jobs read. A GitHub-issue task has no use for it
 const JOB_MACH_SERVICES: &[&str] = &["com.apple.CalendarAgent"];
 
-/// The run's own temp dir, so no socket of the operator's apps in the shared one is in reach
-pub fn run_temp_dir(attempt_dir: &Path) -> PathBuf {
-    attempt_dir.join("tmp")
+/// Where runs keep their temp dirs, outside orch's state, so the files an agent's tools make and
+/// delete raise no file events beside the output files `orch stream` and the web UI tail
+fn run_temp_root() -> PathBuf {
+    let tmp = env::temp_dir();
+    // Seatbelt matches real paths, and /tmp is a link on macOS
+    fs::canonicalize(&tmp).unwrap_or(tmp).join("orch-runs")
+}
+
+/// The run's own temp dir, so no socket of the operator's apps in the shared one is in reach.
+/// Repositories and task ids hold no `@`, so each attempt gets its own name
+pub fn run_temp_dir(repo: &str, task_id: &str, attempt: u32) -> PathBuf {
+    run_temp_root().join(format!("{repo}@{task_id}@{attempt}").replace('/', "+"))
+}
+
+/**
+ * Makes the run's temp dir, empty. On macOS an agent may write `/private/tmp`, which can hold the
+ * root, so what is left at this path goes first, and a root that is a link or that other users can
+ * open refuses the run
+ **/
+pub async fn make_run_temp_dir(temp: PathBuf) -> anyhow::Result<()> {
+    task::spawn_blocking(move || {
+        let root = temp
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("{} has no parent", temp.display()))?;
+
+        match DirBuilder::new().mode(0o700).create(root) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+
+        let meta = fs::symlink_metadata(root)?;
+
+        if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+            anyhow::bail!("{} must be a dir only its owner can open", root.display());
+        }
+
+        if fs::symlink_metadata(&temp).is_ok() {
+            fs::remove_dir_all(&temp)?;
+        }
+
+        fs::create_dir(&temp)?;
+        fs::create_dir(gh_config_dir(&temp))?;
+        Ok(())
+    })
+    .await?
 }
 
 /// The empty config dir `gh` gets in the sandbox, inside the run's temp dir
@@ -506,6 +551,14 @@ fn policy(run: &Run) -> Policy {
     let mut keep: Vec<PathBuf> = vec![run.work_dir.clone(), run.temp.clone()];
     keep.extend(run.git_dirs().cloned());
 
+    // The root can sit in the writable /private/tmp, and another run's temp dir is not this one's.
+    // Under bwrap the root is in a scratch dir and out of sight already
+    if run.seatbelt {
+        let others = other_runs(&run_temp_root(), &run.temp);
+        p.read_only.extend(others.iter().cloned());
+        p.hidden.extend(others);
+    }
+
     guard_orch_home(run, &keep, &mut p);
 
     if run.internal {
@@ -920,6 +973,23 @@ fn guard_orch_home(run: &Run, keep: &[PathBuf], p: &mut Policy) {
     }
 }
 
+/// The temp dirs of the other runs, when this run's is in `root`
+fn other_runs(root: &Path, temp: &Path) -> Vec<PathBuf> {
+    if temp.parent() != Some(root) {
+        return Vec::new();
+    }
+
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|path| path != temp)
+        .collect()
+}
+
 fn writable_around(dir: &Path, skip: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -1003,6 +1073,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     use serial_test::serial;
     use std::fs;
+    use std::os::unix::fs::symlink;
     #[cfg(target_os = "macos")]
     use std::os::unix::net::UnixListener;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1017,6 +1088,59 @@ mod tests {
         assert!(is_on(Some("flase".into())));
         assert!(!is_on(Some("false".into())));
         assert!(!is_on(Some(" false\n".into())));
+    }
+
+    #[test]
+    fn the_run_temp_dir_is_outside_orch_state_and_one_per_attempt() {
+        let a = run_temp_dir("owner/repo", "42", 1);
+        assert_eq!(a.parent(), Some(run_temp_root().as_path()));
+        assert_eq!(a.file_name().unwrap(), "owner+repo@42@1");
+        assert_ne!(a, run_temp_dir("owner/repo", "42", 2));
+        assert_ne!(a, run_temp_dir("owner/repo-42", "1", 1));
+    }
+
+    #[tokio::test]
+    async fn making_the_run_temp_dir_drops_what_was_left_there() {
+        let root = tempfile::tempdir().unwrap();
+        let temp = root.path().join("runs/o+r@1@1");
+        fs::create_dir_all(gh_config_dir(&temp)).unwrap();
+        fs::set_permissions(root.path().join("runs"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(gh_config_dir(&temp).join("config.yml"), "planted").unwrap();
+        make_run_temp_dir(temp.clone()).await.unwrap();
+        assert!(gh_config_dir(&temp).is_dir());
+        assert!(!gh_config_dir(&temp).join("config.yml").exists());
+
+        let fresh = root.path().join("fresh/o+r@1@1");
+        make_run_temp_dir(fresh.clone()).await.unwrap();
+        let mode = fs::metadata(fresh.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[tokio::test]
+    async fn a_run_temp_root_others_can_open_refuses_the_run() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("runs");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(make_run_temp_dir(shared.join("o+r@1@1")).await.is_err());
+
+        let link = root.path().join("link");
+        symlink(&shared, &link).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(make_run_temp_dir(link.join("o+r@1@1")).await.is_err());
+    }
+
+    #[test]
+    fn other_runs_are_the_siblings_in_the_root_only() {
+        let root = tempfile::tempdir().unwrap();
+        let (mine, other) = (root.path().join("a@1@1"), root.path().join("b@2@1"));
+        fs::create_dir(&mine).unwrap();
+        fs::create_dir(&other).unwrap();
+        assert_eq!(other_runs(root.path(), &mine), vec![other]);
+        assert!(other_runs(&mine, &root.path().join("x/y")).is_empty());
     }
 
     #[tokio::test]
