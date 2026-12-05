@@ -527,7 +527,7 @@ pub struct EngineConfig {
     pub reconcile_interval: Duration,
     /// Webhook health check interval (seconds)
     pub webhook_health_check_interval: Option<Duration>,
-    /// Maximum parallel task executions
+    /// Maximum task runs at once, and separately maximum review runs at once
     pub max_parallel: usize,
     /// Stuck task timeout for tasks with an active tmux session (seconds)
     pub stuck_timeout: u64,

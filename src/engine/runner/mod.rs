@@ -16,6 +16,7 @@
 //! - [`fallback`] — error classification and recovery strategies
 
 pub mod agent;
+pub mod build_jobs;
 pub mod context;
 pub mod fallback;
 pub mod ndjson;
