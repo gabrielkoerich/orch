@@ -1,8 +1,8 @@
 //! Copy-on-write task worktrees cloned from a per-project template by the git-cow crate, see docs/content/docs/cow-worktrees.md
 
 use crate::sys::home;
-use std::env;
 use std::path::{Path, PathBuf};
+use std::{env, fs, io};
 
 use git_cow::cleanup::{self, Action, Done, Options};
 use tokio::task;
@@ -12,7 +12,7 @@ fn template_dir(project: &str) -> anyhow::Result<PathBuf> {
 }
 
 // Called after a task PR merges and before its worktree is removed.
-// Projects with a working checkout are warmed from that checkout instead
+// Only a bare clone has a template, a project with a checkout is not warmed
 pub async fn warm_from_merged(repo_root: &Path, project: &str, wt_dir: &Path) {
     let (repo, wt) = (repo_root.to_path_buf(), wt_dir.to_path_buf());
     let Ok(template) = template_dir(project) else {
@@ -81,17 +81,19 @@ pub async fn remove_landed(repo_root: &Path, wt_dir: &Path, base: Option<&str>) 
     }
 }
 
-// Create `wt_dir` as a worktree of `branch` by cloning the project template checked out at `start`.
-// On error nothing is left behind and the caller falls back to `git worktree add`
+// Create `wt_dir` as a worktree of `branch`, an existing local branch. A project with a checkout
+// is cloned from it, a bare clone from its template checked out at `start`. False when the caller
+// falls back to `git worktree add`, an error when the path is refused and nothing may run there
 pub async fn create_worktree(
     main_dir: &Path,
     project: &str,
     wt_dir: &Path,
     branch: &str,
     start: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     if env::var("ORCH_COW_WORKTREES").is_ok_and(|v| v == "0") {
-        anyhow::bail!("disabled by ORCH_COW_WORKTREES=0");
+        tracing::debug!("copy-on-write worktrees disabled by ORCH_COW_WORKTREES=0");
+        return Ok(false);
     }
     let template = template_dir(project)?;
     let (repo, wt, branch, start) = (
@@ -100,9 +102,123 @@ pub async fn create_worktree(
         branch.to_string(),
         start.to_string(),
     );
-    task::spawn_blocking(move || git_cow::add(&repo, &template, &start, &wt, None, Some(&branch)))
-        .await??;
+    task::spawn_blocking(move || {
+        if is_bare(&repo) {
+            return match git_cow::add(&repo, &template, &start, &wt, None, Some(&branch)) {
+                Ok(()) => Ok(true),
+                Err(e) => {
+                    tracing::debug!(error = %e, "template clone failed, using git worktree add");
+                    Ok(false)
+                }
+            };
+        }
+        match clone_checkout(&repo, &wt, &branch) {
+            Ok(()) => Ok(true),
+            Err(e) if git_cow::is_refused(&e) => Err(e.into()),
+            Err(e) if git_cow::is_unsupported(&e) => {
+                tracing::debug!(error = %e, "checkout cannot be cloned, using git worktree add");
+                Ok(false)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "checkout clone failed, using git worktree add");
+                Ok(false)
+            }
+        }
+    })
+    .await?
+}
+
+fn is_bare(repo: &Path) -> bool {
+    git_cow::git(repo, &["rev-parse", "--is-bare-repository"]).is_ok_and(|v| v == "true")
+}
+
+// An empty share list keeps every hidden directory out, so local tool and agent settings never
+// reach the agent. git-cow makes a detached worktree, so the task branch is checked out after
+fn clone_checkout(repo: &Path, wt: &Path, branch: &str) -> io::Result<()> {
+    let opts = git_cow::Options {
+        share: Vec::new(),
+        ..git_cow::Options::default()
+    };
+    git_cow::add_from_checkout(repo, wt, &format!("refs/heads/{branch}"), &opts)?;
+    let res = git_cow::git(wt, &["checkout", "-q", branch]).and_then(|_| drop_hidden_in_shared(wt));
+    if res.is_err() {
+        let _ = git_cow::git(
+            repo,
+            &["worktree", "remove", "--force", &wt.to_string_lossy()],
+        );
+        let _ = fs::remove_dir_all(wt);
+    }
+    res
+}
+
+// git-cow shares whole a directory git reports ignored because each file in it is, hidden
+// entries included. A directory an ignore rule names is build output and stays whole
+fn drop_hidden_in_shared(wt: &Path) -> io::Result<()> {
+    let out = git_cow::git(
+        wt,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ],
+    )?;
+    for dir in out.lines().filter_map(|l| l.strip_suffix('/')) {
+        if dir.split('/').any(|c| c.starts_with('.'))
+            || git_cow::git(wt, &["check-ignore", "-q", dir]).is_ok()
+        {
+            continue;
+        }
+        remove_hidden(&wt.join(dir))?;
+    }
     Ok(())
+}
+
+fn remove_hidden(dir: &Path) -> io::Result<()> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            if kind.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        } else if kind.is_dir() {
+            remove_hidden(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+// A project with a checkout keeps no template, so one left by an older orch is removed. Runs at
+// startup, before any task can clone, and does nothing once the template is gone
+pub async fn remove_checkout_template(repo_root: &Path, project: &str) {
+    let repo = repo_root.to_path_buf();
+    let Ok(template) = template_dir(project) else {
+        return;
+    };
+    let res = task::spawn_blocking(move || {
+        if is_bare(&repo) || fs::symlink_metadata(&template).is_err() {
+            return Ok(None);
+        }
+        git_cow::remove_template(&repo, &template).map(|()| Some(template))
+    })
+    .await;
+    match res {
+        Ok(Ok(Some(path))) => {
+            tracing::info!(template = %path.display(), "removed the template of a project with a checkout");
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "could not remove the template of a project with a checkout");
+        }
+        Err(e) => tracing::warn!(error = %e, "template removal task failed"),
+    }
 }
 
 #[cfg(test)]
@@ -148,55 +264,73 @@ mod tests {
         (remote, project, home)
     }
 
-    #[tokio::test]
-    #[serial_test::serial(orch_home)]
-    async fn clone_gives_clean_worktree_or_falls_back() {
-        let (_remote, project, home) = repo_with_origin();
-        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
-        unsafe { env::set_var("ORCH_HOME", home.path()) };
-        let templates = home.path().join("state/templates");
-        fs::create_dir_all(&templates).unwrap();
-        let wt_dir = home.path().join("worktrees/p/task-1");
-        fs::create_dir_all(wt_dir.parent().unwrap()).unwrap();
-        sh(project.path(), &["branch", "task-1", "origin/main"]);
+    fn git_out(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
 
-        // Volumes without clone support (ext4, HFS+) take the else branch
-        let supported = git_cow::can_clone(&templates, wt_dir.parent().unwrap());
+    // Whether the checkout in `project` clones into the parent of `wt_dir`
+    fn checkout_clones(project: &Path, wt_dir: &Path) -> bool {
+        fs::create_dir_all(wt_dir.parent().unwrap()).unwrap();
+        let supported = git_cow::can_clone(&project.join(".git"), wt_dir.parent().unwrap());
         if expect_clone() {
             assert!(
                 supported,
                 "ORCH_COW_EXPECT_CLONE is set but the volume cannot clone"
             );
         }
-        let res = create_worktree(project.path(), "p", &wt_dir, "task-1", "main").await;
+        supported
+    }
+
+    fn assert_on_branch(wt: &Path, branch: &str) {
+        assert_eq!(git_out(wt, &["symbolic-ref", "--short", "HEAD"]), branch);
+        assert!(
+            git_out(wt, &["status", "--porcelain"]).is_empty(),
+            "clone must have a clean index"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(orch_home)]
+    async fn checkout_clone_is_on_the_task_branch_with_no_template() {
+        let (_remote, project, home) = repo_with_origin();
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::set_var("ORCH_HOME", home.path()) };
+        let wt_dir = home.path().join("worktrees/p/task-1");
+        sh(project.path(), &["branch", "task-1", "origin/main"]);
+
+        // Volumes without clone support (ext4, HFS+) fall back to git worktree add
+        let supported = checkout_clones(project.path(), &wt_dir);
+        let cloned = create_worktree(project.path(), "p", &wt_dir, "task-1", "origin/main")
+            .await
+            .unwrap();
+        assert_eq!(cloned, supported);
         if supported {
-            res.expect("clone path should succeed");
             assert_eq!(fs::read_to_string(wt_dir.join("a.txt")).unwrap(), "a\n");
-            let status = Command::new("git")
-                .args(["status", "--porcelain"])
-                .current_dir(&wt_dir)
-                .output()
-                .unwrap();
-            assert!(status.stdout.is_empty(), "clone must have a clean index");
+            assert_on_branch(&wt_dir, "task-1");
             assert!(super::super::worktree::validate_worktree_gitdir(&wt_dir).await);
         } else {
-            assert!(res.is_err());
             assert!(!wt_dir.exists(), "failed clone must leave no directory");
         }
+        assert!(
+            !home.path().join("state/templates").exists(),
+            "a project with a checkout gets no template"
+        );
         // SAFETY: nextest runs each test in its own process, so no other test touches the environment
         unsafe { env::remove_var("ORCH_HOME") };
     }
 
     #[tokio::test]
     #[serial_test::serial(orch_home)]
-    async fn branch_differing_from_template_gets_its_own_files() {
+    async fn checkout_clone_gets_the_files_of_the_task_branch() {
         let (_remote, project, home) = repo_with_origin();
         // SAFETY: nextest runs each test in its own process, so no other test touches the environment
         unsafe { env::set_var("ORCH_HOME", home.path()) };
-        let templates = home.path().join("state/templates");
-        fs::create_dir_all(&templates).unwrap();
         let wt_dir = home.path().join("worktrees/p/task-3");
-        fs::create_dir_all(wt_dir.parent().unwrap()).unwrap();
 
         // Task branch: a.txt changed, b.txt added, d.txt deleted
         sh(
@@ -208,31 +342,21 @@ mod tests {
         fs::remove_file(project.path().join("d.txt")).unwrap();
         sh(project.path(), &["add", "-A"]);
         sh(project.path(), &["commit", "-m", "task"]);
-        sh(project.path(), &["checkout", "-q", "--detach"]);
+        sh(project.path(), &["checkout", "-q", "main"]);
 
-        let supported = git_cow::can_clone(&templates, wt_dir.parent().unwrap());
-        if expect_clone() {
+        if checkout_clones(project.path(), &wt_dir) {
             assert!(
-                supported,
-                "ORCH_COW_EXPECT_CLONE is set but the volume cannot clone"
+                create_worktree(project.path(), "p", &wt_dir, "task-3", "origin/main")
+                    .await
+                    .unwrap()
             );
-        }
-        if supported {
-            create_worktree(project.path(), "p", &wt_dir, "task-3", "main")
-                .await
-                .expect("clone path should succeed");
             assert_eq!(
                 fs::read_to_string(wt_dir.join("a.txt")).unwrap(),
                 "changed\n"
             );
             assert_eq!(fs::read_to_string(wt_dir.join("b.txt")).unwrap(), "b\n");
             assert!(!wt_dir.join("d.txt").exists());
-            let status = Command::new("git")
-                .args(["status", "--porcelain"])
-                .current_dir(&wt_dir)
-                .output()
-                .unwrap();
-            assert!(status.stdout.is_empty(), "clone must have a clean index");
+            assert_on_branch(&wt_dir, "task-3");
         }
         // SAFETY: nextest runs each test in its own process, so no other test touches the environment
         unsafe { env::remove_var("ORCH_HOME") };
@@ -240,81 +364,184 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(orch_home)]
-    async fn checkout_ignored_dirs_reach_template_and_clone() {
+    async fn checkout_clone_shares_ignored_dirs_and_nothing_else() {
         let (_remote, project, home) = repo_with_origin();
+        let root = project.path();
         fs::write(
-            project.path().join(".gitignore"),
-            "out/\n.env\n.local/\nnode/\n",
+            root.join(".gitignore"),
+            "out/\n.env\n.local/\nnode/\n*.log\n",
         )
         .unwrap();
-        sh(project.path(), &["add", "."]);
-        sh(project.path(), &["commit", "-m", "ignore"]);
-        sh(project.path(), &["push", "origin", "HEAD:main"]);
-        sh(project.path(), &["fetch", "origin"]);
-        fs::create_dir_all(project.path().join("out/sub")).unwrap();
-        fs::write(project.path().join("out/sub/dep.bin"), "dep\n").unwrap();
-        fs::create_dir_all(project.path().join(".local")).unwrap();
-        fs::write(project.path().join(".local/settings"), "x\n").unwrap();
-        fs::create_dir_all(project.path().join("pkg/a/node")).unwrap();
-        fs::write(project.path().join("pkg/a/node/dep.bin"), "nested\n").unwrap();
-        fs::create_dir_all(project.path().join("pkg/a/.hidden/node")).unwrap();
-        fs::write(project.path().join("pkg/a/.hidden/node/x"), "x\n").unwrap();
-        fs::write(project.path().join("pkg/a/keep.txt"), "k\n").unwrap();
-        fs::write(project.path().join(".env"), "secret\n").unwrap();
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::write(root.join("pkg/keep.txt"), "k\n").unwrap();
+        sh(root, &["add", "."]);
+        sh(root, &["commit", "-m", "ignore"]);
+        sh(root, &["push", "origin", "HEAD:main"]);
+        sh(root, &["fetch", "origin"]);
+        // Build output, at the top and nested
+        fs::create_dir_all(root.join("out/sub")).unwrap();
+        fs::write(root.join("out/sub/dep.bin"), "dep\n").unwrap();
+        fs::create_dir_all(root.join("pkg/node")).unwrap();
+        fs::write(root.join("pkg/node/dep.bin"), "nested\n").unwrap();
+        // Hidden ignored dirs, at the top and inside a tracked dir
+        fs::create_dir_all(root.join(".local")).unwrap();
+        fs::write(root.join(".local/settings"), "x\n").unwrap();
+        fs::create_dir_all(root.join("pkg/.hidden/node")).unwrap();
+        fs::write(root.join("pkg/.hidden/node/x"), "x\n").unwrap();
+        // A dir git reports ignored because each file in it is, with a hidden dir inside
+        fs::create_dir_all(root.join("logs/.private")).unwrap();
+        fs::write(root.join("logs/run.log"), "log\n").unwrap();
+        fs::write(root.join("logs/.private/key.log"), "key\n").unwrap();
+        // Not on the branch: an edit, an untracked file and loose ignored files
+        fs::write(root.join("a.txt"), "edited\n").unwrap();
+        fs::write(root.join("untracked.txt"), "u\n").unwrap();
+        fs::write(root.join(".env"), "local\n").unwrap();
+        fs::write(root.join("loose.log"), "l\n").unwrap();
 
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::set_var("ORCH_HOME", home.path()) };
+        let wt = home.path().join("worktrees/p/task-4");
+        sh(root, &["branch", "task-4", "origin/main"]);
+
+        if checkout_clones(root, &wt) {
+            assert!(
+                create_worktree(root, "p", &wt, "task-4", "origin/main")
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                fs::read_to_string(wt.join("out/sub/dep.bin")).unwrap(),
+                "dep\n"
+            );
+            assert_eq!(
+                fs::read_to_string(wt.join("pkg/node/dep.bin")).unwrap(),
+                "nested\n"
+            );
+            assert_eq!(
+                fs::read_to_string(wt.join("logs/run.log")).unwrap(),
+                "log\n"
+            );
+            assert_eq!(fs::read_to_string(wt.join("a.txt")).unwrap(), "a\n");
+            assert!(!wt.join("untracked.txt").exists(), "untracked file copied");
+            assert!(!wt.join(".env").exists(), "loose ignored file copied");
+            assert!(!wt.join("loose.log").exists(), "loose ignored file copied");
+            assert!(!wt.join(".local").exists(), "hidden dir copied");
+            assert!(!wt.join("pkg/.hidden").exists(), "nested hidden dir copied");
+            assert!(
+                !wt.join("logs/.private").exists(),
+                "hidden dir inside an ignored dir copied"
+            );
+            assert_on_branch(&wt, "task-4");
+            assert!(!home.path().join("state/templates").exists());
+            // The checkout keeps its own files
+            assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "edited\n");
+            assert!(root.join("logs/.private/key.log").exists());
+        }
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::remove_var("ORCH_HOME") };
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(orch_home)]
+    async fn checkout_clone_keeps_hidden_entries_of_a_dir_an_ignore_rule_names() {
+        let (_remote, project, home) = repo_with_origin();
+        let root = project.path();
+        fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        sh(root, &["add", "."]);
+        sh(root, &["commit", "-m", "ignore"]);
+        sh(root, &["push", "origin", "HEAD:main"]);
+        sh(root, &["fetch", "origin"]);
+        // Build tools keep state in hidden entries of their output, such as cargo's .fingerprint
+        fs::create_dir_all(root.join("target/debug/.fingerprint")).unwrap();
+        fs::write(root.join("target/debug/.fingerprint/f"), "f\n").unwrap();
+
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::set_var("ORCH_HOME", home.path()) };
+        let wt = home.path().join("worktrees/p/task-10");
+        sh(root, &["branch", "task-10", "origin/main"]);
+        if checkout_clones(root, &wt) {
+            assert!(
+                create_worktree(root, "p", &wt, "task-10", "origin/main")
+                    .await
+                    .unwrap()
+            );
+            assert!(wt.join("target/debug/.fingerprint/f").exists());
+        }
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::remove_var("ORCH_HOME") };
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(orch_home)]
+    async fn checkout_clone_without_ignored_dirs_writes_no_template_when_done() {
+        let (_remote, project, home) = repo_with_origin();
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::set_var("ORCH_HOME", home.path()) };
+        let wt = home.path().join("worktrees/p/task-11");
+        sh(project.path(), &["branch", "task-11", "origin/main"]);
+        if checkout_clones(project.path(), &wt) {
+            assert!(
+                create_worktree(project.path(), "p", &wt, "task-11", "origin/main")
+                    .await
+                    .unwrap()
+            );
+            assert_on_branch(&wt, "task-11");
+            fs::create_dir_all(wt.join("out")).unwrap();
+            fs::write(wt.join("out/dep.bin"), "dep\n").unwrap();
+            warm_from_merged(project.path(), "p", &wt).await;
+            assert!(!home.path().join("state/templates").exists());
+        }
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::remove_var("ORCH_HOME") };
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(orch_home)]
+    async fn startup_removes_the_template_of_a_checkout_and_keeps_a_bare_one() {
+        let (remote, project, home) = repo_with_origin();
+        let bare = home.path().join("bare.git");
+        sh(
+            home.path(),
+            &[
+                "clone",
+                "--bare",
+                remote.path().to_str().unwrap(),
+                "bare.git",
+            ],
+        );
         // SAFETY: nextest runs each test in its own process, so no other test touches the environment
         unsafe { env::set_var("ORCH_HOME", home.path()) };
         let templates = home.path().join("state/templates");
         fs::create_dir_all(&templates).unwrap();
-        let wt_dir = home.path().join("worktrees/p/task-4");
-        fs::create_dir_all(wt_dir.parent().unwrap()).unwrap();
-        sh(project.path(), &["branch", "task-4", "origin/main"]);
+        let wt_p = home.path().join("worktrees/p/old-p");
+        let wt_b = home.path().join("worktrees/pb/old-b");
+        fs::create_dir_all(wt_p.parent().unwrap()).unwrap();
+        if git_cow::can_clone(&templates, wt_p.parent().unwrap()) {
+            // The templates an older orch made for both kinds of project
+            let (p, pb) = (templates.join("p"), templates.join("pb"));
+            git_cow::add(
+                project.path(),
+                &p,
+                "origin/main",
+                &wt_p,
+                Some("old-p"),
+                None,
+            )
+            .unwrap();
+            git_cow::add(&bare, &pb, "main", &wt_b, Some("old-b"), None).unwrap();
+            assert!(p.join("a.txt").exists());
 
-        let supported = git_cow::can_clone(&templates, wt_dir.parent().unwrap());
-        if expect_clone() {
+            remove_checkout_template(project.path(), "p").await;
+            remove_checkout_template(&bare, "pb").await;
+            assert!(!p.exists());
+            assert!(pb.join("a.txt").exists());
             assert!(
-                supported,
-                "ORCH_COW_EXPECT_CLONE is set but the volume cannot clone"
+                !git_out(project.path(), &["worktree", "list"]).contains("templates"),
+                "the template's worktree entry must go too"
             );
-        }
-        if supported {
-            create_worktree(project.path(), "p", &wt_dir, "task-4", "main")
-                .await
-                .expect("clone path should succeed");
-            let tpl = templates.join("p");
-            for root in [&tpl, &wt_dir] {
-                assert_eq!(
-                    fs::read_to_string(root.join("out/sub/dep.bin")).unwrap(),
-                    "dep\n"
-                );
-                assert!(!root.join(".env").exists(), "loose ignored file was copied");
-                assert!(!root.join(".local").exists(), "hidden dir was copied");
-                assert!(
-                    !root.join("pkg/a/.hidden").exists(),
-                    "nested hidden dir was copied"
-                );
-                assert_eq!(
-                    fs::read_to_string(root.join("pkg/a/node/dep.bin")).unwrap(),
-                    "nested\n"
-                );
-            }
-            // The worktree keeps its own gitdir
-            assert!(wt_dir.join(".git").is_file());
-            assert_ne!(
-                fs::read_to_string(wt_dir.join(".git")).unwrap(),
-                fs::read_to_string(tpl.join(".git")).unwrap()
-            );
-            // git-cow warms the template from the checkout at most once an hour, so a second task
-            // right after the first keeps the build output the template already has
-            fs::remove_file(project.path().join("out/sub/dep.bin")).unwrap();
-            fs::write(project.path().join("out/new.bin"), "new\n").unwrap();
-            let wt2 = home.path().join("worktrees/p/task-5");
-            sh(project.path(), &["branch", "task-5", "origin/main"]);
-            create_worktree(project.path(), "p", &wt2, "task-5", "main")
-                .await
-                .unwrap();
-            assert!(wt2.join("out/sub/dep.bin").exists());
-            assert!(!wt2.join("out/new.bin").exists());
+            // A second start finds nothing to remove, and task worktrees stay
+            remove_checkout_template(project.path(), "p").await;
+            assert!(wt_p.join("a.txt").exists());
         }
         // SAFETY: nextest runs each test in its own process, so no other test touches the environment
         unsafe { env::remove_var("ORCH_HOME") };
@@ -355,9 +582,11 @@ mod tests {
             );
         }
         if supported {
-            create_worktree(&bare, "pb", &wt_dir, "task-6", "main")
-                .await
-                .expect("clone path should succeed");
+            assert!(
+                create_worktree(&bare, "pb", &wt_dir, "task-6", "main")
+                    .await
+                    .unwrap()
+            );
             let tpl = templates.join("pb");
             assert!(!tpl.join("out").exists());
 
@@ -467,7 +696,7 @@ mod tests {
         unsafe { env::remove_var("ORCH_COW_WORKTREES") };
         // SAFETY: nextest runs each test in its own process, so no other test touches the environment
         unsafe { env::remove_var("ORCH_HOME") };
-        assert!(res.is_err());
+        assert!(!res.unwrap());
         assert!(!wt_dir.exists());
     }
 }

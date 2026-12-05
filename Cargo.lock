@@ -968,9 +968,9 @@ dependencies = [
 
 [[package]]
 name = "git-cow"
-version = "0.6.1"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "498835713fcfe65a55b0b7b5bf0da2c8630b459434cd9a0bc03addb9e06788f2"
+checksum = "1309397f89fb2011bf6e7123d7e3fd96f08d36cc4e98ffb5a48e99cc0df9525c"
 
 [[package]]
 name = "h2"
