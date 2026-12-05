@@ -54,7 +54,7 @@ A decision needs a majority of voters, so voters must be machines that stay on. 
 The voters elect the leader. You do not set it, and openraft 0.9 cannot hand leadership over on request. You choose who can lead through the roles:
 
 - Only a voter without `witness: true` can become leader.
-- A witness votes but never starts an election, so it never leads.
+- A witness votes but never starts an election, so it never leads. A machine that led and restarts as a witness comes back as a follower, and another voter takes the lead.
 - A learner never votes and never leads.
 
 So to keep the leader on two always-on machines, make them the two voters that can lead and add a witness as the third vote. The leader stays leader until it stops or loses its connection to the majority. Then the other voter takes over within about eight seconds.
