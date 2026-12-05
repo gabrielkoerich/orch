@@ -26,6 +26,7 @@ use crate::config;
 use crate::engine::EngineConfig;
 use crate::engine::review::auto_merge::block_closed_approved_pr;
 use crate::engine::review::auto_merge::{dedup_reviews, handle_review_changes};
+use crate::engine::runner;
 use crate::engine::tasks::TaskManager;
 use crate::github::http::{GhHttp, PrReviewBatchData};
 use crate::github::types::{GitHubComment, GitHubReviewComment, PullRequestReview};
@@ -333,16 +334,7 @@ pub(crate) async fn review_open_prs(
             } else if task_info.stored.status == TaskStatus::Approved {
                 block_closed_approved_pr(task_manager, &task_info.task.id).await;
             } else {
-                let max_reroutes: u32 = config::get("workflow.max_reroute_attempts")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .or_else(|| {
-                        config::get("workflow.max_attempts")
-                            .ok()
-                            .and_then(|s| s.parse().ok())
-                    })
-                    .unwrap_or(3)
-                    .max(1);
+                let max_reroutes: u32 = runner::max_reroute_attempts().max(1);
 
                 // Avoid incrementing persistent reroute counters when the last
                 // store error indicates a transient GitHub 5xx/transport failure.
