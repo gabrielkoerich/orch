@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::env;
 use std::fs as std_fs;
+use std::io;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
@@ -40,6 +41,7 @@ use crate::engine;
 use crate::engine::git::cow;
 use crate::engine::git::git_ops;
 use crate::engine::git::screenshots::SCREENSHOTS_BRANCH;
+use crate::engine::git::trash;
 use crate::engine::git::worktree;
 use crate::github::http::GhHttp;
 use crate::sys::home;
@@ -785,7 +787,12 @@ async fn cleanup_task_worktree_with_opts_impl(
                 worktree = %wt.display(),
                 "worktree has broken git metadata — force-removing directory without git operations"
             );
-            match fs::remove_dir_all(&wt).await {
+            let moved = trash::move_aside(&wt).await;
+            let res = match moved {
+                Ok(()) => Ok(()),
+                Err(_) => fs::remove_dir_all(&wt).await,
+            };
+            match res {
                 Ok(()) => {
                     did_clean = true;
                 }
@@ -1193,11 +1200,90 @@ async fn remove_worktree_and_branch_unchecked(
     repo_root: &Path,
     keep_remote_branch: bool,
 ) -> bool {
-    let wt_str = wt.to_string_lossy().to_string();
     let repo_root_str = repo_root.to_string_lossy();
 
     // Remove worktree FIRST, then delete the branch.
     // Git refuses to remove a worktree if its branch is already deleted.
+    // A rename into the trash is one file event, `git worktree prune` below drops its metadata
+    let moved = if is_registered_worktree(repo_root, wt).await {
+        trash::move_aside(wt).await
+    } else {
+        Err(io::Error::other("not a registered worktree"))
+    };
+    match moved {
+        Ok(()) => tracing::info!(task_id, path = %wt.display(), "worktree moved to the trash"),
+        Err(e) => {
+            tracing::debug!(task_id, path = %wt.display(), err = %e, "worktree not moved to the trash, removing it in place");
+            remove_worktree_in_place(task_id, wt, repo_root).await;
+        }
+    }
+
+    // Prune stale .git/worktrees/ entries left behind after removal.
+    if let Err(e) = Command::new("git")
+        .args(["-C", repo_root_str.as_ref(), "worktree", "prune"])
+        .output_with_context()
+        .await
+    {
+        tracing::warn!(task_id, err = %e, "git worktree prune failed — stale metadata may persist");
+    }
+
+    // Delete local and remote branch from the main repo root (worktree is already gone).
+    // When keep_remote_branch is set, only delete the local branch — the remote stays
+    // so any linked PR remains open for human review.
+    if let Some(br) = branch {
+        if keep_remote_branch {
+            delete_local_branch(task_id, br, repo_root).await;
+        } else {
+            delete_branches(task_id, br, repo_root).await;
+        }
+    }
+
+    // Definitively check: is the worktree directory actually gone?
+    match fs::try_exists(wt).await {
+        Ok(false) => true, // confirmed gone
+        Ok(true) => false, // still there
+        Err(e) => {
+            tracing::warn!(task_id, err = %e, "try_exists failed — assuming worktree still present");
+            false // conservative: don't claim success
+        }
+    }
+}
+
+/// Whether git lists `wt` as a linked worktree of `repo_root`, the check `git worktree remove` makes
+async fn is_registered_worktree(repo_root: &Path, wt: &Path) -> bool {
+    let Some(out) = git_in(repo_root, &["worktree", "list", "--porcelain"]).await else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let want = fs::canonicalize(wt)
+        .await
+        .unwrap_or_else(|_| wt.to_path_buf());
+    // The first entry is the main worktree, which `git worktree remove` refuses
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout
+        .lines()
+        .filter(|l| l.starts_with("worktree "))
+        .skip(1)
+    {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            let path = Path::new(path);
+            let have = fs::canonicalize(path)
+                .await
+                .unwrap_or_else(|_| path.to_path_buf());
+            if have == want {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `git worktree remove` and a delete in place, for a worktree the trash could not take
+async fn remove_worktree_in_place(task_id: &str, wt: &Path, repo_root: &Path) {
+    let wt_str = wt.to_string_lossy().to_string();
+    let repo_root_str = repo_root.to_string_lossy();
     let remove_result = Command::new("git")
         .args([
             "-C",
@@ -1314,36 +1400,6 @@ async fn remove_worktree_and_branch_unchecked(
         }
         Err(e) => {
             tracing::warn!(task_id, err = %e, "failed to remove worktree");
-        }
-    }
-
-    // Prune stale .git/worktrees/ entries left behind after removal.
-    if let Err(e) = Command::new("git")
-        .args(["-C", repo_root_str.as_ref(), "worktree", "prune"])
-        .output_with_context()
-        .await
-    {
-        tracing::warn!(task_id, err = %e, "git worktree prune failed — stale metadata may persist");
-    }
-
-    // Delete local and remote branch from the main repo root (worktree is already gone).
-    // When keep_remote_branch is set, only delete the local branch — the remote stays
-    // so any linked PR remains open for human review.
-    if let Some(br) = branch {
-        if keep_remote_branch {
-            delete_local_branch(task_id, br, repo_root).await;
-        } else {
-            delete_branches(task_id, br, repo_root).await;
-        }
-    }
-
-    // Definitively check: is the worktree directory actually gone?
-    match fs::try_exists(wt).await {
-        Ok(false) => true, // confirmed gone
-        Ok(true) => false, // still there
-        Err(e) => {
-            tracing::warn!(task_id, err = %e, "try_exists failed — assuming worktree still present");
-            false // conservative: don't claim success
         }
     }
 }
