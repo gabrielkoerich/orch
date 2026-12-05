@@ -43,6 +43,7 @@ use crate::engine::tasks::events;
 use crate::engine::tick::repo_context::REPO_CONTEXT;
 use crate::github::app;
 use crate::github::http::GhHttp;
+use crate::store::cluster::Node;
 use crate::store::{TaskStatus, TaskStore};
 use crate::sys::tmux::TmuxManager;
 use runner::WeightSignal;
@@ -990,7 +991,9 @@ pub(crate) async fn sync_cluster_projects(
     contents: Option<&Arc<dyn cluster_projects::Contents>>,
 ) {
     // A witness never leads and runs nothing, so it serves no project
-    if config::get_global("cluster.witness").is_ok_and(|w| w == "true") {
+    if config::get_global("cluster.witness").is_ok_and(|w| w == "true")
+        || store.node().is_some_and(Node::no_github_login)
+    {
         return;
     }
 
