@@ -1775,6 +1775,112 @@ fn entries_behind_counts_from_the_last_confirmed_index() {
     assert_eq!(entries_behind(Some(5), Some(9)), Some(0));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_that_restarts_as_a_witness_gives_up_the_lead() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (voters, mut listeners) = voters(3).await;
+    let mut members = BTreeMap::new();
+    for id in 1..=3 {
+        // Nodes 1 and 2 may lead, node 3 is a witness
+        let m = start_member(
+            dirs[usize::try_from(id - 1).unwrap()].path(),
+            id,
+            &voters,
+            "s3cret",
+            id != 3,
+            listeners.remove(&id).unwrap(),
+        )
+        .await;
+        members.insert(id, m);
+    }
+    let first = leader_of(&members).await;
+    assert_ne!(first, 3);
+    let other = if first == 1 { 2 } else { 1 };
+
+    // Back in less time than the others wait before an election, as a service restart is
+    members.remove(&first).unwrap().node.stop().await;
+    let again = start_member(
+        dirs[usize::try_from(first - 1).unwrap()].path(),
+        first,
+        &voters,
+        "s3cret",
+        false,
+        // The stopped node released its port, so a restart binds it again
+        TcpListener::bind(&voters[&first]).await.unwrap(),
+    )
+    .await;
+    members.insert(first, again);
+
+    // It stored a vote that made it leader, and must not take the lead back from it
+    assert!(
+        !members[&first].node.is_leader(),
+        "a witness leads after its restart"
+    );
+    let mut led = None;
+    for _ in 0..120 {
+        if members[&other].node.is_leader() {
+            led = Some(other);
+            break;
+        }
+
+        time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        led,
+        Some(other),
+        "the voter that may lead did not take over"
+    );
+    assert!(!members[&first].node.is_leader());
+    for (_, m) in members {
+        m.node.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_that_restarts_and_may_lead_keeps_the_lead() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (voters, mut listeners) = voters(3).await;
+    let mut members = BTreeMap::new();
+    for id in 1..=3 {
+        // Only node 1 may lead, so nobody takes over while it is down
+        let m = start_member(
+            dirs[usize::try_from(id - 1).unwrap()].path(),
+            id,
+            &voters,
+            "s3cret",
+            id == 1,
+            listeners.remove(&id).unwrap(),
+        )
+        .await;
+        members.insert(id, m);
+    }
+    assert_eq!(leader_of(&members).await, 1);
+
+    members.remove(&1).unwrap().node.stop().await;
+    let again = start_member(
+        dirs[0].path(),
+        1,
+        &voters,
+        "s3cret",
+        true,
+        TcpListener::bind(&voters[&1]).await.unwrap(),
+    )
+    .await;
+
+    // The stored vote is untouched for a node that may lead, so it is leader again at once
+    assert!(again.node.is_leader(), "a restarted leader lost the lead");
+    members.insert(1, again);
+    let id = members[&1]
+        .store
+        .create(&new_task("after", ""))
+        .await
+        .unwrap();
+    assert_eq!(wait_for_task(&members[&2].store, id).await.title, "after");
+    for (_, m) in members {
+        m.node.stop().await;
+    }
+}
+
 fn is_dep_write(cmd: &Command) -> bool {
     match cmd {
         Command::DepBlockClaim { .. }

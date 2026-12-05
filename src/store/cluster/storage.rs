@@ -156,6 +156,26 @@ impl RaftStore {
         ))
     }
 
+    /**
+     * Make a node that may not lead come back as a follower. openraft restores a leader from its
+     * own committed vote when it starts and never reads `enable_elect` there, so a leader that
+     * restarts as a witness would keep the lead. Without the committed flag the node only voted for
+     * itself in that term, which is how plain Raft restarts a leader, and the others elect in a
+     * later term. Returns true when the vote was changed
+     **/
+    pub(crate) async fn forget_own_lead(&self, id: NodeId) -> Result<bool, Err> {
+        let Some(vote) = self.get::<Vote<NodeId>>("vote").await? else {
+            return Ok(false);
+        };
+        if !vote.is_committed() || vote.leader_id().voted_for() != Some(id) {
+            return Ok(false);
+        }
+
+        self.put("vote", &Vote::new(vote.leader_id().get_term(), id))
+            .await?;
+        Ok(true)
+    }
+
     async fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, Err> {
         let v: Option<(String,)> = sqlx::query_as("SELECT value FROM meta WHERE key = ?")
             .bind(key)
