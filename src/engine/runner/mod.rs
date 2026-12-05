@@ -317,10 +317,18 @@ fn parse_success_output(
             if let Some(e) = agents::patterns::detect_model_unavailable(&agent_result.result_text) {
                 return Err(e);
             }
+            // OpenCode stringifies NetworkError into result_text, keep the type
+            // so fallback retries the same agent instead of AgentFailed (#4315)
+            if let Some(e) = agents::patterns::detect_network_error(&agent_result.result_text) {
+                return Err(e);
+            }
             // Grok puts "the wait for background work ran out" in errors[] and
             // exits 1. That is a timeout, so handle_failover retries
             let classified = agent_runner.classify_error(1, raw_stdout, "");
-            if matches!(classified, agents::AgentError::Timeout { .. }) {
+            if matches!(
+                classified,
+                agents::AgentError::Timeout { .. } | agents::AgentError::NetworkError { .. }
+            ) {
                 return Err(classified);
             }
             return Err(agents::AgentError::AgentFailed {
