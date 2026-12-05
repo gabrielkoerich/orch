@@ -9,9 +9,9 @@ use crate::backends::{BlockedByFetch, ExternalBackend, ExternalId, PullRequestCo
 use crate::channels::notification::TaskNotification;
 use crate::channels::transport::Transport;
 use crate::engine;
-use crate::store::dependencies::blocked_external_from_body;
+use crate::plan::{HUMAN_LABEL, NO_AGENT_LABEL};
 use crate::store::{
-    BlockerSnapshot, DepSource, NewDependency, ObservedPullRequest, TaskDependency, TaskStore,
+    BlockerSnapshot, DepSource, NewDependency, ObservedPullRequest, TaskStore,
     blocker_failure_kind, blocker_is_satisfied, dep_label,
 };
 use std::collections::hash_map::DefaultHasher;
@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
 
 // Twice the default engine.sync_interval so ingest writes the stamp before this cache expires
 const DEP_SYNC_TTL_SECS: i64 = 90;
+// Persist `dep_synced_at` at most this often. The 90s pace lives in memory on the leader
+const DEP_SYNC_STAMP_WRITE_SECS: i64 = 300;
 // Each pass costs one to four REST calls per open blocker, so 40 blockers at 45s would pass 5000 an hour
 const BLOCKER_REFRESH_TTL_SECS: i64 = 300;
 // Every entry is first read in the same tick after a restart, so a fixed TTL expires them together
@@ -334,19 +336,9 @@ pub async fn sync_issue_dependencies(
             });
         }
     }
-    // A replicated write with the same rows still fills the raft log
-    if !same_dependency_rows(&existing, &rows) {
-        store.replace_dependencies(task_id, &rows).await?;
-        store.link_known_task(task_id, repo, issue_number).await?;
-    }
-    // Ingest and the tick share this stamp, so one read per issue covers both within the TTL
-    let now = now_ts();
-    if let Err(err) = store
-        .kv_set(&format!("dep_synced_at:{task_id}"), &now.to_string())
-        .await
-    {
-        tracing::warn!(task_id, err = %err, "failed to cache dependency sync time");
-    }
+    store.replace_dependencies(task_id, &rows).await?;
+    store.link_known_task(task_id, repo, issue_number).await?;
+    stamp_dep_sync(store, task_id, now_ts()).await;
     Ok(SyncOutcome {
         cache: true,
         unreachable: false,
@@ -377,7 +369,8 @@ async fn note_live_blocker_issue_state(
 pub async fn apply_claim_gates(store: &TaskStore) -> anyhow::Result<()> {
     let tasks = store.list_schedulable().await?;
     for task in tasks {
-        if !claim_needs_write(store, task.id, &task.status, &task.body).await? {
+        // A task routing never picks up needs no gate, a waiting one still gets released
+        if task.status != "waiting" && skips_held_task(&task.labels) {
             continue;
         }
         store.block_claim_if_waiting(task.id).await?;
@@ -385,42 +378,48 @@ pub async fn apply_claim_gates(store: &TaskStore) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn claim_needs_write(
-    store: &TaskStore,
-    task_id: i64,
-    status: &str,
-    body: &str,
-) -> anyhow::Result<bool> {
-    let has_unmet = !store.unmet_blocker_labels(task_id).await?.is_empty()
-        || !blocked_external_from_body(body).is_empty();
-    Ok(if has_unmet {
-        status != "waiting"
-    } else {
-        status == "waiting"
-    })
+fn skips_held_task(labels: &[String]) -> bool {
+    labels
+        .iter()
+        .any(|label| label == NO_AGENT_LABEL || label == HUMAN_LABEL)
 }
 
-fn same_dependency_rows(existing: &[TaskDependency], rows: &[NewDependency]) -> bool {
-    if existing.len() != rows.len() {
-        return false;
+async fn recently_synced(store: &TaskStore, task_id: i64, now: i64) -> bool {
+    if let Some(prev) = store.last_dep_sync(task_id)
+        && now.saturating_sub(prev) < DEP_SYNC_TTL_SECS
+    {
+        return true;
     }
-    let mut have: Vec<(&str, i64, &str)> = existing
-        .iter()
-        .map(|dep| {
-            (
-                dep.depends_on_repo.as_str(),
-                dep.depends_on_number,
-                dep.source.as_str(),
-            )
-        })
-        .collect();
-    let mut want: Vec<(&str, i64, &str)> = rows
-        .iter()
-        .map(|dep| (dep.repo.as_str(), dep.number, dep.source.as_str()))
-        .collect();
-    have.sort_unstable();
-    want.sort_unstable();
-    have == want
+    let Ok(Some(prev)) = store.kv_get(&format!("dep_synced_at:{task_id}")).await else {
+        return false;
+    };
+    let Ok(prev) = prev.parse::<i64>() else {
+        return false;
+    };
+    store.remember_dep_sync(task_id, prev);
+    now.saturating_sub(prev) < DEP_SYNC_TTL_SECS
+}
+
+async fn stamp_dep_sync(store: &TaskStore, task_id: i64, now: i64) {
+    store.remember_dep_sync(task_id, now);
+    let key = format!("dep_synced_at:{task_id}");
+    let persist = match store.kv_get(&key).await {
+        Ok(Some(prev)) => prev
+            .parse::<i64>()
+            .ok()
+            .is_none_or(|prev| now.saturating_sub(prev) >= DEP_SYNC_STAMP_WRITE_SECS),
+        Ok(None) => true,
+        Err(err) => {
+            tracing::warn!(task_id, err = %err, "failed to read dependency sync time");
+            true
+        }
+    };
+    if !persist {
+        return;
+    }
+    if let Err(err) = store.kv_set(&key, &now.to_string()).await {
+        tracing::warn!(task_id, err = %err, "failed to cache dependency sync time");
+    }
 }
 
 /// Refresh blocked-by links for schedulable tasks, then hold or release them.
@@ -444,11 +443,7 @@ pub async fn reconcile_dependencies(
         else {
             continue;
         };
-        let key = format!("dep_synced_at:{}", task.id);
-        if let Ok(Some(prev)) = store.kv_get(&key).await
-            && let Ok(prev) = prev.parse::<i64>()
-            && now.saturating_sub(prev) < DEP_SYNC_TTL_SECS
-        {
+        if recently_synced(store, task.id, now).await {
             continue;
         }
         match sync_issue_dependencies(

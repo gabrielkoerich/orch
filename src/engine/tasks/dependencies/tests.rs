@@ -1441,6 +1441,65 @@ async fn sync_skips_replace_and_link_when_rows_match() {
         .await
         .unwrap();
     assert_eq!(dep_replace_or_link(&store), 0);
+    assert!(store.recorded_writes().iter().all(
+        |cmd| !matches!(cmd, Command::KvSet { key, .. } if key.starts_with("dep_synced_at:"))
+    ));
+}
+
+#[tokio::test]
+async fn apply_claim_gates_skips_no_agent_tasks() {
+    let store = TaskStore::open_memory().await.unwrap();
+    let id = store
+        .create(&NewTask {
+            external_id: Some("2".into()),
+            repo: "owner/repo".into(),
+            origin: "github".into(),
+            title: "held".into(),
+            labels: vec!["no-agent".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store
+        .replace_dependencies(
+            id,
+            &[NewDependency {
+                repo: "owner/repo".into(),
+                number: 1,
+                source: DepSource::Cli,
+            }],
+        )
+        .await
+        .unwrap();
+    store.clear_recorded_writes();
+    apply_claim_gates(&store).await.unwrap();
+    assert_eq!(dep_block_claims(&store), 0);
+    assert_eq!(store.get(id).await.unwrap().status, TaskStatus::New);
+}
+
+#[tokio::test]
+async fn dep_synced_at_is_written_at_most_every_few_minutes() {
+    let store = TaskStore::open_memory().await.unwrap();
+    let b = insert(&store, "owner/repo", "2", "B", "").await;
+    let t0 = 1_700_000_000;
+    let _now = TestNowGuard::set(t0);
+    let backend = ScriptedBackend::new(HashMap::new());
+    sync_issue_dependencies(&backend, &store, b, "owner/repo", Some(2), "")
+        .await
+        .unwrap();
+    store.clear_recorded_writes();
+    TEST_NOW_TS.store(t0 + 90, Ordering::Relaxed);
+    sync_issue_dependencies(&backend, &store, b, "owner/repo", Some(2), "")
+        .await
+        .unwrap();
+    assert!(store.recorded_writes().iter().all(
+        |cmd| !matches!(cmd, Command::KvSet { key, .. } if key.starts_with("dep_synced_at:"))
+    ));
+    TEST_NOW_TS.store(t0 + 300, Ordering::Relaxed);
+    store.clear_recorded_writes();
+    sync_issue_dependencies(&backend, &store, b, "owner/repo", Some(2), "")
+        .await
+        .unwrap();
     assert!(
         store.recorded_writes().iter().any(
             |cmd| matches!(cmd, Command::KvSet { key, .. } if key.starts_with("dep_synced_at:"))
