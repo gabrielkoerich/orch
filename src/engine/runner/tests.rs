@@ -1815,3 +1815,32 @@ fn parse_session_output_exit1_with_rate_limit_and_terminal_reason_completed() {
         "session limit should return RateLimit, not downgraded, got {err:?}"
     );
 }
+
+#[test]
+fn max_reroutes_from_defaults_to_three_when_both_missing() {
+    assert_eq!(max_reroutes_from(None, None), 3);
+}
+
+#[test]
+fn max_reroutes_from_prefers_the_reroute_key() {
+    assert_eq!(max_reroutes_from(Some("5"), None), 5);
+    assert_eq!(max_reroutes_from(Some("5"), Some("7")), 5);
+    assert_eq!(max_reroutes_from(Some("5"), Some("x")), 5);
+}
+
+#[test]
+fn max_reroutes_from_falls_back_to_max_attempts() {
+    assert_eq!(max_reroutes_from(None, Some("7")), 7);
+    assert_eq!(max_reroutes_from(Some("x"), Some("7")), 7);
+    assert_eq!(max_reroutes_from(Some("-1"), Some("7")), 7);
+}
+
+#[test]
+fn max_reroutes_from_defaults_when_neither_parses() {
+    assert_eq!(max_reroutes_from(Some("x"), Some("y")), 3);
+}
+
+#[test]
+fn max_reroutes_from_keeps_a_configured_zero() {
+    assert_eq!(max_reroutes_from(Some("0"), Some("7")), 0);
+}

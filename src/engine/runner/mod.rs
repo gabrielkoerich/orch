@@ -1955,5 +1955,21 @@ fn needs_review_signal(last_error: &str, agent: &str) -> WeightSignal {
     }
 }
 
+/// No-code reroute limit: `workflow.max_reroute_attempts`, else `workflow.max_attempts`, else 3
+pub(crate) fn max_reroute_attempts() -> u32 {
+    max_reroutes_from(
+        config::get("workflow.max_reroute_attempts").ok().as_deref(),
+        config::get("workflow.max_attempts").ok().as_deref(),
+    )
+}
+
+/// A value that does not parse as `u32` falls through to the next one
+fn max_reroutes_from(reroute: Option<&str>, attempts: Option<&str>) -> u32 {
+    reroute
+        .and_then(|s| s.parse().ok())
+        .or_else(|| attempts.and_then(|s| s.parse().ok()))
+        .unwrap_or(3)
+}
+
 #[cfg(test)]
 mod tests;
