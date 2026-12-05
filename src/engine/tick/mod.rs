@@ -64,6 +64,9 @@ use std::time::{Instant, SystemTime};
 use tokio::sync::RwLock;
 use tokio::sync::{Semaphore, mpsc};
 
+/// Leases and registry heartbeats are a few writes. A storm of dependency bookkeeping was hundreds
+const TICK_WRITE_WARN: u64 = 50;
+
 /// Per outer engine-loop quota for expensive routing calls.
 ///
 /// Routing runs once per active project. Without a quota shared by all of them,
@@ -1110,6 +1113,7 @@ pub(crate) async fn tick_all(
     // All project engines share one SQLite store, so leadership and the global sweeps below
     // are the same whichever project they are read from
     let store = &first.store;
+    let _ = store.take_write_count();
 
     // Calls made since the previous tick, so hourly quota exhaustion can be traced
     for (project, call_type, calls) in http::drain_call_counts().into_iter().take(10) {
@@ -1286,6 +1290,20 @@ pub(crate) async fn tick_all(
     .await
     {
         tracing::warn!(err = %e, "global routed-task dispatch sweep failed");
+    }
+
+    log_tick_writes(store.take_write_count());
+}
+
+fn log_tick_writes(writes: u64) {
+    if writes > TICK_WRITE_WARN {
+        tracing::info!(
+            writes,
+            limit = TICK_WRITE_WARN,
+            "tick proposed many replicated writes"
+        );
+    } else {
+        tracing::debug!(writes, "tick replicated writes");
     }
 }
 
