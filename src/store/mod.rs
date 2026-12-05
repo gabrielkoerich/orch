@@ -48,6 +48,8 @@ use std::fmt::Formatter;
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(test)]
+use std::sync::Mutex;
+#[cfg(test)]
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -108,6 +110,8 @@ pub struct TaskStore {
     pub(crate) fail_kv_gets: Arc<AtomicU32>,
     #[cfg(test)]
     pub(crate) fail_kv_lists: Arc<AtomicU32>,
+    #[cfg(test)]
+    writes: Arc<Mutex<Vec<Command>>>,
 }
 
 impl Debug for TaskStore {
@@ -192,6 +196,8 @@ impl TaskStore {
             fail_kv_gets: Arc::new(AtomicU32::new(0)),
             #[cfg(test)]
             fail_kv_lists: Arc::new(AtomicU32::new(0)),
+            #[cfg(test)]
+            writes: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -231,6 +237,8 @@ impl TaskStore {
 
     /// Propose a replicated write through Raft, or apply it directly when no Raft is attached
     pub(crate) async fn write(&self, cmd: Command) -> anyhow::Result<Reply> {
+        #[cfg(test)]
+        self.writes.lock().expect("write log").push(cmd.clone());
         let Some(node) = self.raft.get() else {
             if let Some(endpoint) = self.daemon.get() {
                 match local::send(endpoint, &cmd).await {
@@ -251,6 +259,16 @@ impl TaskStore {
             version: node.version(),
         };
         reply_result(node.write(req).await?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recorded_writes(&self) -> Vec<Command> {
+        self.writes.lock().expect("write log").clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_recorded_writes(&self) {
+        self.writes.lock().expect("write log").clear();
     }
 
     pub(crate) async fn write_int(&self, cmd: Command) -> anyhow::Result<i64> {
