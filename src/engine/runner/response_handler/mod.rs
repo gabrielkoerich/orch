@@ -1564,14 +1564,7 @@ async fn apply_post_decision_effects(
             // final_status is "blocked" either because max_reroutes was exhausted
             // or because is_same_agent was detected (both cases are handled by
             // classify_final_status). Log accordingly.
-            let prev_no_code_agent = ctx
-                .get_task()
-                .await
-                .map(|t| t.no_code_last_agent)
-                .unwrap_or_default();
-            let is_same_agent = !prev_no_code_agent.is_empty() && prev_no_code_agent == agent_name;
-
-            let msg = if is_same_agent {
+            let msg = if input.is_same_agent {
                 tracing::error!(
                     task_id = ctx.task_id,
                     agent = %agent_name,
