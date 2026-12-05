@@ -589,6 +589,11 @@ pub async fn start_node_with(
     let secret: Arc<str> = Arc::from(cfg.secret);
     let versions = Arc::new(Versions::new(Some(cfg.version)).with_auto_upgrade(cfg.auto_upgrade));
     let raft_store = RaftStore::open_with(raft_db, store.clone(), Arc::clone(&versions)).await?;
+    if !cfg.elect && raft_store.forget_own_lead(cfg.id).await? {
+        tracing::info!(
+            "this node led before it stopped and may not lead now, it starts as a follower"
+        );
+    }
     let (log, sm) = Adaptor::new(raft_store);
     let config = openraft::Config {
         enable_elect: cfg.elect,
