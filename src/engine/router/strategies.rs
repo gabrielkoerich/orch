@@ -50,7 +50,7 @@ pub(super) fn extract_complexity_from_labels(labels: &[String]) -> String {
 }
 
 /// The first `model:` label on the task, if it names a non-empty model
-pub(crate) fn extract_model_from_labels(labels: &[String]) -> Option<String> {
+pub(super) fn extract_model_from_labels(labels: &[String]) -> Option<String> {
     for label in labels {
         if let Some(model) = label.strip_prefix("model:") {
             let model = model.trim();

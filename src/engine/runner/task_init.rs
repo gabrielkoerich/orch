@@ -7,9 +7,7 @@ use crate::engine::agents;
 
 use crate::backends::{ExternalBackend, ExternalId, ExternalTask};
 use crate::config;
-use crate::engine::router::{
-    RouteResultError, RouterConfig, extract_model_from_labels, get_route_result,
-};
+use crate::engine::router::{RouteResultError, RouterConfig, get_route_result};
 use crate::store;
 use crate::store::TaskStore;
 use crate::sys::tmux::TmuxManager;
@@ -185,7 +183,6 @@ pub async fn prepare_task(
         .map(|t| t.title.clone())
         .unwrap_or_default();
     let stored_model = initial_task.as_ref().and_then(|t| t.model.clone());
-    let stored_labels: &[String] = initial_task.as_ref().map_or(&[], |t| t.labels.as_slice());
 
     // Set up worktree
     let wt = worktree::setup_worktree(task_id, &title_for_branch, project_dir, store, repo).await?;
@@ -244,7 +241,6 @@ pub async fn prepare_task(
         route_result.as_ref().and_then(|r| r.model.as_deref()),
         stored_model.as_deref(),
     )
-    .or_else(|| extract_model_from_labels(stored_labels))
     .or_else(|| {
         RouterConfig::from_config().model_for_complexity(
             &agent_name,
@@ -388,7 +384,7 @@ pub async fn prepare_task(
     };
 
     // Increment attempts so max_attempts cannot be bypassed, and clear last_error
-    // Persist a model filled from a label or the complexity map so cooldowns attach (#4314)
+    // Persist a model filled from the complexity map so cooldowns attach (#4314)
     let mut persist_fields = vec![
         ("attempts", serde_json::json!(next_attempt)),
         ("last_error", serde_json::json!("")),
@@ -560,7 +556,7 @@ mod tests {
                 repo: "owner/repo".to_string(),
                 origin: "internal".to_string(),
                 title: "Fill empty model".to_string(),
-                labels: vec!["model:sonnet".to_string()],
+                labels: vec!["agent:claude".to_string(), "model:sonnet".to_string()],
                 ..Default::default()
             })
             .await

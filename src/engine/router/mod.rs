@@ -39,7 +39,6 @@ use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::sync::Arc;
-pub(crate) use strategies::extract_model_from_labels;
 use tokio::task;
 pub use weights::AgentWeights;
 
@@ -1570,6 +1569,14 @@ impl Router {
     }
 }
 
+/// Every model pool the config gives `agent`, one per complexity that has one
+fn agent_model_pools(config: &RouterConfig, agent: &str) -> Vec<Vec<String>> {
+    ["simple", "medium", "complex", "review"]
+        .iter()
+        .filter_map(|comp| config.model_pool_for_complexity(agent, comp))
+        .collect()
+}
+
 /// True when `model` is in the agent's configured pools, or the agent has no pools to check
 fn model_allowed_for_agent(
     config: &RouterConfig,
@@ -1577,11 +1584,7 @@ fn model_allowed_for_agent(
     model: &str,
     profile: &AgentProfile,
 ) -> bool {
-    let complexities = ["simple", "medium", "complex", "review"];
-    let all_pools: Vec<Vec<String>> = complexities
-        .iter()
-        .filter_map(|comp| config.model_pool_for_complexity(agent, comp))
-        .collect();
+    let all_pools = agent_model_pools(config, agent);
     if all_pools.is_empty() {
         return true;
     }
@@ -1655,7 +1658,12 @@ pub async fn get_route_result(
     // so dispatch never starts the CLI with no `--model` when this agent has a pool (#4314)
     let original_model = task.model.clone().filter(|m| !m.is_empty());
     let mut model = model;
+    // Failover keeps the old `agent:` and `model:` labels, so a label model only
+    // counts when the label names this agent and the agent has a pool to check it
     if model.is_none()
+        && strategies::extract_agent_from_labels(&config.agents, &task.labels).as_deref()
+            == Some(agent.as_str())
+        && !agent_model_pools(&config, &agent).is_empty()
         && let Some(label_model) = strategies::extract_model_from_labels(&task.labels)
         && model_allowed_for_agent(&config, &agent, &label_model, &profile)
     {
