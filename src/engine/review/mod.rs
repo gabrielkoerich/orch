@@ -343,15 +343,7 @@ async fn build_review_context(
 
         // External task with no code produced: re-route instead of marking done.
         // Shares the no_code_reroutes circuit breaker with the no-PR/no-commits path below.
-        let max_reroutes: u32 = config::get("workflow.max_reroute_attempts")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .or_else(|| {
-                config::get("workflow.max_attempts")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-            })
-            .unwrap_or(3);
+        let max_reroutes: u32 = runner::max_reroute_attempts();
 
         let reroutes = match store_increment(
             &Some(Arc::clone(store)),

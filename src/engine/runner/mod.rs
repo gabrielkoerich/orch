@@ -317,10 +317,18 @@ fn parse_success_output(
             if let Some(e) = agents::patterns::detect_model_unavailable(&agent_result.result_text) {
                 return Err(e);
             }
+            if let Some(e) = agents::patterns::detect_network_error(&agent_result.result_text) {
+                return Err(e);
+            }
             // Grok puts "the wait for background work ran out" in errors[] and
             // exits 1. That is a timeout, so handle_failover retries
             let classified = agent_runner.classify_error(1, raw_stdout, "");
-            if matches!(classified, agents::AgentError::Timeout { .. }) {
+            if matches!(
+                classified,
+                agents::AgentError::Timeout { .. }
+                    | agents::AgentError::NetworkError { .. }
+                    | agents::AgentError::RateLimit { .. }
+            ) {
                 return Err(classified);
             }
             return Err(agents::AgentError::AgentFailed {
@@ -1953,6 +1961,22 @@ fn needs_review_signal(last_error: &str, agent: &str) -> WeightSignal {
     } else {
         WeightSignal::Success { agent }
     }
+}
+
+/// No-code reroute limit: `workflow.max_reroute_attempts`, else `workflow.max_attempts`, else 3
+pub(crate) fn max_reroute_attempts() -> u32 {
+    max_reroutes_from(
+        config::get("workflow.max_reroute_attempts").ok().as_deref(),
+        config::get("workflow.max_attempts").ok().as_deref(),
+    )
+}
+
+/// A value that does not parse as `u32` falls through to the next one
+fn max_reroutes_from(reroute: Option<&str>, attempts: Option<&str>) -> u32 {
+    reroute
+        .and_then(|s| s.parse().ok())
+        .or_else(|| attempts.and_then(|s| s.parse().ok()))
+        .unwrap_or(3)
 }
 
 #[cfg(test)]

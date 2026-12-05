@@ -84,6 +84,143 @@ async fn get_route_result_replaces_a_stale_model_with_the_complexity_model() {
     assert_eq!(stored.as_deref(), Some("sonnet"));
 }
 
+#[tokio::test]
+#[serial_test::serial(orch_home)]
+async fn get_route_result_fills_an_empty_model_from_the_model_label() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        home.path().join("config.yml"),
+        "model_map:\n  medium:\n    claude: haiku\n  complex:\n    claude: sonnet\n",
+    )
+    .unwrap();
+    // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+    unsafe { env::set_var("ORCH_HOME", home.path()) };
+
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let store_id = store
+        .create(&NewTask {
+            external_id: Some("18".to_string()),
+            repo: "owner/repo".to_string(),
+            origin: "github".to_string(),
+            title: "empty model".to_string(),
+            labels: vec!["agent:claude".to_string(), "model:sonnet".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store
+        .set_fields(
+            store_id,
+            &[
+                ("agent", serde_json::json!("claude")),
+                ("model", serde_json::json!("")),
+                ("complexity", serde_json::json!("medium")),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let route = get_route_result(&store, "owner/repo", "18").await;
+    let stored = store.get(store_id).await.unwrap().model;
+    // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+    unsafe { env::remove_var("ORCH_HOME") };
+
+    assert_eq!(route.unwrap().model.as_deref(), Some("sonnet"));
+    assert_eq!(stored.as_deref(), Some("sonnet"));
+}
+
+/// After failover the issue keeps the old agent's labels, the new agent must not take its model
+#[tokio::test]
+#[serial_test::serial(orch_home)]
+async fn get_route_result_ignores_a_model_label_for_another_agent() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        home.path().join("config.yml"),
+        "model_map:\n  medium:\n    claude: sonnet\n    codex: gpt-5.2\n",
+    )
+    .unwrap();
+    // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+    unsafe { env::set_var("ORCH_HOME", home.path()) };
+
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    for (id, agent) in [("21", "opencode"), ("22", "codex")] {
+        let store_id = store
+            .create(&NewTask {
+                external_id: Some(id.to_string()),
+                repo: "owner/repo".to_string(),
+                origin: "github".to_string(),
+                title: "failed over".to_string(),
+                labels: vec!["agent:claude".to_string(), "model:sonnet".to_string()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .set_fields(
+                store_id,
+                &[
+                    ("agent", serde_json::json!(agent)),
+                    ("model", serde_json::json!("")),
+                    ("complexity", serde_json::json!("medium")),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
+    let pool_less = get_route_result(&store, "owner/repo", "21").await;
+    let pooled = get_route_result(&store, "owner/repo", "22").await;
+    // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+    unsafe { env::remove_var("ORCH_HOME") };
+
+    assert_eq!(pool_less.unwrap().model, None);
+    assert_eq!(pooled.unwrap().model.as_deref(), Some("gpt-5.2"));
+}
+
+#[tokio::test]
+#[serial_test::serial(orch_home)]
+async fn get_route_result_fills_an_empty_model_from_the_complexity_map() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        home.path().join("config.yml"),
+        "model_map:\n  medium:\n    claude: sonnet\n",
+    )
+    .unwrap();
+    // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+    unsafe { env::set_var("ORCH_HOME", home.path()) };
+
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let store_id = store
+        .create(&NewTask {
+            external_id: Some("16".to_string()),
+            repo: "owner/repo".to_string(),
+            origin: "github".to_string(),
+            title: "empty model".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    store
+        .set_fields(
+            store_id,
+            &[
+                ("agent", serde_json::json!("claude")),
+                ("model", serde_json::json!("")),
+                ("complexity", serde_json::json!("medium")),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let route = get_route_result(&store, "owner/repo", "16").await;
+    let stored = store.get(store_id).await.unwrap().model;
+    // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+    unsafe { env::remove_var("ORCH_HOME") };
+
+    assert_eq!(route.unwrap().model.as_deref(), Some("sonnet"));
+    assert_eq!(stored.as_deref(), Some("sonnet"));
+}
+
 // Test-only delegate so tests can call router.parse_llm_response() directly
 // without referencing llm_router.
 impl Router {
@@ -112,6 +249,31 @@ fn create_test_task(id: &str, title: &str, labels: Vec<String>) -> ExternalTask 
         updated_at: "2026-01-01T00:00:00Z".to_string(),
         url: format!("https://github.com/test/test/issues/{id}"),
     }
+}
+
+#[test]
+fn extract_model_from_labels_takes_the_first_non_empty_model() {
+    assert_eq!(
+        strategies::extract_model_from_labels(&["model:sonnet".to_string()]).as_deref(),
+        Some("sonnet")
+    );
+    assert_eq!(
+        strategies::extract_model_from_labels(&[
+            "agent:claude".to_string(),
+            "model: opus".to_string(),
+            "model:haiku".to_string(),
+        ])
+        .as_deref(),
+        Some("opus")
+    );
+    assert_eq!(
+        strategies::extract_model_from_labels(&["model:".to_string(), "model:  ".to_string()]),
+        None
+    );
+    assert_eq!(
+        strategies::extract_model_from_labels(&["agent:claude".to_string()]),
+        None
+    );
 }
 
 #[serial(cooldown_state)]

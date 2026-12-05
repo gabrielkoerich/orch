@@ -734,6 +734,16 @@ impl RouterConfig {
         self.expanded_model_pool(agent, complexity)
     }
 
+    /// True when any complexity tier lists at least one model for `agent`
+    pub(crate) fn agent_has_model_pool(&self, agent: &str) -> bool {
+        ["simple", "medium", "complex", "review"]
+            .iter()
+            .any(|tier| {
+                self.model_pool_for_complexity(agent, tier)
+                    .is_some_and(|pool| !pool.is_empty())
+            })
+    }
+
     pub fn has_available_model_for_complexity(&self, agent: &str, complexity: &str) -> bool {
         match self.expanded_model_pool(agent, complexity) {
             None => false,

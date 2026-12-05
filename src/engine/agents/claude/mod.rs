@@ -151,51 +151,14 @@ impl ClaudeRunner {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
 
-        // Extract the result text
-        let error_text = if is_error {
-            envelope_error_text(envelope)
-        } else {
-            String::new()
-        };
-        let result_text = if is_error {
-            error_text.as_str()
-        } else {
-            envelope
-                .get("result")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-        };
-
         if is_error {
-            // Classify the error from the result text.
-            // Check stale session first — it requires a targeted recovery action
-            // (reset UUID + retry) that is distinct from generic agent failures.
-            if let Some(e) = super::patterns::detect_stale_session(result_text) {
-                return Err(e);
-            }
-            // Check thinking block conflict before auth — it's a specific 400
-            // that must not be counted as a model failure.
-            if let Some(e) = super::patterns::detect_thinking_block_conflict(result_text) {
-                return Err(e);
-            }
-            // Check auth before rate_limit — billing errors (credit balance)
-            // are auth issues, not transient rate limits.
-            // Use result_text only (not combined with raw JSON) so the error
-            // message stays clean — the raw NDJSON stats blob must not leak
-            // into the logged reason string.
-            if let Some(e) = super::patterns::detect_auth_error(result_text) {
-                return Err(e);
-            }
-            if let Some(e) = super::patterns::detect_rate_limit(result_text) {
-                return Err(e);
-            }
-            if let Some(e) = super::patterns::detect_context_overflow(result_text) {
-                return Err(e);
-            }
-            return Err(AgentError::AgentFailed {
-                message: result_text.to_string(),
-            });
+            return Err(classify_envelope_error(envelope));
         }
+
+        let result_text = envelope
+            .get("result")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
 
         // Extract token usage from top-level `usage` object
         let (input_tokens, output_tokens) = extract_usage(envelope);
@@ -247,6 +210,63 @@ impl ClaudeRunner {
     }
 }
 
+/// HTTP status from a JSON number or numeric string
+fn json_http_status(v: Option<&serde_json::Value>) -> Option<u64> {
+    match v {
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_i64().and_then(|i| u64::try_from(i).ok())),
+        Some(serde_json::Value::String(s)) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+/// Per-model quota fields on a Claude result envelope, independent of the result sentence
+fn envelope_usage_limit(obj: &serde_json::Map<String, serde_json::Value>) -> Option<AgentError> {
+    let api_error = obj.get("api_error").and_then(serde_json::Value::as_str);
+    let error_code = obj.get("error").and_then(|v| {
+        v.as_str()
+            .or_else(|| v.get("type").and_then(serde_json::Value::as_str))
+    });
+    let status = json_http_status(obj.get("api_error_status"));
+    if api_error == Some("model_requires_usage_credits")
+        || error_code == Some("rate_limit")
+        || status == Some(429)
+    {
+        return Some(AgentError::RateLimit {
+            message: envelope_error_text(obj),
+        });
+    }
+    None
+}
+
+/// Classify an `is_error` result envelope from its text, then from quota fields
+fn classify_envelope_error(obj: &serde_json::Map<String, serde_json::Value>) -> AgentError {
+    let result_text = envelope_error_text(obj);
+    let result_text = result_text.as_str();
+    if let Some(e) = super::patterns::detect_stale_session(result_text) {
+        return e;
+    }
+    if let Some(e) = super::patterns::detect_thinking_block_conflict(result_text) {
+        return e;
+    }
+    if let Some(e) = super::patterns::detect_auth_error(result_text) {
+        return e;
+    }
+    if let Some(e) = super::patterns::detect_rate_limit(result_text) {
+        return e;
+    }
+    if let Some(e) = envelope_usage_limit(obj) {
+        return e;
+    }
+    if let Some(e) = super::patterns::detect_context_overflow(result_text) {
+        return e;
+    }
+    AgentError::AgentFailed {
+        message: result_text.to_string(),
+    }
+}
+
 /// Error text of an `is_error` envelope: `result`, else the joined `errors[]`, else `subtype`.
 /// Some agents (e.g. billing failures) put the message only in `errors[]`
 fn envelope_error_text(obj: &serde_json::Map<String, serde_json::Value>) -> String {
@@ -286,26 +306,7 @@ fn extract_error_from_envelope(
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
     {
-        let result_text = envelope_error_text(obj);
-        let result_text = result_text.as_str();
-        // Use result_text only (not combined with raw JSON) so the error
-        // message stays clean — the raw NDJSON stats blob must not leak
-        // into the logged reason string.
-        if let Some(e) = super::patterns::detect_thinking_block_conflict(result_text) {
-            return Some(e);
-        }
-        if let Some(e) = super::patterns::detect_auth_error(result_text) {
-            return Some(e);
-        }
-        if let Some(e) = super::patterns::detect_rate_limit(result_text) {
-            return Some(e);
-        }
-        if let Some(e) = super::patterns::detect_context_overflow(result_text) {
-            return Some(e);
-        }
-        return Some(AgentError::AgentFailed {
-            message: result_text.to_string(),
-        });
+        return Some(classify_envelope_error(obj));
     }
     None
 }
@@ -529,10 +530,9 @@ impl AgentRunner for ClaudeRunner {
     }
 
     fn classify_error(&self, exit_code: i32, stdout: &str, stderr: &str) -> AgentError {
-        // For claude-protocol agents the real error string lives in the `result`
-        // field of the NDJSON result line (when is_error=true). Prepend it to the
-        // combined text so the classifier sees it before the raw metadata tail.
-        let error_result: Option<String> = (|| {
+        // An is_error result envelope is classified from its fields first, then the
+        // result text is prepended to stdout/stderr so the generic scan still sees it
+        let error_envelope: Option<serde_json::Map<String, serde_json::Value>> = (|| {
             let trimmed = stdout.trim();
             let (line, _) = find_ndjson_result_line(trimmed)?;
             let val: serde_json::Value = serde_json::from_str(line).ok()?;
@@ -540,8 +540,18 @@ impl AgentRunner for ClaudeRunner {
             if obj.get("is_error").and_then(serde_json::Value::as_bool) != Some(true) {
                 return None;
             }
-            Some(envelope_error_text(obj)).filter(|t| !t.is_empty())
+            Some(obj.clone())
         })();
+        if let Some(obj) = &error_envelope {
+            let classified = classify_envelope_error(obj);
+            if !matches!(classified, AgentError::AgentFailed { .. }) {
+                return classified;
+            }
+        }
+        let error_result: Option<String> = error_envelope
+            .as_ref()
+            .map(envelope_error_text)
+            .filter(|t| !t.is_empty());
 
         // Also check for system-level error events (e.g., session limit mid-stream).
         // These appear as `type:system` NDJSON events with an error object, not as

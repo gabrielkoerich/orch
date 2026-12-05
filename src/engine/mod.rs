@@ -29,7 +29,7 @@ use crate::backends::{ExternalBackend, ExternalId};
 use crate::channels::capture::CaptureService;
 use crate::config;
 use crate::engine::agents::registry;
-use crate::engine::router::{Router, RouterConfig};
+use crate::engine::router::Router;
 use crate::engine::service::cluster_projects;
 /// Standard Orch attribution footer for issue bodies, PR bodies, and comments.
 ///

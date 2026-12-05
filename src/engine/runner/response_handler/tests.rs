@@ -871,3 +871,253 @@ fn retryable_blocked_reason_rejects_permanent_patterns() {
         "resource not found in repository"
     ));
 }
+
+// ── apply_post_decision_effects store writes ─────────────────────────────
+
+fn idle_push_state() -> PushFailureState {
+    PushFailureState {
+        push_failed: false,
+        is_workflow_scope_failure: false,
+        is_large_file_failure: false,
+        is_rebase_conflict_failure: false,
+        is_transient_failure: false,
+        push_failures: 0,
+        stored_last_error: String::new(),
+    }
+}
+
+struct PostDecisionStore {
+    store: Arc<TaskStore>,
+    store_id: i64,
+    store_opt: Option<Arc<TaskStore>>,
+    task_id: String,
+}
+
+impl PostDecisionStore {
+    async fn new(extra: &[(&str, serde_json::Value)]) -> Self {
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let store_id = store
+            .create_internal("owner/repo", "t", "", "test", "", None)
+            .await
+            .unwrap();
+        store
+            .set_fields(
+                store_id,
+                &[
+                    ("agent", serde_json::json!("claude")),
+                    ("model", serde_json::json!("sonnet")),
+                ],
+            )
+            .await
+            .unwrap();
+        if !extra.is_empty() {
+            store.set_fields(store_id, extra).await.unwrap();
+        }
+        let task_id = format!("internal:{store_id}");
+        let store_opt = Some(Arc::clone(&store));
+        Self {
+            store,
+            store_id,
+            store_opt,
+            task_id,
+        }
+    }
+
+    fn ctx(&self) -> StoreCtx<'_> {
+        StoreCtx {
+            store: &self.store_opt,
+            store_id_opt: Some(self.store_id),
+            repo: "owner/repo",
+            task_id: &self.task_id,
+        }
+    }
+}
+
+/// A no-code reroute below the limit records the external-task text, clears agent/model, and stores the agent
+#[tokio::test]
+async fn post_decision_no_code_reroute_below_limit_records_error_and_clears_agent() {
+    let fixture = PostDecisionStore::new(&[]).await;
+    let ctx = fixture.ctx();
+
+    apply_post_decision_effects(
+        &ctx,
+        "new",
+        &DecisionInput {
+            agent_status: "done",
+            has_pr: false,
+            has_pushed: false,
+            is_pr_base_invalid: false,
+            has_delegations: false,
+            no_code_reroutes: 1,
+            max_reroutes: 3,
+            is_same_agent: false,
+            ..Default::default()
+        },
+        &idle_push_state(),
+        true,
+        true,
+        "claude",
+    )
+    .await;
+
+    let task = fixture.store.get(fixture.store_id).await.unwrap();
+    assert_eq!(
+        task.last_error,
+        "agent completed without code changes on external task requiring PR"
+    );
+    assert_eq!(task.block_reason, None);
+    assert_eq!(task.agent, None);
+    assert_eq!(task.model, None);
+    assert_eq!(task.no_code_last_agent, "claude");
+}
+
+/// A no-code run by the same agent as `no_code_last_agent` records the same-agent loop text
+#[tokio::test]
+async fn post_decision_no_code_same_agent_loop_records_block_error() {
+    let fixture =
+        PostDecisionStore::new(&[("no_code_last_agent", serde_json::json!("claude"))]).await;
+    let ctx = fixture.ctx();
+
+    apply_post_decision_effects(
+        &ctx,
+        "blocked",
+        &DecisionInput {
+            agent_status: "done",
+            has_pr: false,
+            has_pushed: false,
+            is_pr_base_invalid: false,
+            has_delegations: false,
+            no_code_reroutes: 1,
+            max_reroutes: 3,
+            is_same_agent: true,
+            ..Default::default()
+        },
+        &idle_push_state(),
+        true,
+        true,
+        "claude",
+    )
+    .await;
+
+    let task = fixture.store.get(fixture.store_id).await.unwrap();
+    assert_eq!(
+        task.last_error,
+        "agent claude completed without code changes twice — same-agent loop detected, blocking for human review"
+    );
+    assert_eq!(task.block_reason, None);
+    assert_eq!(task.agent, None);
+    assert_eq!(task.model, None);
+    assert_eq!(task.no_code_last_agent, "claude");
+}
+
+/// A no-code run at `max_reroutes` records last_error with the n/max count
+#[tokio::test]
+async fn post_decision_no_code_at_max_reroutes_names_the_count() {
+    let fixture = PostDecisionStore::new(&[]).await;
+    let ctx = fixture.ctx();
+
+    apply_post_decision_effects(
+        &ctx,
+        "blocked",
+        &DecisionInput {
+            agent_status: "done",
+            has_pr: false,
+            has_pushed: false,
+            is_pr_base_invalid: false,
+            has_delegations: false,
+            no_code_reroutes: 3,
+            max_reroutes: 3,
+            is_same_agent: false,
+            ..Default::default()
+        },
+        &idle_push_state(),
+        true,
+        true,
+        "claude",
+    )
+    .await;
+
+    let task = fixture.store.get(fixture.store_id).await.unwrap();
+    assert_eq!(
+        task.last_error,
+        "agent completed without code changes after 3/3 reroute attempts on external task requiring PR"
+    );
+    assert_eq!(task.block_reason, None);
+    assert_eq!(task.agent, None);
+    assert_eq!(task.model, None);
+    assert_eq!(task.no_code_last_agent, "claude");
+}
+
+/// Pushed with no PR and an invalid base records the terminal PR-creation text
+#[tokio::test]
+async fn post_decision_invalid_pr_base_records_terminal_error() {
+    let fixture = PostDecisionStore::new(&[]).await;
+    let ctx = fixture.ctx();
+
+    apply_post_decision_effects(
+        &ctx,
+        "blocked",
+        &DecisionInput {
+            agent_status: "done",
+            has_pr: false,
+            has_pushed: true,
+            is_pr_base_invalid: true,
+            has_delegations: false,
+            no_code_reroutes: 0,
+            max_reroutes: 3,
+            is_same_agent: false,
+            ..Default::default()
+        },
+        &idle_push_state(),
+        false,
+        true,
+        "claude",
+    )
+    .await;
+
+    let task = fixture.store.get(fixture.store_id).await.unwrap();
+    assert_eq!(
+        task.last_error,
+        "PR creation failed terminally (invalid base branch or GitHub auth error). The agent's commits were pushed successfully. \
+         Check the repository default branch and the GitHub token, then create the PR manually or unblock the task."
+    );
+    assert_eq!(task.block_reason, None);
+    assert_eq!(task.agent.as_deref(), Some("claude"));
+    assert_eq!(task.model.as_deref(), Some("sonnet"));
+    assert_eq!(task.no_code_last_agent, "");
+}
+
+/// A large-file push failure writes the same text to last_error and block_reason
+#[tokio::test]
+async fn post_decision_large_file_failure_sets_last_error_and_block_reason() {
+    let err = "push failed: remote: error: File data/x.sqlite is 4827.71 MB; this exceeds GitHub's file size limit of 100.00 MB\nremote: error: GH001: Large files detected.";
+    let reason = large_file_block_reason(err);
+    let fixture = PostDecisionStore::new(&[]).await;
+    let ctx = fixture.ctx();
+    let push_state = PushFailureState {
+        is_large_file_failure: true,
+        stored_last_error: err.to_string(),
+        ..idle_push_state()
+    };
+
+    apply_post_decision_effects(
+        &ctx,
+        "blocked",
+        &DecisionInput {
+            agent_status: "done",
+            ..Default::default()
+        },
+        &push_state,
+        false,
+        true,
+        "claude",
+    )
+    .await;
+
+    let task = fixture.store.get(fixture.store_id).await.unwrap();
+    assert_eq!(task.last_error, reason);
+    assert_eq!(task.block_reason.as_deref(), Some(reason.as_str()));
+    assert_eq!(task.agent.as_deref(), Some("claude"));
+    assert_eq!(task.model.as_deref(), Some("sonnet"));
+    assert_eq!(task.no_code_last_agent, "");
+}

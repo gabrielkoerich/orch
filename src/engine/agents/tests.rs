@@ -158,6 +158,32 @@ fn classify_from_text_detects_weekly_limit_as_rate_limit() {
 }
 
 #[test]
+fn detect_rate_limit_named_model_quota_sentence() {
+    // Regression for #4314: "You've reached your <name> limit" is a per-model
+    // quota sentence. Match the shape, not a model name
+    for sentence in [
+        "You've reached your Fable limit. Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue.",
+        "You have reached your Fable limit.",
+        "You’ve reached your Fable limit.",
+        "You've reached your Widget limit.",
+    ] {
+        let err = patterns::detect_rate_limit(sentence);
+        assert!(
+            matches!(err, Some(AgentError::RateLimit { .. })),
+            "named quota sentence must be a rate limit, got {err:?} for {sentence}"
+        );
+    }
+    assert!(
+        patterns::detect_rate_limit("You've reached your limit.").is_none(),
+        "a sentence with no model name between 'your' and 'limit' must not match"
+    );
+    assert!(
+        patterns::detect_rate_limit("reached your Fable limit").is_none(),
+        "the sentence without 'you've reached your' must not match"
+    );
+}
+
+#[test]
 fn detect_rate_limit_github_copilot_monthly_quota() {
     // Regression test for issue #3302: "You have exceeded your monthly quota"
     // was not matched because detect_rate_limit only checked "quota exceeded"

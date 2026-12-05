@@ -6,6 +6,9 @@ use crate::cooldown;
 use crate::engine::router::Router;
 use crate::engine::router::RouterConfig;
 use crate::engine::tasks::TaskManager;
+use crate::store::Command;
+use crate::store::DepSource;
+use crate::store::NewDependency;
 use crate::store::NewTask;
 use crate::store::TaskStatus;
 use crate::store::TaskStore;
@@ -663,6 +666,100 @@ async fn tick_all_runs_the_global_needs_review_sweep_once_for_two_projects() {
         store.get(id).await.unwrap().needs_review_refires,
         1,
         "two projects must share one pass of the global NeedsReview sweep"
+    );
+}
+
+/// One tick used to run the claim gate once globally and once per project, and each
+/// check was a replicated write even when the task stayed put
+#[tokio::test]
+async fn tick_all_writes_no_claim_gate_for_unchanged_dependencies_across_projects() {
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let repos = ["owner/one", "owner/two", "owner/three"];
+    let now = chrono::Utc::now().timestamp().to_string();
+    for (index, repo) in repos.iter().enumerate() {
+        let number = (index + 1).to_string();
+        let id = store
+            .upsert_external(&UpsertExternal {
+                repo,
+                ext_id: &number,
+                title: "waiting on a blocker",
+                body: "",
+                author: "user",
+                url: "",
+                labels: &[],
+                origin: "github",
+            })
+            .await
+            .unwrap();
+        store
+            .replace_dependencies(
+                id,
+                &[NewDependency {
+                    repo: (*repo).to_string(),
+                    number: 99,
+                    source: DepSource::Cli,
+                }],
+            )
+            .await
+            .unwrap();
+        store.update_status(id, TaskStatus::Waiting).await.unwrap();
+        store
+            .kv_set(&format!("dep_synced_at:{id}"), &now)
+            .await
+            .unwrap();
+        store
+            .kv_set(&format!("dep_blocker_read_at:{repo}#99"), &now)
+            .await
+            .unwrap();
+    }
+
+    let engines: Vec<ProjectEngine> = repos
+        .iter()
+        .map(|repo| {
+            let backend: Arc<dyn ExternalBackend> = Arc::new(MockBackend::new());
+            ProjectEngine {
+                repo: repo.to_string(),
+                project_dir: PathBuf::from("/nonexistent"),
+                hosted: true,
+                backend: Arc::clone(&backend),
+                task_manager: Arc::new(TaskManager::with_store(
+                    backend,
+                    Arc::clone(&store),
+                    repo.to_string(),
+                )),
+                runner: Arc::new(TaskRunner::new(repo.to_string())),
+                store: Arc::clone(&store),
+            }
+        })
+        .collect();
+
+    store.clear_recorded_writes();
+    let transport = Arc::new(Transport::new());
+    let capture = Arc::new(CaptureService::new(Arc::clone(&transport)));
+    let (weight_tx, _weight_rx) = mpsc::channel(8);
+    tick_all(
+        &engines,
+        &Arc::new(TmuxManager::new()),
+        &capture,
+        &Arc::new(Semaphore::new(1)),
+        &EngineConfig::default(),
+        &Arc::new(RwLock::new(cooled_review_router_for_test())),
+        &weight_tx,
+        &Arc::new(DashMap::new()),
+        Some(&transport),
+        &engines.iter().map(|e| e.repo.clone()).collect(),
+        &Arc::new(DashSet::new()),
+    )
+    .await;
+
+    let claims = store
+        .recorded_writes()
+        .iter()
+        .filter(|cmd| matches!(cmd, Command::DepBlockClaim { .. }))
+        .count();
+    assert_eq!(
+        claims, 0,
+        "unchanged waiting tasks must not send DepBlockClaim, even across several projects"
     );
 }
 

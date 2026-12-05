@@ -14,6 +14,9 @@ use crate::store::cluster::registry::{self, Entry};
 /// The `last_error` of a routed task that waits for a node, followed by the repo
 pub(crate) const WAITING_PREFIX: &str = "waiting for a node with ";
 
+/// The `last_error` when every online host of the repo is at `max_parallel`
+pub(crate) const WAITING_SLOT_PREFIX: &str = "waiting for a free slot on ";
+
 /// A run the leader gives to one node, under the leader's term
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Assignment {
@@ -46,7 +49,7 @@ pub(crate) enum Placement {
     /// Another node runs it once it sees the assignment
     There(Assignment),
     /// No online node hosts the repo with the agent and a free slot
-    Waiting,
+    Waiting(String),
 }
 
 /**
@@ -64,7 +67,7 @@ pub(crate) fn choose(
 ) -> Option<String> {
     entries
         .iter()
-        .filter(|e| e.online_at(now) && e.can_run(repo, agent))
+        .filter(|e| e.reachable(me, now) && e.can_run(repo, agent))
         .filter_map(|e| {
             let busy = running.get(&e.node).copied().unwrap_or(0);
             let free = e.max_parallel.checked_sub(busy).filter(|f| *f > 0)?;
@@ -76,6 +79,33 @@ pub(crate) fn choose(
                 .then_with(|| b.node.cmp(&a.node))
         })
         .map(|(_, e)| e.node.clone())
+}
+
+/// Why a run waits: no online host, or every host that can run it is full
+pub(crate) fn wait_reason(
+    entries: &[Entry],
+    running: &HashMap<String, usize>,
+    me: &str,
+    repo: &str,
+    agent: Option<&str>,
+    now: DateTime<Utc>,
+) -> String {
+    entries
+        .iter()
+        .filter(|e| e.reachable(me, now) && e.can_run(repo, agent))
+        .filter(|e| {
+            let busy = running.get(&e.node).copied().unwrap_or(0);
+            e.max_parallel.checked_sub(busy).is_none_or(|f| f == 0)
+        })
+        .min_by(|a, b| {
+            (b.node == me)
+                .cmp(&(a.node == me))
+                .then_with(|| a.node.cmp(&b.node))
+        })
+        .map_or_else(
+            || format!("{WAITING_PREFIX}{repo}"),
+            |e| format!("{WAITING_SLOT_PREFIX}{}", e.node),
+        )
 }
 
 /// Place a run of `repo` that moves the task to `status` (`in_progress` or `in_review`). A task
@@ -90,11 +120,12 @@ pub(crate) async fn place(
     let Some(node) = store.node() else {
         return Placement::Single;
     };
+    let missing = format!("{WAITING_PREFIX}{repo}");
     let mut entries = match registry::read(store).await {
         Ok(entries) => entries,
         Err(e) => {
             tracing::warn!(repo, err = %e, "cannot read the node registry, the run waits");
-            return Placement::Waiting;
+            return Placement::Waiting(missing);
         }
     };
     if let Some(pinned) = pinned {
@@ -105,11 +136,19 @@ pub(crate) async fn place(
         Ok(running) => running,
         Err(e) => {
             tracing::warn!(repo, err = %e, "cannot count the runs per node, the run waits");
-            return Placement::Waiting;
+            return Placement::Waiting(missing);
         }
     };
-    let Some(chosen) = choose(&entries, &running, node.name(), repo, agent, Utc::now()) else {
-        return Placement::Waiting;
+    let now = Utc::now();
+    let Some(chosen) = choose(&entries, &running, node.name(), repo, agent, now) else {
+        return Placement::Waiting(wait_reason(
+            &entries,
+            &running,
+            node.name(),
+            repo,
+            agent,
+            now,
+        ));
     };
     let assignment = Assignment {
         term: node.term(),
@@ -135,33 +174,42 @@ pub(crate) async fn pinned_node(store: &TaskStore, repo: &str, task_id: &str) ->
 /// The agents an online host of `repo` can run, for the router. None on one machine, or when no
 /// host is online, so routing goes on and the task waits for a node at dispatch
 pub(crate) async fn host_agents(store: &TaskStore, repo: &str) -> Option<HashSet<String>> {
-    store.node()?;
+    let node = store.node()?;
     let entries = registry::read(store).await.ok()?;
     let now = Utc::now();
+    let me = node.name();
     let agents: HashSet<String> = entries
         .iter()
-        .filter(|e| e.online_at(now) && !e.witness && e.hosts(repo))
+        .filter(|e| e.reachable(me, now) && !e.witness && e.hosts(repo))
         .flat_map(|e| e.agents.iter().cloned())
         .collect();
     (!agents.is_empty()).then_some(agents)
 }
 
-/// Show on the task that it waits for a node. Written once, so it neither burns an attempt nor
-/// touches `updated_at`
+/// Show on the task that it waits for a node, without burning an attempt or touching `updated_at`
 pub(crate) async fn note_waiting(store: &TaskStore, repo: &str, task_id: &str) {
+    note_wait(store, repo, task_id, &format!("{WAITING_PREFIX}{repo}")).await;
+}
+
+/// Show on the task why assignment left it waiting
+pub(crate) async fn note_wait(store: &TaskStore, repo: &str, task_id: &str, reason: &str) {
     let Ok(Some(id)) = store.resolve_task_id(repo, task_id).await else {
         return;
     };
     let Ok(task) = store.get(id).await else {
         return;
     };
-    if task.last_error.starts_with(WAITING_PREFIX) {
+    if task.last_error == reason {
         tracing::debug!(task_id, repo, "still waiting for a node");
         return;
     }
 
-    tracing::info!(task_id, repo, "no online node can run the task, it waits");
-    let reason = format!("{WAITING_PREFIX}{repo}");
+    tracing::info!(
+        task_id,
+        repo,
+        reason,
+        "no online node can run the task, it waits"
+    );
     if let Err(e) = store
         .set_fields_silent(id, &[("last_error", serde_json::json!(reason))])
         .await
@@ -336,5 +384,93 @@ mod tests {
         assert_eq!(got.as_deref(), Some("b"));
         let got = choose(&entries, &HashMap::new(), "c", "o/r", None, Utc::now());
         assert_eq!(got.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_stale_entry_for_this_node_still_gets_work() {
+        let mut mine = entry("a", &["o/r"], &["claude"], 4);
+        mine.seen = (Utc::now() - Duration::minutes(10)).to_rfc3339();
+        let entries = [mine];
+        let got = choose(
+            &entries,
+            &HashMap::new(),
+            "a",
+            "o/r",
+            Some("claude"),
+            Utc::now(),
+        );
+        assert_eq!(got.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn another_machine_with_an_old_entry_is_still_offline() {
+        let mine = entry("a", &["o/r"], &["claude"], 1);
+        let mut other = entry("b", &["o/r"], &["claude"], 8);
+        other.seen = (Utc::now() - Duration::minutes(10)).to_rfc3339();
+        let entries = [mine, other];
+        let got = choose(
+            &entries,
+            &HashMap::new(),
+            "a",
+            "o/r",
+            Some("claude"),
+            Utc::now(),
+        );
+        assert_eq!(got.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_full_online_host_is_named_in_the_wait() {
+        let entries = [entry("a", &["o/r"], &["claude"], 1)];
+        let running = HashMap::from([("a".to_string(), 1)]);
+        assert_eq!(
+            wait_reason(&entries, &running, "b", "o/r", Some("claude"), Utc::now()),
+            format!("{WAITING_SLOT_PREFIX}a")
+        );
+    }
+
+    #[test]
+    fn a_full_stale_self_is_named_in_the_wait() {
+        let mut mine = entry("a", &["o/r"], &["claude"], 1);
+        mine.seen = (Utc::now() - Duration::minutes(10)).to_rfc3339();
+        let running = HashMap::from([("a".to_string(), 1)]);
+        assert_eq!(
+            wait_reason(&[mine], &running, "a", "o/r", Some("claude"), Utc::now()),
+            format!("{WAITING_SLOT_PREFIX}a")
+        );
+    }
+
+    #[test]
+    fn a_witness_does_not_get_work_even_when_it_is_this_machine() {
+        let mut witness = entry("a", &["o/r"], &["claude"], 4);
+        witness.witness = true;
+        witness.seen = (Utc::now() - Duration::minutes(10)).to_rfc3339();
+        assert_eq!(
+            choose(
+                &[witness],
+                &HashMap::new(),
+                "a",
+                "o/r",
+                Some("claude"),
+                Utc::now()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_missing_host_still_waits_for_the_repo() {
+        let entries = [entry("a", &["o/other"], &["claude"], 4)];
+        assert_eq!(
+            wait_reason(
+                &entries,
+                &HashMap::new(),
+                "a",
+                "o/r",
+                Some("claude"),
+                Utc::now()
+            ),
+            format!("{WAITING_PREFIX}o/r")
+        );
     }
 }

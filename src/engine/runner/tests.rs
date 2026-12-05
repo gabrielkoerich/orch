@@ -1310,6 +1310,29 @@ fn parse_success_output_classifies_model_unavailable_from_is_error_result() {
 }
 
 #[test]
+fn parse_success_output_classifies_per_model_quota_envelope_as_rate_limit() {
+    // Regression for #4314: is_error + Fable/429 usage-credits envelope was
+    // AgentFailed, which cooled the whole agent. The live path is parse_success_output
+    let incident = concat!(
+        r#"{"type":"result","is_error":true,"api_error_status":429,"#,
+        r#""api_error":"model_requires_usage_credits","result":""#,
+        "You've reached your Fable limit. Switch to another model, or manage ",
+        "usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, ",
+        r#"to continue."}"#,
+    );
+    let fields_only = r#"{"type":"result","is_error":true,"api_error_status":429,"result":"Switch to another model."}"#;
+    let runner = agents::get_runner("claude");
+    for ndjson in [incident, fields_only] {
+        let err = parse_success_output("4314", "claude", &*runner, ndjson).expect_err("quota");
+        assert_eq!(
+            agents::error_class_name(&err),
+            "RateLimit",
+            "got {err:?} for {ndjson}"
+        );
+    }
+}
+
+#[test]
 fn nonzero_exit_with_ndjson_success_is_parsed_as_success() {
     // Simulate an agent that exits with non-zero code but emits NDJSON result
     // with is_error=false and a JSON result payload. The runner should accept
@@ -1814,4 +1837,114 @@ fn parse_session_output_exit1_with_rate_limit_and_terminal_reason_completed() {
         matches!(err, agents::AgentError::RateLimit { .. }),
         "session limit should return RateLimit, not downgraded, got {err:?}"
     );
+}
+
+/// OpenCode `provider.transport` ECONNREFUSED is NetworkError, fallback retries the same agent from routed (#4315)
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the env lock must stay held across the awaited calls"
+)]
+#[tokio::test]
+async fn parse_session_output_opencode_econnrefused_retries_same_agent() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let temp_home = TempDir::new().unwrap();
+    let orch_home = temp_home.path().join(".orch");
+    fs::create_dir_all(&orch_home).await.unwrap();
+    fs::write(
+        orch_home.join("config.yml"),
+        "dispatch:\n  retry_base_delay_ms: 0\n  retry_max_delay_ms: 0\n",
+    )
+    .await
+    .unwrap();
+    let old_orch_home = env::var("ORCH_HOME").ok();
+    // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+    unsafe { env::set_var("ORCH_HOME", &orch_home) };
+
+    let ndjson = r#"{"type":"error","error":{"type":"provider.transport","message":"ECONNREFUSED: Unable to connect. Is the computer able to access the url?"}}"#;
+    let session = session::SessionOutput {
+        exit_code: 1,
+        raw_stdout: ndjson.to_string(),
+        raw_stderr: String::new(),
+        elapsed_secs: Some(89),
+        sandbox_error: None,
+    };
+    let runner = agents::get_runner("opencode");
+    let err = parse_session_output("4315", "opencode", &*runner, &session)
+        .expect_err("connection refusal should be an error");
+    assert!(
+        matches!(err, agents::AgentError::NetworkError { .. }),
+        "provider.transport ECONNREFUSED should be NetworkError, got {err:?}"
+    );
+
+    let store = Arc::new(TaskStore::open_memory().await.expect("in-memory store"));
+    let store_id = store
+        .create_internal("owner/repo", "t", "b", "test", "", None)
+        .await
+        .unwrap();
+    store
+        .set_fields(store_id, &[("agent", serde_json::json!("opencode"))])
+        .await
+        .unwrap();
+    let task_id = format!("internal:{store_id}");
+    let store_opt = Some(Arc::clone(&store));
+    let result = fallback::handle_error(
+        &task_id,
+        &err,
+        "opencode",
+        &*runner,
+        None,
+        Some("medium"),
+        3,
+        &store_opt,
+        "owner/repo",
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            result,
+            fallback::ErrorHandleResult::EarlyReturn { ref status } if status == "routed"
+        ),
+        "network error should retry the same agent from routed, got {result:?}"
+    );
+    let task = store.get(store_id).await.unwrap();
+    assert_eq!(task.network_retries, 1);
+    assert_eq!(task.agent.as_deref(), Some("opencode"));
+
+    if let Some(old) = old_orch_home {
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::set_var("ORCH_HOME", old) };
+    } else {
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::remove_var("ORCH_HOME") };
+    }
+}
+
+#[test]
+fn max_reroutes_from_defaults_to_three_when_both_missing() {
+    assert_eq!(max_reroutes_from(None, None), 3);
+}
+
+#[test]
+fn max_reroutes_from_prefers_the_reroute_key() {
+    assert_eq!(max_reroutes_from(Some("5"), None), 5);
+    assert_eq!(max_reroutes_from(Some("5"), Some("7")), 5);
+    assert_eq!(max_reroutes_from(Some("5"), Some("x")), 5);
+}
+
+#[test]
+fn max_reroutes_from_falls_back_to_max_attempts() {
+    assert_eq!(max_reroutes_from(None, Some("7")), 7);
+    assert_eq!(max_reroutes_from(Some("x"), Some("7")), 7);
+    assert_eq!(max_reroutes_from(Some("-1"), Some("7")), 7);
+}
+
+#[test]
+fn max_reroutes_from_defaults_when_neither_parses() {
+    assert_eq!(max_reroutes_from(Some("x"), Some("y")), 3);
+}
+
+#[test]
+fn max_reroutes_from_keeps_a_configured_zero() {
+    assert_eq!(max_reroutes_from(Some("0"), Some("7")), 0);
 }

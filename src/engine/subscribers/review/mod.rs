@@ -289,9 +289,14 @@ pub fn spawn(
                             }
                             continue;
                         }
-                        Placement::Waiting => {
+                        Placement::Waiting(reason) => {
                             // Waiting for a node is no failure, so it must not use up the refires
-                            tracing::info!(task_id, "no online node can review the task, it waits");
+                            tracing::info!(
+                                task_id,
+                                reason,
+                                "no online node can review the task, it waits"
+                            );
+                            assign::note_wait(&store, &repo, task_id, &reason).await;
                             reset_refires(&store, &repo, task_id).await;
                             continue;
                         }
