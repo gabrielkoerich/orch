@@ -9,7 +9,6 @@ use crate::engine::git::diff;
 use crate::engine::git::commit;
 use crate::github::types::parse_pr_number_from_url;
 
-use crate::config;
 use crate::engine::agents::parser::AgentResponse;
 use crate::store;
 use crate::store::TaskStore;
@@ -1778,17 +1777,7 @@ pub async fn handle_success(
     let is_external = !task_id.starts_with("internal:");
     let requires_pr = is_external && !git.has_pr && !resp.status.starts_with("needs_review");
 
-    // Preferred config key `workflow.max_reroute_attempts`; fall back to
-    // `workflow.max_attempts` for backwards compatibility.
-    let max_reroutes: u32 = config::get("workflow.max_reroute_attempts")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .or_else(|| {
-            config::get("workflow.max_attempts")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
-        .unwrap_or(3);
+    let max_reroutes: u32 = super::max_reroute_attempts();
 
     // Determine whether we are entering the no-code-reroute branch (all
     // earlier chain conditions are false + done + requires_pr).
