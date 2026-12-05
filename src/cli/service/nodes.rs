@@ -43,6 +43,7 @@ pub async fn run() -> anyhow::Result<()> {
     );
     let names: HashMap<NodeId, String> =
         members.iter().map(|m| (m.id, name_of(&m.addr).0)).collect();
+    let me_id = members.iter().find(|m| m.me).map(|m| m.id);
     for m in members {
         let (name, online) = name_of(&m.addr);
         let role = if m.voter { "voter" } else { "learner" };
@@ -101,7 +102,13 @@ pub async fn run() -> anyhow::Result<()> {
             .list_all_by_status_global(TaskStatus::InReview)
             .await?,
     );
-    print!("\n{}", hosting(&entries, &running, Utc::now()));
+    let me = me_id.and_then(|id| {
+        entries
+            .iter()
+            .find(|e| discovery::node_id(&e.node) == id)
+            .map(|e| e.node.as_str())
+    });
+    print!("\n{}", hosting(&entries, &running, me, Utc::now()));
     Ok(())
 }
 
@@ -182,7 +189,7 @@ pub async fn print_majority() {
  * What each node hosts and runs, from the registry. A project only one node hosts has no failover,
  * so it is marked with `*`. A running task shows as `repo#id status`
  **/
-fn hosting(entries: &[Entry], running: &[Task], now: DateTime<Utc>) -> String {
+fn hosting(entries: &[Entry], running: &[Task], me: Option<&str>, now: DateTime<Utc>) -> String {
     let hosts = registry::hosts_by_project(entries);
     let mut by_node: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for task in running {
@@ -203,7 +210,7 @@ fn hosting(entries: &[Entry], running: &[Task], now: DateTime<Utc>) -> String {
     for e in entries {
         let state = if e.witness {
             "witness"
-        } else if e.online_at(now) {
+        } else if e.reachable(me.unwrap_or(""), now) {
             "online"
         } else {
             "offline"
@@ -318,7 +325,7 @@ mod tests {
             .unwrap();
         let task = store.get(id).await.unwrap();
 
-        let out = hosting(&entries, &[task], now);
+        let out = hosting(&entries, &[task], None, now);
         assert!(out.contains("o/shared, o/only-a*"), "{out}");
         assert!(
             out.contains(&format!("  o/shared#internal:{id} in_progress")),
@@ -327,6 +334,12 @@ mod tests {
         assert!(out.contains("online   1 "), "{out}");
         assert!(out.contains("offline  0 "), "{out}");
         assert!(out.contains("* hosted on one node only"), "{out}");
+
+        let stale = [entry("a", &["o/r"], now - chrono::Duration::minutes(10))];
+        let as_self = hosting(&stale, &[], Some("a"), now);
+        assert!(as_self.contains("online"), "{as_self}");
+        let as_peer = hosting(&stale, &[], None, now);
+        assert!(as_peer.contains("offline"), "{as_peer}");
     }
 
     #[test]

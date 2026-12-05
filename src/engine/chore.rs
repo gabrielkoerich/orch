@@ -134,8 +134,8 @@ pub(crate) fn waiting_note(repo: &str) -> String {
     format!("{}{repo}", assign::WAITING_PREFIX)
 }
 
-fn hosts(entry: &Entry, repo: &str, now: DateTime<Utc>) -> bool {
-    !entry.witness && entry.online_at(now) && entry.hosts(repo)
+fn hosts(entry: &Entry, me: &str, repo: &str, now: DateTime<Utc>) -> bool {
+    !entry.witness && entry.reachable(me, now) && entry.hosts(repo)
 }
 
 /**
@@ -152,7 +152,7 @@ pub(crate) fn choose(entries: &[Entry], me: &str, repo: &str, now: DateTime<Utc>
 
     entries
         .iter()
-        .filter(|e| hosts(e, repo, now))
+        .filter(|e| hosts(e, me, repo, now))
         .map(|e| e.node.clone())
         .min()
         .map_or(Where::Waiting, Where::Node)
@@ -216,11 +216,12 @@ pub(crate) async fn poll(store: &TaskStore, key: &str) -> Poll {
     }
 
     let now = Utc::now();
+    let me = store.node().map_or("", Node::name);
     match registry::read(store).await {
         Ok(entries) => {
             let online = entries
                 .iter()
-                .any(|e| e.node == row.node && e.online_at(now));
+                .any(|e| e.node == row.node && e.reachable(me, now));
             if online {
                 Poll::Pending(row.node)
             } else {
@@ -441,6 +442,18 @@ mod tests {
         let entries = [entry("a", &["o/r"], now), entry("b", &["o/r"], now)];
         assert_eq!(choose(&entries, "a", "o/r", now), Where::Here);
         assert_eq!(choose(&entries, "new", "o/r", now), Where::Here);
+    }
+
+    #[test]
+    fn this_machine_still_runs_the_work_when_its_entry_is_old() {
+        let now = Utc::now();
+        let mine = entry("a", &["o/r"], now - chrono::Duration::minutes(10));
+        assert_eq!(choose(&[mine], "a", "o/r", now), Where::Here);
+        let other = entry("b", &["o/r"], now - chrono::Duration::minutes(10));
+        assert_eq!(
+            choose(&[entry("a", &[], now), other], "a", "o/r", now),
+            Where::Waiting
+        );
     }
 
     #[test]

@@ -284,8 +284,8 @@ async fn dispatch_tasks_for_repo(
                 assign_elsewhere(task_manager, &task.id, &a).await;
                 continue; // dispatch_guard drops here, removing the key
             }
-            Placement::Waiting => {
-                assign::note_waiting(store, repo, &task_id).await;
+            Placement::Waiting(reason) => {
+                assign::note_wait(store, repo, &task_id, &reason).await;
                 continue; // dispatch_guard drops here, removing the key
             }
         };

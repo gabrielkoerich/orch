@@ -159,7 +159,7 @@ The global `config.yml` lists local checkouts. Each project's settings are in it
 - A leader that hosts a project keeps reading its local `.orch.yml`. Chosen because one machine and a cluster whose leader hosts every project then make no extra GitHub call and behave as before. Rejected: reading every project from GitHub, which gives every leader the same file but adds a call per project and a dependency on GitHub for a single machine. Cost: a leader whose checkout lags the default branch decides from its own copy until it pulls.
 - The file is kept in `~/.orch/state/cluster/projects/<owner>/<repo>/.orch.yml` with its ETag next to it, refreshed every 30 seconds while the node leads. The engine uses that directory as the project directory, so every setting lookup works unchanged. A file that does not parse keeps the last good one. Only `.orch.yml` is read: `prompts/jobs/*.md` and `task.prompt` files of such a project are not on the leader, and a job that needs one is reported invalid there.
 - A task goes only to a node that has its repo, has the agent the router picked, and has a free slot. The eligible agents are an input to routing (`src/engine/router/`), so the router does not pick an agent no host can run.
-- When no eligible node is online, the task stays `routed` and shows "waiting for a node with owner/repo". It does not burn attempts.
+- When no eligible node is online, the task stays `routed` and shows "waiting for a node with owner/repo". When every host is full, it shows "waiting for a free slot on <node>". It does not burn attempts.
 - Leader work that needs a working tree goes to a node that hosts the project: the rebase and force push of a PR branch (`rebase_on_host` in `src/engine/review/auto_merge/rebase.rs`, used before a review, before a merge and after red CI on a branch that is behind), the local shipcheck run before a review, and `bash` jobs. The code is `src/engine/chore.rs`.
 
 | Piece | How |
@@ -168,7 +168,7 @@ The global `config.yml` lists local checkouts. Each project's settings are in it
 | Placement | This node when it hosts the repo or has no registry entry yet. Otherwise the online, non-witness host with the lowest name, so every leader picks the same one |
 | Worker | Each tick a node starts the rows assigned to it that have no outcome, in the background, and writes the outcome into the row while the row is still its own |
 | Leader | Reads the outcome on a later pass and deletes the row, so it is used once. A row whose node went offline goes to another host. A row nobody collected for 24 hours is dropped |
-| Wait | With no online host, nothing is written. The task shows "waiting for a node with <repo>" and no counter changes. A `bash` job keeps its schedule, so the next tick tries again. No timer and no repo-wide marker |
+| Wait | With no online host, nothing is written. The task shows "waiting for a node with <repo>" and no counter changes. A dispatched task whose hosts are full shows "waiting for a free slot on <node>". A `bash` job keeps its schedule, so the next tick tries again. No timer and no repo-wide marker |
 | Rebase | The host checks that the task worktree sits on the PR head, rebases, force pushes, and before a review or merge carries the approval to the new head, since that needs the worktree. A host without the worktree answers `Unavailable` and the leader falls back as on one machine |
 
 Rejected: a new Raft command per kind of work. A kv row reuses the replicated store as it is, and the work is rare.

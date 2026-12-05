@@ -45,6 +45,11 @@ impl Entry {
         })
     }
 
+    /// This machine is online while it runs. Age only judges other machines
+    pub fn reachable(&self, me: &str, now: DateTime<Utc>) -> bool {
+        self.node == me || self.online_at(now)
+    }
+
     pub fn hosts(&self, repo: &str) -> bool {
         self.projects.iter().any(|p| p == repo)
     }
@@ -100,4 +105,38 @@ pub fn hosts_by_project(entries: &[Entry]) -> BTreeMap<String, BTreeSet<String>>
     }
 
     by_project
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn entry(node: &str, seen: DateTime<Utc>) -> Entry {
+        Entry {
+            node: node.into(),
+            projects: vec!["o/r".into()],
+            agents: vec!["claude".into()],
+            max_parallel: 1,
+            version: None,
+            witness: false,
+            seen: seen.to_rfc3339(),
+        }
+    }
+
+    #[test]
+    fn this_machine_is_reachable_when_its_entry_is_old() {
+        let now = Utc::now();
+        let mine = entry("a", now - Duration::minutes(10));
+        assert!(!mine.online_at(now));
+        assert!(mine.reachable("a", now));
+    }
+
+    #[test]
+    fn another_machine_with_an_old_entry_is_offline() {
+        let now = Utc::now();
+        let other = entry("b", now - Duration::minutes(10));
+        assert!(!other.online_at(now));
+        assert!(!other.reachable("a", now));
+    }
 }

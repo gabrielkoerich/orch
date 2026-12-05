@@ -71,6 +71,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time as std_time;
 use std::time::Duration;
@@ -1340,8 +1341,22 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
         });
     }
 
-    // When this node last wrote its registry entry. None writes it on the next tick
-    let mut registry_written: Option<Instant> = None;
+    // The registry entry is written on its own timer, so a slow tick does not age it
+    let registry_repos = Arc::new(RwLock::new(hosted_repos(&project_engines)));
+    let registry_slots = Arc::new(AtomicUsize::new(config.max_parallel));
+    let registry_kick = Arc::new(Notify::new());
+    let _registry_heartbeat = clustered.then(|| {
+        registry::spawn(
+            Arc::clone(&store),
+            Arc::clone(&registry_repos),
+            Arc::clone(&router),
+            Arc::clone(&registry_slots),
+            Arc::clone(&registry_kick),
+            cluster_registry::HEARTBEAT,
+        )
+    });
+    // When this node last refreshed `.orch.yml` for projects other nodes host
+    let mut cluster_projects_synced: Option<Instant> = None;
     // Reads the `.orch.yml` of the projects other nodes host. None on one machine
     let contents: Option<Arc<dyn Contents>> = if clustered {
         match GhHttp::new() {
@@ -1367,9 +1382,8 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                     tracing::error!("tick skipped: this machine leads without a majority, so no write can commit. {q}");
                 }
 
-                if clustered && no_majority.is_none() && registry_written.is_none_or(|at| at.elapsed() >= cluster_registry::HEARTBEAT) {
-                    registry_written = Some(Instant::now());
-                    registry::publish(&store, &hosted_repos(&project_engines), &router, config.max_parallel).await;
+                if clustered && no_majority.is_none() && cluster_projects_synced.is_none_or(|at| at.elapsed() >= cluster_registry::HEARTBEAT) {
+                    cluster_projects_synced = Some(Instant::now());
                     sync_cluster_projects(
                         &store,
                         &mut project_engines,
@@ -1808,7 +1822,10 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
                     ).await;
 
                     // The registry entry carries the projects, agents and slots, so write it now
-                    registry_written = None;
+                    *registry_repos.write().await = hosted_repos(&project_engines);
+                    registry_slots.store(config.max_parallel, Ordering::Relaxed);
+                    registry_kick.notify_one();
+                    cluster_projects_synced = None;
 
                     tracing::info!(
                         tick = ?config.tick_interval,
