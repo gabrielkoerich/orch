@@ -18,6 +18,7 @@ use crate::channels::tmux::TmuxChannel;
 use crate::channels::transport::Transport;
 use crate::channels::{Channel, ChannelRegistry, IncomingMessage, OutgoingMessage};
 use crate::config;
+use crate::engine::git::trash;
 use crate::engine::router::{Router, RouterConfig};
 use crate::engine::runner::WeightSignal;
 use crate::engine::tasks::TaskManager;
@@ -434,6 +435,7 @@ pub async fn serve(web: &dyn WebUi) -> anyhow::Result<()> {
     if let Err(e) = reconcile_startup_worktrees(&project_engines).await {
         tracing::warn!(err = %e, "startup worktree reconciliation failed");
     }
+    trash::reap_leftovers();
 
     if leads {
         // Run estimate reconciliation in the background so it never blocks startup.

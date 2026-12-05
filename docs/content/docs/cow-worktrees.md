@@ -33,6 +33,8 @@ Any failure removes the half-built worktree and falls back to `git worktree add`
 
 When a task is done or its PR merged, cleanup warms the template, fetches the default branch into `refs/orch/landed-base` and asks git-cow to remove the task worktree (`cow::remove_landed()`, which runs git-cow's `cleanup::plan_worktree` and `cleanup::execute`). git-cow removes the worktree and deletes the local branch when the work is in that ref, merged or squash-merged. The ref is orch's own because a bare clone has no fetch refspec, so its `main` never moves. It needs git 2.40 to see a squash merge.
 
+When git-cow keeps the worktree, and in the other places orch drops a worktree (a broken gitdir, a corrupted index, a discarded resume), orch renames the folder into `~/.orch/trash` and runs `git worktree prune` (`src/engine/git/trash.rs`). One thread empties the trash, one entry at a time, and startup empties what an earlier run left. A worktree holds its own `target/` or `node_modules`, so a delete in place is hundreds of thousands of file events, and several tasks that finish together used to delete at once while other agents build. A folder on another volume than `~/.orch` cannot be renamed there and is deleted in place as before.
+
 ## Decisions
 
 | Decision | Rejected alternative |
@@ -47,6 +49,7 @@ When a task is done or its PR merged, cleanup warms the template, fetches the de
 | Directories only, no loose ignored files | Keeps `.env` and similar files out of agent worktrees without naming any file |
 | Warm from the checkout, fall back to merged tasks | Output from failed tasks can be broken |
 | Remove a merged worktree with git-cow's cleanup | `git branch -D` after an ancestry check cannot see a squash merge, so the local branch of every squash-merged task stayed |
+| Rename a dropped worktree into a trash folder, one delete thread | Deleting in the sync that finds it runs several large deletes at once. A limit of one removal per sync leaves finished worktrees waiting for many syncs |
 | One clone per task, per-worktree build dirs | A shared build dir (e.g. `CARGO_TARGET_DIR`) names a tool, serialises builds on its lock and lets branches overwrite each other |
 
 ## Costs
@@ -60,7 +63,8 @@ When a task is done or its PR merged, cleanup warms the template, fetches the de
 - Merged-task warming overwrites a directory with the one from the last merged task.
 - Each deleted branch leaves a ref under `refs/git-cow/deleted/`, and `git gc` keeps its commits. Delete the refs to free them.
 - Squash detection replays the branch onto the base, which costs a few git calls per merge.
-- git-cow does not remove a worktree with uncommitted or untracked files. The forced `git worktree remove` still removes it.
+- git-cow does not remove a worktree with uncommitted or untracked files. orch still moves it to the trash.
+- The disk space of a dropped worktree comes back only when the trash thread reaches it. git-cow's own removal of a landed worktree still deletes in place.
 - The first task per project pays for the template checkout. Later tasks for the same project wait on the lock while a refresh runs. Other projects are not blocked.
 - The template is one more full checkout on disk, and it appears in `git worktree list`.
 - Writes to a cloned file copy its blocks.

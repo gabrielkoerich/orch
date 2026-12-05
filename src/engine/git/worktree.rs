@@ -6,6 +6,7 @@
 use crate::engine::git::git_ops;
 use crate::engine::git::git_ops::RebaseOutcome;
 use crate::engine::git::git_ops::StashRebaseOpts;
+use crate::engine::git::trash;
 use crate::github::http::GhHttp;
 use crate::store;
 use crate::store::TaskStore;
@@ -567,28 +568,7 @@ pub async fn setup_worktree(
                 stderr = %stderr_hint,
                 "corrupted worktree index detected — removing and recreating worktree"
             );
-            // Remove git worktree reference first, then delete the directory.
-            let _ = Command::new("git")
-                .args([
-                    "-C",
-                    &main_dir.to_string_lossy(),
-                    "worktree",
-                    "remove",
-                    "--force",
-                    &worktree_dir.to_string_lossy(),
-                ])
-                .output_with_context()
-                .await;
-            // If the directory still exists (e.g. worktree remove failed), remove it
-            // manually so the worktree-creation block below re-creates it cleanly.
-            if fs::metadata(&worktree_dir).await.is_ok() {
-                let _ = fs::remove_dir_all(&worktree_dir).await;
-            }
-            // Prune stale worktree metadata so git won't complain on re-add.
-            let _ = Command::new("git")
-                .args(["-C", &main_dir.to_string_lossy(), "worktree", "prune"])
-                .output_with_context()
-                .await;
+            discard_worktree(&main_dir, &worktree_dir).await;
         }
     }
 
@@ -821,20 +801,23 @@ pub async fn setup_worktree(
 }
 
 /// Find an existing worktree by task ID prefix.
+// A rename into the trash is one file event, prune then drops the worktree's metadata
 async fn discard_worktree(main_dir: &Path, worktree_dir: &Path) {
-    let _ = Command::new("git")
-        .args([
-            "-C",
-            &main_dir.to_string_lossy(),
-            "worktree",
-            "remove",
-            "--force",
-            &worktree_dir.to_string_lossy(),
-        ])
-        .output_with_context()
-        .await;
-    if fs::metadata(worktree_dir).await.is_ok() {
-        let _ = fs::remove_dir_all(worktree_dir).await;
+    if trash::move_aside(worktree_dir).await.is_err() {
+        let _ = Command::new("git")
+            .args([
+                "-C",
+                &main_dir.to_string_lossy(),
+                "worktree",
+                "remove",
+                "--force",
+                &worktree_dir.to_string_lossy(),
+            ])
+            .output_with_context()
+            .await;
+        if fs::metadata(worktree_dir).await.is_ok() {
+            let _ = fs::remove_dir_all(worktree_dir).await;
+        }
     }
     let _ = Command::new("git")
         .args(["-C", &main_dir.to_string_lossy(), "worktree", "prune"])
