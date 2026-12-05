@@ -92,6 +92,12 @@ pub(crate) fn detect_rate_limit(text: &str) -> Option<AgentError> {
     // to `text` via char-count to avoid using a lowercased byte index on the
     // original string (Unicode case-folding can change byte lengths, e.g.
     // İ→i̇).
+    let named_limit = reached_named_limit(&lower).map(|lower_pos| {
+        (
+            "you've reached your",
+            lower_offset_to_original_byte(text, &lower, lower_pos),
+        )
+    });
     let match_info = patterns
         .iter()
         .filter_map(|pattern| lower.find(pattern).map(|lower_pos| (*pattern, lower_pos)))
@@ -110,6 +116,7 @@ pub(crate) fn detect_rate_limit(text: &str) -> Option<AgentError> {
             }
             Some((pattern, byte_pos))
         })
+        .chain(named_limit)
         .min_by_key(|(_, byte_pos)| *byte_pos);
     // "429" only when neither neighbor is alphanumeric, so `"outputTokens":429` still
     // matches and a UUID group like `4295` or `-429c-` does not
@@ -136,6 +143,29 @@ pub(crate) fn detect_rate_limit(text: &str) -> Option<AgentError> {
             safe_tail(text, 300).to_string()
         };
         return Some(AgentError::RateLimit { message });
+    }
+    None
+}
+
+/// Byte offset in `lower` of "you've reached your <name> limit", a per-model quota sentence
+fn reached_named_limit(lower: &str) -> Option<usize> {
+    const PREFIXES: [&str; 3] = [
+        "you've reached your ",
+        "you’ve reached your ",
+        "you have reached your ",
+    ];
+    for prefix in PREFIXES {
+        let Some(start) = lower.find(prefix) else {
+            continue;
+        };
+        let after = &lower[start + prefix.len()..];
+        let Some(end) = after.find(" limit") else {
+            continue;
+        };
+        let name = &after[..end];
+        if !name.is_empty() && !name.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Some(start);
+        }
     }
     None
 }

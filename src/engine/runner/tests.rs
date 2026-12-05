@@ -1310,6 +1310,29 @@ fn parse_success_output_classifies_model_unavailable_from_is_error_result() {
 }
 
 #[test]
+fn parse_success_output_classifies_per_model_quota_envelope_as_rate_limit() {
+    // Regression for #4314: is_error + Fable/429 usage-credits envelope was
+    // AgentFailed, which cooled the whole agent. The live path is parse_success_output
+    let incident = concat!(
+        r#"{"type":"result","is_error":true,"api_error_status":429,"#,
+        r#""api_error":"model_requires_usage_credits","result":""#,
+        "You've reached your Fable limit. Switch to another model, or manage ",
+        "usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, ",
+        r#"to continue."}"#,
+    );
+    let fields_only = r#"{"type":"result","is_error":true,"api_error_status":429,"result":"Switch to another model."}"#;
+    let runner = agents::get_runner("claude");
+    for ndjson in [incident, fields_only] {
+        let err = parse_success_output("4314", "claude", &*runner, ndjson).expect_err("quota");
+        assert_eq!(
+            agents::error_class_name(&err),
+            "RateLimit",
+            "got {err:?} for {ndjson}"
+        );
+    }
+}
+
+#[test]
 fn nonzero_exit_with_ndjson_success_is_parsed_as_success() {
     // Simulate an agent that exits with non-zero code but emits NDJSON result
     // with is_error=false and a JSON result payload. The runner should accept

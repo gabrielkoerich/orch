@@ -325,7 +325,9 @@ fn parse_success_output(
             let classified = agent_runner.classify_error(1, raw_stdout, "");
             if matches!(
                 classified,
-                agents::AgentError::Timeout { .. } | agents::AgentError::NetworkError { .. }
+                agents::AgentError::Timeout { .. }
+                    | agents::AgentError::NetworkError { .. }
+                    | agents::AgentError::RateLimit { .. }
             ) {
                 return Err(classified);
             }
