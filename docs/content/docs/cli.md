@@ -225,7 +225,7 @@ orch config agents          # list available agents and their status
 | Per-task output | `~/.orch/state/<repo>/tasks/<id>/attempts/<n>/output.json` |
 | Per-task prompts | `~/.orch/state/<repo>/tasks/<id>/attempts/<n>/prompt-sys.md` |
 
-A task's folder and its review folder are removed 30 days after the task is done. See [State cleanup](../workflow/#state-cleanup).
+A task's folder and its review folder are removed 30 days after the task is done. See [State cleanup](@/docs/workflow.md#state-cleanup).
 | Brew stdout | `/opt/homebrew/var/log/orch.log` |
 | Brew stderr | `/opt/homebrew/var/log/orch.error.log` |
 | systemd stdout (Linux) | `~/.orch/state/orch.log`, the unit appends to the server log |
