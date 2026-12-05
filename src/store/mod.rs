@@ -35,12 +35,15 @@ pub(crate) mod tasks;
 
 #[cfg(test)]
 mod tests;
+pub(crate) mod upkeep;
 mod usage;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{
+    SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
+};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt;
@@ -132,6 +135,8 @@ impl TaskStore {
     pub async fn open(db_path: &Path) -> anyhow::Result<Self> {
         let options = SqliteConnectOptions::new()
             .filename(db_path)
+            // Takes effect on a new file only, an older one turns incremental in `reclaim_free_pages`
+            .auto_vacuum(SqliteAutoVacuum::Incremental)
             .journal_mode(SqliteJournalMode::Wal)
             .create_if_missing(true)
             .busy_timeout(Duration::from_secs(5))
@@ -156,6 +161,8 @@ impl TaskStore {
     pub async fn open_single(db_path: &Path) -> anyhow::Result<Self> {
         let options = SqliteConnectOptions::new()
             .filename(db_path)
+            // Takes effect on a new file only, an older one turns incremental in `reclaim_free_pages`
+            .auto_vacuum(SqliteAutoVacuum::Incremental)
             .journal_mode(SqliteJournalMode::Wal)
             .create_if_missing(true)
             .busy_timeout(Duration::from_secs(5))

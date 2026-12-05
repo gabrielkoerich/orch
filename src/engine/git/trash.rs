@@ -35,19 +35,34 @@ pub async fn move_aside(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// [`move_aside`] for a caller on a blocking thread
+pub fn move_aside_blocking(path: &Path) -> io::Result<()> {
+    let trash = trash_dir().map_err(io::Error::other)?;
+    if std_fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    std_fs::create_dir_all(&trash)?;
+    std_fs::rename(path, dest_in(path, &trash))?;
+    reap(&trash);
+    Ok(())
+}
+
 async fn move_into(path: &Path, trash: &Path) -> io::Result<()> {
-    static CALLS: AtomicUsize = AtomicUsize::new(0);
     if fs::symlink_metadata(path).await.is_err() {
         return Ok(());
     }
     fs::create_dir_all(trash).await?;
+    fs::rename(path, dest_in(path, trash)).await
+}
+
+fn dest_in(path: &Path, trash: &Path) -> PathBuf {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let call = CALLS.fetch_add(1, Ordering::Relaxed);
     let leaf = path.file_name().unwrap_or_default().to_string_lossy();
-    let dest = trash.join(format!("{secs}-{}-{call}-{leaf}", process::id()));
-    fs::rename(path, &dest).await
+    trash.join(format!("{secs}-{}-{call}-{leaf}", process::id()))
 }
 
 /// Delete what an earlier run left in the trash folder
