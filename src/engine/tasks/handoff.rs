@@ -4,6 +4,7 @@
 use chrono::{DateTime, Utc};
 
 use crate::engine::tick::assign;
+use crate::store::cluster::Node;
 use crate::store::cluster::registry::{self, Entry};
 use crate::store::{Task, TaskStatus, TaskStore};
 
@@ -123,7 +124,12 @@ pub async fn move_task(
         task.id
     );
 
-    let online = |node: &str| entries.iter().any(|e| e.node == node && e.online_at(now));
+    let me = store.node().map_or("", Node::name);
+    let online = |node: &str| {
+        entries
+            .iter()
+            .any(|e| e.node == node && e.reachable(me, now))
+    };
     Ok(Moved {
         from_online: from.as_deref().is_some_and(online),
         to_online: online(&to),

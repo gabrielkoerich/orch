@@ -8,17 +8,21 @@ use super::*;
 use crate::channels::transport::Transport;
 use crate::engine::router::{Router, RouterConfig};
 use crate::engine::runner::TaskRunner;
+use crate::engine::service::registry as node_registry;
 use crate::engine::service::shutdown;
 use crate::store::cluster::lease::{self, Lease};
 use crate::store::cluster::registry::{self, Entry};
 use crate::store::cluster::version::Version;
 use crate::store::cluster::{Node, NodeConfig, NodeId, start_node_on};
 use crate::store::{Command, Reply, StoreRoute};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::slice;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
+use tokio::sync::{Notify, RwLock};
 use tokio::time;
 
 pub(super) struct Member {
@@ -283,6 +287,105 @@ async fn a_node_at_max_parallel_receives_no_new_task() {
     let task = a.store.get(third).await.unwrap();
     assert_eq!(task.status, TaskStatus::Routed);
     assert_eq!(task.owner_node, None);
+    let slot = [name(b_id), name(c_id)].into_iter().min().unwrap();
+    assert_eq!(
+        task.last_error,
+        format!("{}{slot}", assign::WAITING_SLOT_PREFIX)
+    );
+    stop(members).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_with_a_stale_own_entry_still_assigns_to_itself() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (members, leader) = three_nodes(&dirs).await;
+    let a = &members[&leader];
+    register_entry(
+        &a.store,
+        Entry {
+            node: name(leader),
+            projects: vec!["o/r".into()],
+            agents: vec!["claude".into()],
+            max_parallel: 4,
+            version: None,
+            witness: false,
+            seen: (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339(),
+        },
+    )
+    .await;
+    let id = routed(&a.store, "o/r", "1", "claude").await;
+
+    dispatch(&a.store, "o/r").await;
+    let task = a.store.get(id).await.unwrap();
+    assert_eq!(task.status, TaskStatus::InProgress);
+    assert_eq!(task.owner_node.as_deref(), Some(name(leader).as_str()));
+    assert_eq!(
+        assign::host_agents(&a.store, "o/r").await,
+        Some(["claude".to_string()].into())
+    );
+    stop(members).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_tick_does_not_age_the_entry_past_the_limit() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (members, leader) = three_nodes(&dirs).await;
+    let a = &members[&leader];
+    let me = name(leader);
+    register_entry(
+        &a.store,
+        Entry {
+            node: me.clone(),
+            projects: vec!["o/r".into()],
+            agents: vec!["claude".into()],
+            max_parallel: 4,
+            version: None,
+            witness: false,
+            seen: (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339(),
+        },
+    )
+    .await;
+    let before = registry::read(&a.store)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.node == me)
+        .unwrap();
+    assert!(
+        !before.online_at(chrono::Utc::now()),
+        "the planted entry is older than OFFLINE_AFTER"
+    );
+
+    let heartbeat = node_registry::spawn(
+        Arc::clone(&a.store),
+        Arc::new(RwLock::new(HashSet::from(["o/r".to_string()]))),
+        Arc::new(RwLock::new(Router::new_for_test(
+            RouterConfig::default(),
+            vec!["claude".into()],
+        ))),
+        Arc::new(AtomicUsize::new(4)),
+        Arc::new(Notify::new()),
+        Duration::from_millis(20),
+    );
+
+    let start = Instant::now();
+    loop {
+        let fresh = registry::read(&a.store)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| e.node == me)
+            .is_some_and(|e| e.online_at(chrono::Utc::now()));
+        if fresh {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the heartbeat never refreshed the entry"
+        );
+        time::sleep(Duration::from_millis(20)).await;
+    }
+    heartbeat.abort();
     stop(members).await;
 }
 
@@ -345,7 +448,7 @@ async fn a_witness_receives_nothing() {
     assert_eq!(task.owner_node, None);
     assert_eq!(
         assign::place(&a.store, "o/r", None, TaskStatus::InReview, None).await,
-        Placement::Waiting
+        Placement::Waiting(format!("{WAITING_PREFIX}o/r"))
     );
     stop(members).await;
 }
