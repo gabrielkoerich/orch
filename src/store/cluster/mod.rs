@@ -112,7 +112,7 @@ pub async fn start(store: &TaskStore, raft_db: &Path) -> anyhow::Result<Node> {
         if let Login::Failed(err) = login {
             tracing::warn!(
                 %err,
-                "could not read this machine's GitHub auth token, so it acts as a witness and never leads until the service restarts"
+                "could not read this machine's GitHub auth token, so it acts as a witness and never leads. Fix the token and run `orch service restart`"
             );
         } else {
             tracing::warn!(
@@ -190,7 +190,8 @@ async fn release(node: &Node, voters: BTreeMap<NodeId, String>) {
         return;
     }
 
-    if voters.is_empty() {
+    // initialize starts an election whatever the switch says, so the upgrade state is read last
+    if voters.is_empty() || node.versions.needs_upgrade().is_some() {
         return;
     }
 
@@ -227,7 +228,7 @@ async fn wait_for_login(node: Node, voters: BTreeMap<NodeId, String>) {
             Login::Failed(err) => {
                 tracing::warn!(
                     %err,
-                    "could not read this machine's GitHub auth token, it stays a witness until the service restarts"
+                    "could not read this machine's GitHub auth token, it stays a witness. Fix the token and run `orch service restart`"
                 );
                 return;
             }
