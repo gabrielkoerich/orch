@@ -101,6 +101,18 @@ The engine creates worktrees before launching agents. Agents do NOT create workt
 - Engine checks CI status and triggers the review agent
 - Agents should NOT push, create PRs, or call GitHub write APIs — the engine handles all git operations beyond committing
 
+## State cleanup
+
+Each task has a folder `~/.orch/state/<owner>/<repo>/tasks/<id>/`, and its review has `<id>-review/`. They hold the prompts, the agent command, the output and the result of every attempt. Once a day the sync pass on each machine removes:
+
+- the folders of a task done for more than 30 days. The database cleared the stored output of its runs at the same age
+- a folder whose task is not in the database, after 30 days with no change
+- every folder of a project that is not in the config, after 30 days with no change
+
+A folder of a task in any other status stays, whatever its age. A folder with a live agent session, or with a change in the last 6 hours, also stays. The pass never removes a worktree or a branch. `orch service prune --dry-run` lists what the pass would remove with sizes, and `orch service prune` removes it.
+
+At service start, before the cluster and the engine start, orch runs `VACUUM` on `orch.db` when free pages are more than half of the file and more than 500 MB. It skips with a warning when the disk has less free space than twice the live data plus 512 MB, because in WAL mode the copy goes to a temp file and to the WAL. The `VACUUM` is local to each machine and writes nothing to the Raft log. `auto_vacuum` stays off.
+
 ## Agent Invocation
 
 The Rust runner spawns the agent inside a tmux session:
