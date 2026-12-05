@@ -3,7 +3,7 @@ use super::tests::MockBackend;
 use super::*;
 use crate::backends::Status;
 use crate::channels::transport::Transport;
-use crate::cooldown::{is_agent_in_cooldown, is_model_in_cooldown};
+use crate::cooldown::{is_agent_in_cooldown, is_model_in_cooldown, reset_global_state};
 use crate::engine::RunTimeouts;
 use crate::engine::router::RouterConfig;
 use crate::engine::tasks::TaskManager;
@@ -1058,6 +1058,7 @@ async fn detect_silent_agents_skips_backend_for_internal_tasks() {
         .await;
     time::sleep(Duration::from_millis(1100)).await;
 
+    let sessions = HashMap::from([("orch-test-internal".to_string(), true)]);
     tick_detect_silent_agents(
         &tmux,
         "owner/repo",
@@ -1066,6 +1067,8 @@ async fn detect_silent_agents_skips_backend_for_internal_tasks() {
         &task_manager,
         &config,
         &store,
+        &DashMap::new(),
+        Some(&sessions),
     )
     .await
     .unwrap();
@@ -1156,6 +1159,7 @@ async fn detect_silent_agents_finalizes_open_task_runs_rows() {
         .await
         .unwrap();
 
+    let sessions = HashMap::from([("orch-test-silent-run".to_string(), true)]);
     tick_detect_silent_agents(
         &tmux,
         "owner/repo",
@@ -1164,6 +1168,8 @@ async fn detect_silent_agents_finalizes_open_task_runs_rows() {
         &task_manager,
         &config,
         &store,
+        &DashMap::new(),
+        Some(&sessions),
     )
     .await
     .unwrap();
@@ -1173,6 +1179,92 @@ async fn detect_silent_agents_finalizes_open_task_runs_rows() {
     assert_eq!(runs[0].outcome, "aborted");
     assert!(runs[0].completed_at.is_some());
     assert_eq!(runs[0].error, "silence detection: session killed");
+}
+
+#[tokio::test]
+async fn detect_silent_agents_leaves_a_run_with_no_session() {
+    reset_global_state().await;
+    let transport = Arc::new(Transport::new());
+    let capture = Arc::new(CaptureService::new(transport));
+    let backend: Arc<dyn ExternalBackend> = Arc::new(MockBackend::new());
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let task_manager = Arc::new(TaskManager::with_store(
+        Arc::clone(&backend),
+        Arc::clone(&store),
+        "owner/repo".to_string(),
+    ));
+    let tmux = Arc::new(TmuxManager::new());
+    let config = EngineConfig {
+        silence_grace_period: 60,
+        silence_cooldown: 300,
+        ..EngineConfig::default()
+    };
+    let id = store
+        .create_internal("owner/repo", "No session", "", "test", "1", None)
+        .await
+        .unwrap();
+    store
+        .set_fields(
+            id,
+            &[
+                ("agent", serde_json::json!("claude")),
+                ("model", serde_json::json!("sonnet")),
+            ],
+        )
+        .await
+        .unwrap();
+    store
+        .update_status(id, TaskStatus::InProgress)
+        .await
+        .unwrap();
+    let task_id = format!("internal:{id}");
+    capture
+        .register_session("owner/repo", &task_id, "orch-no-session")
+        .await;
+    capture
+        .set_buffer_state_for_test(
+            "owner/repo",
+            &task_id,
+            false,
+            false,
+            chrono::Utc::now() - chrono::Duration::seconds(120),
+        )
+        .await;
+    let dispatching = DashMap::new();
+    let key = format!("owner/repo/{task_id}");
+    let claim = DispatchGuard::claim_for(&task_id);
+    dispatching.insert(key.clone(), claim.clone());
+
+    tick_detect_silent_agents(
+        &tmux,
+        "owner/repo",
+        &capture,
+        &backend,
+        &task_manager,
+        &config,
+        &store,
+        &dispatching,
+        Some(&HashMap::new()),
+    )
+    .await
+    .unwrap();
+
+    let task = store.get(id).await.unwrap();
+    assert_eq!(task.status, TaskStatus::InProgress);
+    assert!(!is_agent_in_cooldown("claude"));
+    assert!(!is_model_in_cooldown("claude", "sonnet"));
+    assert_eq!(
+        dispatching.get(&key).map(|value| value.clone()).as_deref(),
+        Some(claim.as_str()),
+        "silence detection must not release a run that never started"
+    );
+    let still = capture
+        .get_silent_sessions_for_repo("owner/repo", Duration::from_secs(60))
+        .await;
+    assert!(
+        still.iter().any(|(id, _, _)| id == &task_id),
+        "the capture buffer stays until the preparation limit ends the run"
+    );
 }
 
 /// Regression test for the race between Phase 1 (tick_check_session_completions)

@@ -126,8 +126,13 @@ fn claim(
     match dispatching.entry(key.clone()) {
         Entry::Occupied(_) => None,
         Entry::Vacant(slot) => {
-            slot.insert(id.to_string());
-            Some(DispatchGuard::new(Arc::clone(dispatching), key))
+            let claim = DispatchGuard::claim_for(id);
+            slot.insert(claim.clone());
+            Some(DispatchGuard::from_claim(
+                Arc::clone(dispatching),
+                key,
+                claim,
+            ))
         }
     }
 }

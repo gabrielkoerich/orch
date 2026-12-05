@@ -42,7 +42,7 @@
 //!     Entry::Occupied(existing) => {
 //!         let existing_id = existing.get().clone();
 //!         drop(existing); // release shard lock before logging
-//!         if existing_id == task.id.0 {
+//!         if DispatchGuard::task_id(&existing_id) == task.id.0 {
 //!             tracing::debug!(task_id = %task.id.0, "task already dispatching, skipping duplicate");
 //!         } else {
 //!             tracing::warn!(
@@ -55,12 +55,11 @@
 //!         continue;
 //!     }
 //!     Entry::Vacant(slot) => {
-//!         slot.insert(task.id.0.clone());
+//!         let claim = DispatchGuard::claim_for(&task.id.0);
+//!         slot.insert(claim.clone());
+//!         let guard = DispatchGuard::from_claim(Arc::clone(&dispatching), dispatch_key, claim);
 //!     }
 //! }
-//!
-//! // 2. Create a guard that owns the removal obligation.
-//! let guard = DispatchGuard::new(Arc::clone(&dispatching), dispatch_key.clone());
 //!
 //! // 3. Move the guard into the spawned task.
 //! tokio::spawn(async move {
@@ -71,43 +70,144 @@
 
 use dashmap::DashMap;
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+use tokio::sync::watch;
 
-/// Removes a key from a shared [`DashMap<String, String>`] when dropped.
+/// Separates the task id from the generation in a claim token
+const CLAIM_SEP: char = '\u{1f}';
+
+/// Removes one claim from a shared [`DashMap<String, String>`] when dropped.
 ///
-/// Create this guard (step 2) only after the key has already been inserted into
-/// the map (step 1) and before calling `tokio::spawn` (step 3).  Moving the guard
-/// into the spawned async block ensures the key is removed regardless of whether
-/// the block completes normally or unwinds via a panic.
+/// Create this guard only after the key has been inserted and before `tokio::spawn`.
+/// Moving the guard into the spawned task removes that claim when the task ends or panics.
+/// A newer claim for the same key stays, so recovery can free a stale claim and dispatch again.
 #[derive(Debug)]
 pub struct DispatchGuard {
     map: Arc<DashMap<String, String>>,
     key: String,
+    claim: String,
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+fn runs() -> &'static DashMap<String, (String, watch::Sender<bool>)> {
+    static RUNS: OnceLock<DashMap<String, (String, watch::Sender<bool>)>> = OnceLock::new();
+    RUNS.get_or_init(DashMap::new)
 }
 
 impl DispatchGuard {
-    /// Creates a guard that will remove `key` from `map` on drop.
+    /// A claim token for `task_id`. Two claims for one task compare unequal.
+    pub fn claim_for(task_id: &str) -> String {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let generation = NEXT.fetch_add(1, Ordering::Relaxed);
+        format!(
+            "{task_id}{CLAIM_SEP}{generation}{CLAIM_SEP}{}",
+            now_millis()
+        )
+    }
+
+    /// How long ago `claim` was taken. None for a value with no timestamp
+    pub fn claim_age(claim: &str) -> Option<Duration> {
+        let taken: u64 = claim.rsplit(CLAIM_SEP).next()?.parse().ok()?;
+        if claim.matches(CLAIM_SEP).count() != 2 {
+            return None;
+        }
+        Some(Duration::from_millis(now_millis().saturating_sub(taken)))
+    }
+
+    /// Task id stored in `claim`. A value with no generation is the id itself.
+    pub fn task_id(claim: &str) -> &str {
+        claim.split(CLAIM_SEP).next().unwrap_or(claim)
+    }
+
+    /// Guard for a claim already stored at `key`. Drop removes only this claim.
+    pub fn from_claim(map: Arc<DashMap<String, String>>, key: String, claim: String) -> Self {
+        Self { map, key, claim }
+    }
+
+    /// Guard for the claim currently stored at `key`.
     ///
     /// The caller must have already inserted `key` into `map`.
     pub fn new(map: Arc<DashMap<String, String>>, key: String) -> Self {
-        Self { map, key }
+        let claim = map.get(&key).map(|value| value.clone()).unwrap_or_default();
+        Self::from_claim(map, key, claim)
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn claim(&self) -> &str {
+        &self.claim
+    }
+
+    /// True when this claim is the one stored for the key
+    pub fn holds(&self) -> bool {
+        self.map
+            .get(&self.key)
+            .is_some_and(|value| value.as_str() == self.claim)
+    }
+
+    /// True when a newer claim is stored for the key
+    pub fn replaced(&self) -> bool {
+        self.map
+            .get(&self.key)
+            .is_some_and(|value| value.as_str() != self.claim)
+    }
+
+    /// Remember `tx` as the cancel signal for this claim. A replaced claim is cancelled.
+    pub fn track(key: &str, claim: &str, tx: watch::Sender<bool>) {
+        if let Some((_, old)) = runs().insert(key.to_string(), (claim.to_string(), tx)) {
+            let _ = old.send(true);
+        }
+    }
+
+    /// Wake the run that holds `claim`, when one was tracked
+    pub fn end_claim(key: &str, claim: &str) {
+        if let Some((_, (_, tx))) = runs().remove_if(key, |_, (held, _)| held == claim) {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Cancel the run for `task_id` and remove its claim. A newer claim is left in place.
+    pub fn end_task_run(dispatching: &DashMap<String, String>, repo: &str, task_id: &str) {
+        let key = format!("{repo}/{task_id}");
+        let Some(claim) = dispatching.get(&key).map(|value| value.clone()) else {
+            return;
+        };
+        Self::end_claim(&key, &claim);
+        if dispatching
+            .remove_if(&key, |_, value| value == &claim)
+            .is_some()
+        {
+            tracing::info!(dispatch_key = %key, "dispatch guard released");
+        }
     }
 }
 
 impl Drop for DispatchGuard {
     fn drop(&mut self) {
-        self.map.remove(&self.key);
-        // Deliberately logged at drop time (not just claim time): this is the only
-        // signal that lets a future stuck-task-reclaim race be diagnosed from logs
-        // by comparing this timestamp against the reclaim check's own log line for
-        // the same key, instead of relying on static reasoning about ordering.
-        //
-        // info! (not debug!, issue #3526): the default log filter is "orch=info"
-        // (main.rs), so at debug! this line never reached orch.log in production —
-        // every prior occurrence of the reclaim race (#3518, #3519, #3523, #3525)
-        // had no way to show whether the guard was actually still held at reclaim
-        // time. Promoted alongside the matching "dispatch guard claimed" line and
-        // the stuck-task-reclaim skip logs in tick.rs.
-        tracing::info!(dispatch_key = %self.key, "dispatch guard released");
+        runs().remove_if(&self.key, |_, (claim, _)| claim == &self.claim);
+        // Logged when this claim is the one still in the map (issue #3526). The default
+        // filter is orch=info, so a debug line never showed whether the guard was held.
+        if self
+            .map
+            .remove_if(&self.key, |_, value| value == &self.claim)
+            .is_some()
+        {
+            tracing::info!(dispatch_key = %self.key, "dispatch guard released");
+        }
     }
 }
 
@@ -115,6 +215,7 @@ impl Drop for DispatchGuard {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use tokio::sync::watch;
 
     fn make_map(entries: &[(&str, &str)]) -> Arc<DashMap<String, String>> {
         let map = DashMap::new();
@@ -163,6 +264,64 @@ mod tests {
         assert!(
             !map.contains_key(&key),
             "key must be removed even when spawned task panics"
+        );
+    }
+
+    #[test]
+    fn claim_token_keeps_the_task_id() {
+        let claim = DispatchGuard::claim_for("internal:9");
+        assert_eq!(DispatchGuard::task_id(&claim), "internal:9");
+        assert_ne!(claim, DispatchGuard::claim_for("internal:9"));
+        assert_eq!(DispatchGuard::task_id("42"), "42");
+        assert!(DispatchGuard::claim_age(&claim).is_some_and(|age| age < Duration::from_secs(5)));
+        assert!(DispatchGuard::claim_age("42").is_none());
+    }
+
+    #[test]
+    fn a_replaced_claim_survives_the_old_guard() {
+        let map = make_map(&[]);
+        let key = "owner/repo/7".to_string();
+        let first = DispatchGuard::claim_for("7");
+        map.insert(key.clone(), first.clone());
+        let (tx, rx) = watch::channel(false);
+        DispatchGuard::track(&key, &first, tx);
+        let guard = DispatchGuard::from_claim(Arc::clone(&map), key.clone(), first);
+
+        let second = DispatchGuard::claim_for("7");
+        map.insert(key.clone(), second.clone());
+        let (tx2, rx2) = watch::channel(false);
+        DispatchGuard::track(&key, &second, tx2);
+
+        assert!(*rx.borrow(), "replacing the run cancels the old one");
+        assert!(!guard.holds());
+        assert!(guard.replaced());
+        drop(guard);
+        assert_eq!(
+            map.get(&key).map(|value| value.clone()).as_deref(),
+            Some(second.as_str())
+        );
+        assert!(!*rx2.borrow());
+    }
+
+    #[test]
+    fn end_task_run_cancels_the_claim_and_removes_the_key() {
+        let map = make_map(&[]);
+        let key = "owner/repo/9".to_string();
+        let claim = DispatchGuard::claim_for("9");
+        map.insert(key.clone(), claim.clone());
+        let (tx, rx) = watch::channel(false);
+        DispatchGuard::track(&key, &claim, tx);
+        let guard = DispatchGuard::from_claim(Arc::clone(&map), key.clone(), claim);
+
+        DispatchGuard::end_task_run(&map, "owner/repo", "9");
+
+        assert!(*rx.borrow(), "ending the run cancels it");
+        assert!(!map.contains_key(&key), "the claim is removed");
+        assert!(!guard.holds());
+        drop(guard);
+        assert!(
+            !map.contains_key(&key),
+            "the old guard must not remove a key that is already gone"
         );
     }
 }

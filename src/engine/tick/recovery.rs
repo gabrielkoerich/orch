@@ -13,6 +13,7 @@ use crate::engine::EngineConfig;
 use crate::engine::router::RouterConfig;
 use crate::engine::runner::response;
 use crate::engine::tasks::TaskManager;
+use crate::engine::tasks::dispatch_guard::DispatchGuard;
 use crate::store;
 use crate::store::TaskStatus;
 use crate::store::TaskStatus as DbStatus;
@@ -349,6 +350,14 @@ pub(super) async fn finalize_open_runs_for_recovery(
 ///
 /// On silence: kills the tmux session, applies model-level cooldown, resets the task
 /// to `New` so the router picks a different agent/model.
+///
+/// A run that never created its tmux session is preparation, not an agent. That case
+/// belongs to the preparation time limit, so it sets no cooldown.
+/// `known_sessions` replaces the tmux lookup in tests. `None` asks tmux
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is engine state the tick passes down"
+)]
 pub(crate) async fn tick_detect_silent_agents(
     tmux: &Arc<TmuxManager>,
     repo: &str,
@@ -357,12 +366,28 @@ pub(crate) async fn tick_detect_silent_agents(
     task_manager: &Arc<TaskManager>,
     config: &EngineConfig,
     store: &Arc<TaskStore>,
+    dispatching: &DashMap<String, String>,
+    known_sessions: Option<&HashMap<String, bool>>,
 ) -> anyhow::Result<()> {
     let _span = tracing::info_span!("engine.tick.phase1b.silence").entered();
     let grace = Duration::from_secs(config.silence_grace_period);
     let silent_sessions = capture.get_silent_sessions_for_repo(repo, grace).await;
 
     for (task_id, session_name, silence_age_secs) in silent_sessions {
+        let seen = capture.seen_alive(repo, &task_id).await;
+        let started = match known_sessions {
+            Some(map) => map.get(&session_name).copied().unwrap_or(false),
+            None => tmux.session_exists(&session_name).await,
+        };
+        // Never seen and no tmux session: the agent did not start
+        if !seen && !started {
+            tracing::info!(
+                task_id,
+                session = %session_name,
+                "silence detection skipped, no tmux session"
+            );
+            continue;
+        }
         let use_backend = should_use_backend(&task_id);
         // Look up agent + model from the store so we can cooldown the right model.
         let store_task = match store.resolve_task_id(repo, &task_id).await {
@@ -570,6 +595,7 @@ pub(crate) async fn tick_detect_silent_agents(
             }
         }
 
+        DispatchGuard::end_task_run(dispatching, repo, &task_id);
         if let Err(e) = task_manager
             .update_task_status(&task_eid, next_status)
             .await
@@ -761,6 +787,7 @@ pub(crate) async fn tick_recover_stuck_tasks(
             )
             .await;
         }
+        DispatchGuard::end_task_run(dispatching, repo, &task.id.0);
         if let Err(e) = task_manager.update_task_status(&task.id, Status::New).await {
             tracing::warn!(task_id = task.id.0, ?e, "failed to reset stuck task status");
             continue;
@@ -947,6 +974,7 @@ pub(crate) async fn tick_recover_stuck_tasks(
             )
             .await;
         }
+        DispatchGuard::end_task_run(dispatching, repo, &task_id);
         if let Err(e) = task_manager
             .update_task_status(&ExternalId(task_id.clone()), Status::New)
             .await
@@ -1030,6 +1058,7 @@ pub(crate) async fn tick_recover_stuck_tasks(
             "recovering stuck in_review task — resetting to needs_review"
         );
 
+        DispatchGuard::end_task_run(dispatching, repo, &task_id);
         match task_manager
             .update_task_status_if(
                 &ExternalId(task_id.clone()),
@@ -1206,6 +1235,7 @@ pub(crate) async fn recover_untracked_repo_stuck_tasks(
         )
         .await;
 
+        DispatchGuard::end_task_run(dispatching, &task.repo, &external_id);
         if let Err(e) = store.update_status(task.id, TaskStatus::New).await {
             tracing::warn!(
                 task_id = task.id,

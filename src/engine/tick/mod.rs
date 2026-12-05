@@ -986,8 +986,18 @@ pub(crate) async fn tick_before_routing(
     }
 
     at = Instant::now();
-    if let Err(e) =
-        tick_detect_silent_agents(tmux, repo, capture, backend, task_manager, config, store).await
+    if let Err(e) = tick_detect_silent_agents(
+        tmux,
+        repo,
+        capture,
+        backend,
+        task_manager,
+        config,
+        store,
+        dispatching,
+        None,
+    )
+    .await
     {
         tracing::warn!(err = %e, "silent-agent detection phase failed");
     }

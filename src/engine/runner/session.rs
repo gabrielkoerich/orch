@@ -24,6 +24,111 @@ pub struct SessionOutput {
     pub sandbox_error: Option<String>,
 }
 
+/// A tmux session that was spawned, or a spawn that failed before the session existed.
+///
+/// The preparation time limit covers [`start_session`] and stops before [`finish_session`].
+#[derive(Debug)]
+pub struct StartedSession {
+    pub tmux: TmuxManager,
+    pub session: String,
+    pub session_start: Instant,
+    /// Set when spawn failed. The caller skips the wait
+    pub early: Option<SessionOutput>,
+    task_timeout: Duration,
+}
+
+/// Spawn the agent in tmux. Does not wait for it to finish.
+pub async fn start_session(task_id: &str, invocation: &agent::AgentInvocation) -> StartedSession {
+    // Use the pre-computed timeout from the invocation (set by task_init.rs, which
+    // reads workflow.timeout_seconds and applies per-complexity overrides).
+    // Add 120s grace so the shell timeout (in runner.sh) fires before Tokio kills the session.
+    let task_timeout = Duration::from_secs(invocation.timeout_seconds + 120);
+    let tmux = TmuxManager::new();
+    // Start timing before session setup so elapsed includes spawn/setup time.
+    let session_start = Instant::now();
+
+    let spawn_step = super::prep::step("spawn").await;
+    let spawned = agent::spawn_in_tmux(&tmux, invocation).await;
+    drop(spawn_step);
+
+    match spawned {
+        Ok(session) => StartedSession {
+            tmux,
+            session,
+            session_start,
+            early: None,
+            task_timeout,
+        },
+        Err(e) => {
+            tracing::error!(task_id, error = ?e, "failed to spawn agent in tmux");
+            let sandbox_error = e
+                .downcast_ref::<super::sandbox::SandboxFailed>()
+                .map(|_| e.to_string());
+            StartedSession {
+                tmux,
+                session: String::new(),
+                session_start,
+                early: Some(SessionOutput {
+                    exit_code: -1,
+                    raw_stdout: String::new(),
+                    raw_stderr: e.to_string(),
+                    elapsed_secs: None,
+                    sandbox_error,
+                }),
+                task_timeout,
+            }
+        }
+    }
+}
+
+/// Wait for a spawned session and collect its output.
+pub async fn finish_session(
+    task_id: &str,
+    invocation: &agent::AgentInvocation,
+    attempt_dir: &Path,
+    orch_home: &Path,
+    started: &StartedSession,
+) -> SessionOutput {
+    let poll_interval = Duration::from_secs(5);
+    let wait_result = timeout(
+        started.task_timeout,
+        started
+            .tmux
+            .wait_for_completion(&started.session, poll_interval),
+    )
+    .await;
+
+    let elapsed_since_session_start = started.session_start.elapsed().as_secs();
+
+    match wait_result {
+        Ok(Ok(_output)) => {
+            tracing::info!(task_id, "agent session completed");
+        }
+        Ok(Err(e)) => {
+            tracing::error!(task_id, ?e, "error waiting for session");
+            let _ = started.tmux.kill_session(&started.session).await;
+        }
+        Err(_) => {
+            tracing::error!(
+                task_id,
+                elapsed_secs = elapsed_since_session_start,
+                "agent timed out after {} seconds",
+                elapsed_since_session_start
+            );
+            let _ = started.tmux.kill_session(&started.session).await;
+        }
+    }
+
+    collect_output(
+        task_id,
+        invocation,
+        attempt_dir,
+        orch_home,
+        elapsed_since_session_start,
+    )
+    .await
+}
+
 /// Spawn the agent in tmux, wait for completion, and collect output.
 ///
 /// Returns `(TmuxManager, session_name, output)`. The `TmuxManager` and
@@ -34,75 +139,12 @@ pub async fn run_agent_session(
     attempt_dir: &Path,
     orch_home: &Path,
 ) -> (TmuxManager, String, SessionOutput) {
-    // Use the pre-computed timeout from the invocation (set by task_init.rs, which
-    // reads workflow.timeout_seconds and applies per-complexity overrides).
-    // Add 120s grace so the shell timeout (in runner.sh) fires before Tokio kills the session.
-    let task_timeout = Duration::from_secs(invocation.timeout_seconds + 120);
-
-    let tmux = TmuxManager::new();
-
-    // Start timing before session setup so elapsed includes spawn/setup time.
-    // This helps distinguish "never started" vs "ran for a while then stopped".
-    let session_start = Instant::now();
-
-    let session = match agent::spawn_in_tmux(&tmux, invocation).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!(task_id, error = ?e, "failed to spawn agent in tmux");
-            let sandbox_error = e
-                .downcast_ref::<super::sandbox::SandboxFailed>()
-                .map(|_| e.to_string());
-            return (
-                tmux,
-                String::new(),
-                SessionOutput {
-                    exit_code: -1,
-                    raw_stdout: String::new(),
-                    raw_stderr: e.to_string(),
-                    elapsed_secs: None,
-                    sandbox_error,
-                },
-            );
-        }
-    };
-
-    let poll_interval = Duration::from_secs(5);
-    let wait_result = timeout(
-        task_timeout,
-        tmux.wait_for_completion(&session, poll_interval),
-    )
-    .await;
-
-    let elapsed_since_session_start = session_start.elapsed().as_secs();
-
-    match wait_result {
-        Ok(Ok(_output)) => {
-            tracing::info!(task_id, "agent session completed");
-        }
-        Ok(Err(e)) => {
-            tracing::error!(task_id, ?e, "error waiting for session");
-            let _ = tmux.kill_session(&session).await;
-        }
-        Err(_) => {
-            tracing::error!(
-                task_id,
-                elapsed_secs = elapsed_since_session_start,
-                "agent timed out after {} seconds",
-                elapsed_since_session_start
-            );
-            let _ = tmux.kill_session(&session).await;
-        }
+    let started = start_session(task_id, invocation).await;
+    if let Some(output) = started.early {
+        return (started.tmux, started.session, output);
     }
-
-    let output = collect_output(
-        task_id,
-        invocation,
-        attempt_dir,
-        orch_home,
-        elapsed_since_session_start,
-    )
-    .await;
-    (tmux, session, output)
+    let output = finish_session(task_id, invocation, attempt_dir, orch_home, &started).await;
+    (started.tmux, started.session, output)
 }
 
 async fn collect_output(

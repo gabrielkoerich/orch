@@ -184,14 +184,20 @@ pub async fn prepare_task(
         .unwrap_or_default();
     let stored_model = initial_task.as_ref().and_then(|t| t.model.clone());
 
-    // Set up worktree
-    let wt = worktree::setup_worktree(task_id, &title_for_branch, project_dir, store, repo).await?;
+    let wt = {
+        let _step = super::prep::step("worktree").await;
+        worktree::setup_worktree(task_id, &title_for_branch, project_dir, store, repo).await?
+    };
 
     // Rebase worktree on default branch to pick up latest changes.
     // This prevents non-fast-forward push failures when the task is re-dispatched.
-    git_ops::rebase_on_default(&wt.work_dir, &wt.default_branch).await;
+    {
+        let _step = super::prep::step("rebase").await;
+        git_ops::rebase_on_default(&wt.work_dir, &wt.default_branch).await;
+    }
 
     // Get routing result — distinguish between "no route" and store errors
+    let route_step = super::prep::step("route").await;
     let route_result = if let Some(s) = store {
         match get_route_result(s, repo, task_id).await {
             Ok(r) => Some(r),
@@ -228,6 +234,7 @@ pub async fn prepare_task(
     } else {
         None
     };
+    drop(route_step);
 
     let agent_name = agent
         .map(String::from)
@@ -249,7 +256,7 @@ pub async fn prepare_task(
         )
     });
 
-    // Build a minimal ExternalTask for prompt building
+    let prompt_step = super::prep::step("prompt").await;
     let pseudo_task = build_pseudo_task(task_id, store, repo).await;
     let task_title = pseudo_task.title.clone();
 
@@ -264,22 +271,35 @@ pub async fn prepare_task(
         repo,
     )
     .await;
+    drop(prompt_step);
 
-    let sandboxed = super::sandbox::enabled(&wt.main_project_dir)
-        && !match store {
-            Some(s) => jobs::sandbox_off_for(s, repo, &wt.main_project_dir, task_id).await,
-            None => false,
-        };
-    let shipcheck = agent::Shipcheck::detect(&wt.work_dir).await;
-    agent::install_shipcheck_hooks(&wt.work_dir, shipcheck, Path::new("shipcheck")).await;
+    let sandboxed = {
+        let _step = super::prep::step("sandbox").await;
+        super::sandbox::enabled(&wt.main_project_dir)
+            && !match store {
+                Some(s) => jobs::sandbox_off_for(s, repo, &wt.main_project_dir, task_id).await,
+                None => false,
+            }
+    };
+    let shipcheck = {
+        let _step = super::prep::step("shipcheck").await;
+        agent::Shipcheck::detect(&wt.work_dir).await
+    };
+    {
+        let _step = super::prep::step("hooks").await;
+        agent::install_shipcheck_hooks(&wt.work_dir, shipcheck, Path::new("shipcheck")).await;
+    }
 
-    // Build prompts
+    let in_sandbox = {
+        let _step = super::prep::step("prompt").await;
+        shipcheck.in_sandbox(sandboxed, &wt.work_dir).await
+    };
     let system_prompt = agent::build_system_prompt(
         &pseudo_task,
         &ctx,
         route_result.as_ref(),
         &wt.default_branch,
-        shipcheck.in_sandbox(sandboxed, &wt.work_dir).await,
+        in_sandbox,
         sandboxed,
     );
     let agent_message = agent::build_agent_message(&pseudo_task, &ctx, attempts);
@@ -385,6 +405,7 @@ pub async fn prepare_task(
 
     // Increment attempts so max_attempts cannot be bypassed, and clear last_error
     // Persist a model filled from the complexity map so cooldowns attach (#4314)
+    let attempts_step = super::prep::step("attempts").await;
     let mut persist_fields = vec![
         ("attempts", serde_json::json!(next_attempt)),
         ("last_error", serde_json::json!("")),
@@ -400,6 +421,7 @@ pub async fn prepare_task(
         }
         return Err(anyhow::anyhow!("failed to persist attempts counter: {e}"));
     }
+    drop(attempts_step);
 
     Ok(TaskInitResult {
         agent_name,

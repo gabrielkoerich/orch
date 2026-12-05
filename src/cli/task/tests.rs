@@ -93,7 +93,7 @@ async fn done_task_refuses_route() {
 #[tokio::test]
 async fn done_task_refuses_run() {
     let (store, id) = done_internal_task().await;
-    let err = run_on(&store, Some(format!("internal:{id}")))
+    let err = Box::pin(run_on(&store, Some(format!("internal:{id}"))))
         .await
         .expect_err("done task must not be revived");
     assert!(err.to_string().contains("is done"), "got: {err}");

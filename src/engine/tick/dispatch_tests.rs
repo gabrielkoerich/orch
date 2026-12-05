@@ -11,9 +11,11 @@ use crate::engine::runner::NoProjectDir;
 use crate::engine::runner::TaskRunner;
 use crate::engine::runner::WeightSignal;
 use crate::engine::tasks::TaskManager;
+use crate::engine::tasks::dispatch_guard::DispatchGuard;
 use crate::store::DepSource;
 use crate::store::NewDependency;
 use crate::store::StoreRoute;
+use crate::store::Task;
 use crate::store::TaskStatus as DbStatus;
 use crate::store::TaskStatus;
 use crate::store::TaskStore;
@@ -22,10 +24,17 @@ use crate::sys::tmux::TmuxManager;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io;
+use std::io::Write;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
+use std::time::Instant;
 use tokio::sync::RwLock;
 use tokio::time;
+use tracing::subscriber;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::writer::MakeWriter;
 
 struct DispatchHarness {
     store: Arc<TaskStore>,
@@ -129,6 +138,64 @@ impl DispatchHarness {
         )
         .await
         .unwrap();
+    }
+
+    fn hold_preparation(&mut self, limit: Duration, step: &str) {
+        self.runner = Arc::new(
+            TaskRunner::new("owner/repo".to_string())
+                .with_store(Arc::clone(&self.store))
+                .with_prep_limit(limit)
+                .with_prep_hold(step),
+        );
+    }
+
+    async fn internal_routed(&self, title: &str) -> (i64, String) {
+        let id = self
+            .store
+            .create_internal("owner/repo", title, "", "test", "1", None)
+            .await
+            .unwrap();
+        self.store
+            .store_route(&StoreRoute {
+                id,
+                agent: "claude",
+                model: Some("sonnet"),
+                complexity: "medium",
+                estimate: 0,
+                reason: "test",
+                profile: "{}",
+            })
+            .await
+            .unwrap();
+        self.store
+            .update_status(id, DbStatus::Routed)
+            .await
+            .unwrap();
+        (id, format!("internal:{id}"))
+    }
+
+    async fn wait_for_prep_timeout(&self, id: i64, task_id: &str) -> Task {
+        let key = format!("owner/repo/{task_id}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let task = self.store.get(id).await.unwrap();
+            if !self.dispatching.contains_key(&key)
+                && task.status == DbStatus::Routed
+                && task
+                    .last_error
+                    .contains("preparation timed out at step guards")
+            {
+                return task;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "preparation did not return the task to routed: status={:?} error={} held={}",
+                task.status,
+                task.last_error,
+                self.dispatching.contains_key(&key)
+            );
+            time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -741,4 +808,124 @@ async fn global_dispatch_sweep_skips_no_agent_tasks() {
         TaskStatus::Routed,
         "no-agent tasks must not be dispatched"
     );
+}
+
+struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for CaptureWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for CaptureWriter {
+    type Writer = CaptureWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        CaptureWriter(Arc::clone(&self.0))
+    }
+}
+
+#[tokio::test]
+async fn preparation_that_never_finishes_returns_the_task_to_routed() {
+    cooldown::reset_global_state().await;
+    let mut harness = DispatchHarness::new().await;
+    harness.hold_preparation(Duration::from_millis(200), "guards");
+    let (id, task_id) = harness.internal_routed("Hung preparation").await;
+
+    harness.dispatch().await;
+
+    let task = harness.wait_for_prep_timeout(id, &task_id).await;
+    assert_eq!(task.attempts, 0);
+    assert!(!cooldown::is_agent_in_cooldown("claude"));
+    assert!(!cooldown::is_model_in_cooldown("claude", "sonnet"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stale_dispatch_claim_is_freed_and_the_task_runs() {
+    cooldown::reset_global_state().await;
+    let mut harness = DispatchHarness::new().await;
+    harness.hold_preparation(Duration::from_millis(200), "guards");
+    let (id, task_id) = harness.internal_routed("Stale claim").await;
+    let key = format!("owner/repo/{task_id}");
+    // Generation 0 at the epoch, older than any grace period
+    let stale = format!("{task_id}\u{1f}0\u{1f}0");
+    harness.dispatching.insert(key.clone(), stale.clone());
+
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new("warn"))
+        .with_writer(CaptureWriter(Arc::clone(&output)))
+        .with_ansi(false)
+        .finish();
+    let log_guard = subscriber::set_default(subscriber);
+    harness.dispatch().await;
+    drop(log_guard);
+    let logs = String::from_utf8_lossy(&output.lock().unwrap()).to_string();
+    assert!(
+        logs.contains("stale dispatch claim"),
+        "missing warn in {logs}"
+    );
+
+    let task = harness.wait_for_prep_timeout(id, &task_id).await;
+    assert_eq!(task.attempts, 0);
+    assert_ne!(
+        harness
+            .dispatching
+            .get(&key)
+            .map(|value| value.clone())
+            .as_deref(),
+        Some(stale.as_str())
+    );
+    assert!(!cooldown::is_agent_in_cooldown("claude"));
+    assert!(!cooldown::is_model_in_cooldown("claude", "sonnet"));
+}
+
+#[tokio::test]
+async fn a_young_claim_is_not_taken_as_stale() {
+    cooldown::reset_global_state().await;
+    let harness = DispatchHarness::new().await;
+    let (id, task_id) = harness.internal_routed("Young claim").await;
+    let key = format!("owner/repo/{task_id}");
+    let claim = DispatchGuard::claim_for(&task_id);
+    harness.dispatching.insert(key.clone(), claim.clone());
+
+    harness.dispatch().await;
+
+    assert_eq!(
+        harness
+            .dispatching
+            .get(&key)
+            .map(|value| value.clone())
+            .as_deref(),
+        Some(claim.as_str()),
+        "a claim the dispatch loop may still hold must stay"
+    );
+    assert_eq!(
+        harness.store.get(id).await.unwrap().status,
+        DbStatus::Routed
+    );
+}
+
+#[tokio::test]
+async fn after_recovery_ends_the_run_the_next_dispatch_claims_the_task() {
+    cooldown::reset_global_state().await;
+    let mut harness = DispatchHarness::new().await;
+    harness.hold_preparation(Duration::from_millis(200), "guards");
+    let (id, task_id) = harness.internal_routed("Recovered").await;
+    let key = format!("owner/repo/{task_id}");
+    let claim = DispatchGuard::claim_for(&task_id);
+    harness.dispatching.insert(key.clone(), claim.clone());
+
+    // What recovery does when it resets the task
+    DispatchGuard::end_task_run(&harness.dispatching, "owner/repo", &task_id);
+    harness.dispatch().await;
+
+    let task = harness.wait_for_prep_timeout(id, &task_id).await;
+    assert_eq!(task.attempts, 0);
 }
