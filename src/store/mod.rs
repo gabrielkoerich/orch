@@ -36,6 +36,7 @@ pub(crate) mod tasks;
 #[cfg(test)]
 mod tests;
 mod usage;
+pub(crate) mod vacuum;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};

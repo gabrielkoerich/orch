@@ -423,6 +423,26 @@ impl TaskStore {
         Ok(result.rows_affected())
     }
 
+    /// Every task as `(repo, state folder name, status, when it last entered done)`. The runner
+    /// names a task folder after its external id, `internal:<id>` for an internal task
+    pub async fn task_folder_index(
+        &self,
+    ) -> anyhow::Result<Vec<(String, String, String, Option<String>)>> {
+        let rows = sqlx::query_as(
+            "SELECT t.repo,
+                    COALESCE(NULLIF(t.external_id, ''), 'internal:' || t.id),
+                    t.status,
+                    (SELECT MAX(a.timestamp) FROM task_activity a
+                     WHERE a.task_id = t.id
+                       AND a.event_type = 'status_change'
+                       AND a.to_status = 'done')
+             FROM tasks t",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     pub(super) fn row_to_run(row: &SqliteRow) -> anyhow::Result<TaskRun> {
         Ok(TaskRun {
             id: row

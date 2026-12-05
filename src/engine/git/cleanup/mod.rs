@@ -4,6 +4,8 @@
 //! deleting local/remote branches, pulling main, and detecting
 //! already-merged PRs so their tasks can be marked done.
 
+pub(crate) mod state;
+
 use crate::engine::ci;
 use crate::store::Task;
 
@@ -58,6 +60,8 @@ const RECONCILIATION_INTERVAL: Duration = Duration::from_mins(15);
 const RUN_OUTPUT_RETENTION_DAYS: i32 = 30;
 const RUN_PRUNE_INTERVAL_SECS: i64 = 24 * 60 * 60;
 const RUN_PRUNE_KV_KEY: &str = "task_runs_pruned_at";
+/// A task state folder changed in this many hours may belong to a running attempt, so it stays
+const STATE_ACTIVE_HOURS: u64 = 6;
 
 /// Per-repo in-flight guard for closed-issue reconciliation/cleanup.
 /// Prevents overlapping cleanup runs from piling up across sync cycles.

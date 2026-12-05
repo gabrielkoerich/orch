@@ -34,6 +34,7 @@ use crate::store;
 use crate::store::cluster;
 use crate::store::cluster::health::Alert;
 use crate::store::cluster::local;
+use crate::store::vacuum;
 use crate::sys::home;
 use std::fs;
 use std::path::Path;
@@ -60,7 +61,10 @@ pub(crate) fn should_run_upgrade_check(
 /// Returns a vector of ProjectEngine, one for each configured project.
 /// The task store every project shares, with the cluster and its local write endpoint when on
 pub(super) async fn open_shared_store() -> anyhow::Result<Arc<TaskStore>> {
-    let store = Arc::new(TaskStore::open(&store::default_db_path().await?).await?);
+    let db_path = store::default_db_path().await?;
+    let store = Arc::new(TaskStore::open(&db_path).await?);
+    // Before the cluster and the engine start, so nothing else writes during the VACUUM
+    vacuum::at_start(&store, &db_path).await;
     if cluster::enabled() {
         let node = cluster::start(&store, &home::orch_home()?.join("raft.db")).await?;
         if node.versions().auto_upgrade() {
