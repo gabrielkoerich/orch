@@ -9,6 +9,7 @@ use crate::engine::git::shipcheck::install_codex_rule;
 use crate::engine::git::shipcheck::install_shipcheck_rule;
 pub use crate::engine::git::shipcheck::{Shipcheck, install_shipcheck_hooks};
 
+use super::build_jobs;
 use super::sandbox;
 use crate::backends::ExternalTask;
 use crate::engine::agents::shell_single_quote;
@@ -398,6 +399,7 @@ pub async fn spawn_in_tmux(tmux: &TmuxManager, inv: &AgentInvocation) -> anyhow:
         "OUTPUT_FILE".to_string(),
         inv.output_file.display().to_string(),
     );
+    env.extend(build_jobs::env_for_run());
 
     // Write runner script and execute it in a detached tmux session.
     let timeout_cmd = if inv.timeout_seconds > 0 {

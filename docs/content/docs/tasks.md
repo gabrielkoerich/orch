@@ -79,7 +79,8 @@ There is no `decompose:true` router flag, no `plan` label, and no `orch task pla
 
 ## Concurrency
 
-- The engine dispatches tasks concurrently up to `engine.max_parallel` (semaphore-guarded)
+- The engine runs up to `engine.max_parallel` task runs and, in a separate pool, up to `engine.max_parallel` review runs, so a busy worker pool never starves a review (#3971). A node can run twice `engine.max_parallel` agents at once
+- Each run gets `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` set to its share of the cores: the CPU count over twice `engine.max_parallel`, rounded up. A variable set in the service environment is passed through unchanged. With 14 cores and `max_parallel: 6`, 12 runs get 2 threads each instead of 14
 - SQLite WAL mode allows concurrent reads. A write transaction starts with `BEGIN IMMEDIATE`, so it waits for the write lock up front, and a write that still finds the database locked is retried
 - The `needs_review` to `in_review` status transition serves as an atomic guard against duplicate review agent spawns
 - Worktree cleanup runs in a background task so it does not block routing or dispatch
