@@ -28,7 +28,9 @@ use crate::engine::agents::patterns;
 use crate::engine::chore;
 use crate::engine::ci::bootstrap;
 use crate::engine::git::cleanup::ReviewTaskSnapshot;
-use crate::engine::git::cleanup::{check_merged_prs, cleanup_done_worktrees, prune_old_run_output};
+use crate::engine::git::cleanup::{
+    check_merged_prs, cleanup_done_worktrees, prune_old_run_output, state,
+};
 use crate::engine::review::poll::review_open_prs;
 use crate::engine::router::Router;
 use crate::engine::router::RouterConfig;
@@ -860,6 +862,13 @@ pub(crate) async fn sync_shared_tail(router: &Arc<RwLock<Router>>, store: Option
     let Some(store) = store else {
         return;
     };
+    // Every machine has its own state folder, so this runs on followers too
+    let local = Arc::clone(store);
+    tokio::spawn(async move {
+        if let Err(e) = state::prune_state_folders(&local).await {
+            tracing::warn!(err = %e, "task state folder cleanup failed");
+        }
+    });
     if !store.is_leader() {
         return;
     }

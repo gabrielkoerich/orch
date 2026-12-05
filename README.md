@@ -220,7 +220,7 @@ orch log 100                  # Show last N lines
 orch log -f                   # Tail service logs live
 orch log -f --task <task_id>  # Stream a single task
 orch service doctor           # Diagnose SQLite ↔ GitHub drift
-orch service prune            # Remove orphaned worktrees
+orch service prune            # Remove orphaned worktrees and old task state folders
 orch cooldown list            # Show active cooldowns and degraded agents
 orch cooldown clear <key>     # Clear a cooldown and that agent's degraded window
 orch cooldown clear --all     # Clear every cooldown and degraded window

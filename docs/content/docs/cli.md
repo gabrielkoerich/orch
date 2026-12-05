@@ -115,7 +115,7 @@ orch task events [--repo X] [--task ID] # tail task events live
 orch log [N]                # tail server logs (last N lines)
 orch log -f                 # follow service logs
 orch service doctor [--fix] [--dry-run] [--full] # diagnose SQLite ↔ GitHub drift. A done task is reported, never moved out of done. In a cluster, a task another node runs is not reset
-orch service prune [--dry-run] # remove orphaned worktrees
+orch service prune [--dry-run] # remove orphaned worktrees and the task state folders the daily cleanup removes, `--dry-run` lists them with sizes
 orch cooldown list          # show active cooldowns and degraded agents
 orch cooldown clear <key>   # clear a cooldown (claude or claude:sonnet) and that agent's degraded rate-limit window
 orch cooldown clear --all   # clear every cooldown and mark every configured agent as cleared
@@ -228,3 +228,5 @@ orch config agents          # list available agents and their status
 | Brew stderr | `/opt/homebrew/var/log/orch.error.log` |
 | systemd stdout (Linux) | `~/.orch/state/orch.log`, the unit appends to the server log |
 | systemd stderr (Linux) | `~/.orch/state/orch.error.log`, truncated at startup |
+
+A task's folder and its review folder are removed 30 days after the task is done. See [State cleanup](@/docs/workflow.md#state-cleanup).
