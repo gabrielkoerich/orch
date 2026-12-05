@@ -390,9 +390,6 @@ pub(crate) async fn tick_route_tasks(
     routing_quota: &mut RoutingTickQuota,
 ) -> anyhow::Result<()> {
     let _span = tracing::info_span!("engine.tick.phase3a.route").entered();
-    if let Err(err) = dependencies::apply_claim_gates(store).await {
-        tracing::warn!(err = %err, "dependency claim gate failed");
-    }
     if routing_quota.is_exhausted() {
         tracing::debug!("routing quota exhausted for this tick — skipping repo routing phase");
         return Ok(());

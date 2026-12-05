@@ -9,8 +9,9 @@ use crate::backends::{BlockedByFetch, ExternalBackend, ExternalId, PullRequestCo
 use crate::channels::notification::TaskNotification;
 use crate::channels::transport::Transport;
 use crate::engine;
+use crate::store::dependencies::blocked_external_from_body;
 use crate::store::{
-    BlockerSnapshot, DepSource, NewDependency, ObservedPullRequest, TaskStore,
+    BlockerSnapshot, DepSource, NewDependency, ObservedPullRequest, TaskDependency, TaskStore,
     blocker_failure_kind, blocker_is_satisfied, dep_label,
 };
 use std::collections::hash_map::DefaultHasher;
@@ -312,7 +313,8 @@ pub async fn sync_issue_dependencies(
             source: DepSource::Body,
         });
     }
-    for dep in store.list_dependencies(task_id).await? {
+    let existing = store.list_dependencies(task_id).await?;
+    for dep in &existing {
         if dep.source != DepSource::Cli.as_str() {
             continue;
         }
@@ -326,14 +328,17 @@ pub async fn sync_issue_dependencies(
         .await?;
         if seen.insert((dep.depends_on_repo.clone(), dep.depends_on_number)) {
             rows.push(NewDependency {
-                repo: dep.depends_on_repo,
+                repo: dep.depends_on_repo.clone(),
                 number: dep.depends_on_number,
                 source: DepSource::Cli,
             });
         }
     }
-    store.replace_dependencies(task_id, &rows).await?;
-    store.link_known_task(task_id, repo, issue_number).await?;
+    // A replicated write with the same rows still fills the raft log
+    if !same_dependency_rows(&existing, &rows) {
+        store.replace_dependencies(task_id, &rows).await?;
+        store.link_known_task(task_id, repo, issue_number).await?;
+    }
     // Ingest and the tick share this stamp, so one read per issue covers both within the TTL
     let now = now_ts();
     if let Err(err) = store
@@ -372,9 +377,50 @@ async fn note_live_blocker_issue_state(
 pub async fn apply_claim_gates(store: &TaskStore) -> anyhow::Result<()> {
     let tasks = store.list_schedulable().await?;
     for task in tasks {
+        if !claim_needs_write(store, task.id, &task.status, &task.body).await? {
+            continue;
+        }
         store.block_claim_if_waiting(task.id).await?;
     }
     Ok(())
+}
+
+async fn claim_needs_write(
+    store: &TaskStore,
+    task_id: i64,
+    status: &str,
+    body: &str,
+) -> anyhow::Result<bool> {
+    let has_unmet = !store.unmet_blocker_labels(task_id).await?.is_empty()
+        || !blocked_external_from_body(body).is_empty();
+    Ok(if has_unmet {
+        status != "waiting"
+    } else {
+        status == "waiting"
+    })
+}
+
+fn same_dependency_rows(existing: &[TaskDependency], rows: &[NewDependency]) -> bool {
+    if existing.len() != rows.len() {
+        return false;
+    }
+    let mut have: Vec<(&str, i64, &str)> = existing
+        .iter()
+        .map(|dep| {
+            (
+                dep.depends_on_repo.as_str(),
+                dep.depends_on_number,
+                dep.source.as_str(),
+            )
+        })
+        .collect();
+    let mut want: Vec<(&str, i64, &str)> = rows
+        .iter()
+        .map(|dep| (dep.repo.as_str(), dep.number, dep.source.as_str()))
+        .collect();
+    have.sort_unstable();
+    want.sort_unstable();
+    have == want
 }
 
 /// Refresh blocked-by links for schedulable tasks, then hold or release them.

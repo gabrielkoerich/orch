@@ -14,7 +14,7 @@ use crate::engine::tasks::store_task_to_external;
 use crate::engine::tick::RoutingTickQuota;
 use crate::engine::tick::tick_route_tasks;
 use crate::store::WaitingOnDependency;
-use crate::store::{NewTask, TaskStatus};
+use crate::store::{Command, NewTask, TaskStatus};
 use async_trait::async_trait;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -747,6 +747,7 @@ async fn waiting_task_is_not_routed_until_the_blocker_is_done() {
     };
     let mut router = Router::new_for_test(round_robin, vec!["claude".into()]);
     let mut quota = RoutingTickQuota::new(10);
+    apply_claim_gates(&store).await.unwrap();
     tick_route_tasks(
         &backend,
         &task_manager,
@@ -781,6 +782,7 @@ async fn waiting_task_is_not_routed_until_the_blocker_is_done() {
 
     store.update_status(a, TaskStatus::Done).await.unwrap();
     let mut quota = RoutingTickQuota::new(10);
+    apply_claim_gates(&store).await.unwrap();
     tick_route_tasks(
         &backend,
         &task_manager,
@@ -811,6 +813,7 @@ async fn waiting_task_is_not_routed_until_the_blocker_is_done() {
         .await
         .unwrap();
     let mut quota = RoutingTickQuota::new(10);
+    apply_claim_gates(&store).await.unwrap();
     tick_route_tasks(
         &backend,
         &task_manager,
@@ -1345,4 +1348,102 @@ async fn refuse_if_waiting_blocks_manual_claim() {
     let err = refuse_if_waiting(&store, b).await.unwrap_err();
     assert!(err.to_string().contains("#1"));
     assert_eq!(store.get(b).await.unwrap().status, TaskStatus::Waiting);
+}
+
+fn dep_block_claims(store: &TaskStore) -> usize {
+    store
+        .recorded_writes()
+        .iter()
+        .filter(|cmd| matches!(cmd, Command::DepBlockClaim { .. }))
+        .count()
+}
+
+fn dep_replace_or_link(store: &TaskStore) -> usize {
+    store
+        .recorded_writes()
+        .iter()
+        .filter(|cmd| {
+            matches!(
+                cmd,
+                Command::DepReplace { .. } | Command::DepLinkKnown { .. }
+            )
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn apply_claim_gates_skips_the_write_when_status_already_matches() {
+    let store = TaskStore::open_memory().await.unwrap();
+    let waiting = insert(&store, "owner/repo", "2", "B", "").await;
+    store
+        .replace_dependencies(
+            waiting,
+            &[NewDependency {
+                repo: "owner/repo".into(),
+                number: 1,
+                source: DepSource::Cli,
+            }],
+        )
+        .await
+        .unwrap();
+    store
+        .update_status(waiting, TaskStatus::Waiting)
+        .await
+        .unwrap();
+    let ready = insert(&store, "owner/repo", "3", "C", "").await;
+    store.clear_recorded_writes();
+    apply_claim_gates(&store).await.unwrap();
+    assert_eq!(dep_block_claims(&store), 0);
+    assert_eq!(
+        store.get(waiting).await.unwrap().status,
+        TaskStatus::Waiting
+    );
+    assert_eq!(store.get(ready).await.unwrap().status, TaskStatus::New);
+}
+
+#[tokio::test]
+async fn apply_claim_gates_writes_when_a_new_task_must_wait() {
+    let store = TaskStore::open_memory().await.unwrap();
+    let b = insert(&store, "owner/repo", "2", "B", "").await;
+    store
+        .replace_dependencies(
+            b,
+            &[NewDependency {
+                repo: "owner/repo".into(),
+                number: 1,
+                source: DepSource::Cli,
+            }],
+        )
+        .await
+        .unwrap();
+    store.clear_recorded_writes();
+    apply_claim_gates(&store).await.unwrap();
+    assert_eq!(dep_block_claims(&store), 1);
+    assert_eq!(store.get(b).await.unwrap().status, TaskStatus::Waiting);
+}
+
+#[tokio::test]
+async fn sync_skips_replace_and_link_when_rows_match() {
+    let store = TaskStore::open_memory().await.unwrap();
+    let b = insert(&store, "owner/repo", "2", "B", "Depends on #1").await;
+    let mut blocked = HashMap::new();
+    blocked.insert(
+        2,
+        BlockedByFetch::Native(vec![native("owner/repo", 1, "open", None)]),
+    );
+    let backend = ScriptedBackend::new(blocked);
+    sync_issue_dependencies(&backend, &store, b, "owner/repo", Some(2), "Depends on #1")
+        .await
+        .unwrap();
+    assert_eq!(store.list_dependencies(b).await.unwrap().len(), 1);
+    store.clear_recorded_writes();
+    sync_issue_dependencies(&backend, &store, b, "owner/repo", Some(2), "Depends on #1")
+        .await
+        .unwrap();
+    assert_eq!(dep_replace_or_link(&store), 0);
+    assert!(
+        store.recorded_writes().iter().any(
+            |cmd| matches!(cmd, Command::KvSet { key, .. } if key.starts_with("dep_synced_at:"))
+        )
+    );
 }
