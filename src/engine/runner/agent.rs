@@ -146,7 +146,7 @@ fn build_tmux_runner_scripts(
                 .map(|a| shell_single_quote(&a.to_string_lossy()))
                 .collect();
             // The tmux and ssh-agent sockets are out of reach, and their variables go too
-            let temp = sandbox::run_temp_dir(attempt_dir);
+            let temp = sandbox::run_temp_dir(&inv.repo, &inv.task_id, inv.attempt);
             let tmpdir = shell_single_quote(&temp.display().to_string());
             // gh's own config dir holds its logins and is hidden, so gh gets an empty one and
             // runs on GH_TOKEN
@@ -180,7 +180,11 @@ fn build_tmux_runner_scripts(
     let wipe_temp = if sandbox.is_some() {
         format!(
             "; rm -rf -- {}",
-            shell_single_quote(&sandbox::run_temp_dir(attempt_dir).display().to_string())
+            shell_single_quote(
+                &sandbox::run_temp_dir(&inv.repo, &inv.task_id, inv.attempt)
+                    .display()
+                    .to_string()
+            )
         )
     } else {
         String::new()
@@ -270,8 +274,8 @@ pub async fn spawn_in_tmux(tmux: &TmuxManager, inv: &AgentInvocation) -> anyhow:
     let mut sandbox_env = Vec::new();
     let sandbox = if inv.sandbox {
         permissions.sandbox = agents::SandboxLevel::Os;
-        let temp = sandbox::run_temp_dir(&attempt_dir);
-        fs::create_dir_all(sandbox::gh_config_dir(&temp)).await?;
+        let temp = sandbox::run_temp_dir(&inv.repo, &inv.task_id, inv.attempt);
+        sandbox::make_run_temp_dir(temp.clone()).await?;
 
         // The policy makes only paths that exist read-only, so the files orch writes later in the
         // attempt dir must exist now, or the agent could create them first
@@ -900,14 +904,19 @@ mod tests {
         assert!(
             agent_cmd_script.contains(&format!(
                 "TMPDIR='{}'",
-                sandbox::run_temp_dir(tmp.path()).display()
+                sandbox::run_temp_dir(&inv.repo, &inv.task_id, inv.attempt).display()
             )),
             "the agent must get its own TMPDIR, got: {agent_cmd_script}"
         );
         assert!(
             agent_cmd_script.contains(&format!(
                 "GH_CONFIG_DIR='{}'",
-                sandbox::gh_config_dir(&sandbox::run_temp_dir(tmp.path())).display()
+                sandbox::gh_config_dir(&sandbox::run_temp_dir(
+                    &inv.repo,
+                    &inv.task_id,
+                    inv.attempt
+                ))
+                .display()
             )),
             "gh must get a config dir it can read, got: {agent_cmd_script}"
         );
@@ -937,7 +946,7 @@ mod tests {
         );
         assert!(sandboxed.contains(&format!(
             "\"$status_file\"; rm -rf -- '{}'' EXIT",
-            sandbox::run_temp_dir(tmp.path()).display()
+            sandbox::run_temp_dir(&inv.repo, &inv.task_id, inv.attempt).display()
         )));
     }
 
