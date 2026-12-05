@@ -7,6 +7,7 @@ use std::fmt::Formatter;
 use std::str::FromStr;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use tokio::sync::watch;
@@ -64,6 +65,11 @@ pub fn may_apply(mine: Version, stamp: Option<Version>) -> bool {
     stamp.is_none_or(|v| v <= mine)
 }
 
+/// The node's role comes from its config alone
+const LOGIN_NOT_NEEDED: u8 = 0;
+const LOGIN_MISSING: u8 = 1;
+const LOGIN_FOUND: u8 = 2;
+
 /// Why a node that is behind the leader does not upgrade yet, as it travels in `hello`. Plain
 /// fields, so an older node reads a kind it does not know and still parses the answer
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +96,7 @@ pub struct Versions {
     upgrade_error: Mutex<Option<String>>,
     manual: Mutex<Option<String>>,
     upgrade_wait: Mutex<Option<WaitReport>>,
+    login: AtomicU8,
 }
 
 impl Versions {
@@ -102,6 +109,7 @@ impl Versions {
             upgrade_error: Mutex::new(None),
             manual: Mutex::new(None),
             upgrade_wait: Mutex::new(None),
+            login: AtomicU8::new(LOGIN_NOT_NEEDED),
         }
     }
 
@@ -162,6 +170,30 @@ impl Versions {
         let changed = reason(&held) != reason(&wait);
         *held = wait;
         changed
+    }
+
+    /// A voter that is set up to lead and found no GitHub auth token acts as a witness
+    pub fn hold_for_login(&self) {
+        self.login.store(LOGIN_MISSING, Ordering::Relaxed);
+    }
+
+    /// The token was found later, so the node may lead from now on
+    pub fn login_found(&self) {
+        self.login.store(LOGIN_FOUND, Ordering::Relaxed);
+    }
+
+    /// True while the node acts as a witness only because it has no GitHub auth token
+    pub fn no_github_login(&self) -> bool {
+        self.login.load(Ordering::Relaxed) == LOGIN_MISSING
+    }
+
+    /// Whether the node tells its peers it is a witness. `configured` is what it started as
+    pub fn reports_witness(&self, configured: bool) -> bool {
+        match self.login.load(Ordering::Relaxed) {
+            LOGIN_MISSING => true,
+            LOGIN_FOUND => false,
+            _ => configured,
+        }
     }
 
     pub fn mine(&self) -> Option<Version> {

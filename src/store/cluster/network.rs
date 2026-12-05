@@ -81,6 +81,9 @@ pub struct Hello {
     /// Why the node is behind the leader and has not upgraded yet
     #[serde(default)]
     pub upgrade_wait: Option<WaitReport>,
+    /// The node is set up to lead and acts as a witness, since it has no GitHub auth token
+    #[serde(default)]
+    pub no_github_login: bool,
     /// Why the node never upgrades itself although `cluster.auto_upgrade` is on
     #[serde(default)]
     pub manual: Option<String>,
@@ -183,6 +186,8 @@ async fn hello(State(a): State<App>, headers: HeaderMap) -> Response {
         needs_upgrade: a.versions.needs_upgrade(),
         upgrade_error: a.versions.upgrade_error(),
         upgrade_wait: a.versions.upgrade_wait(),
+        witness: a.versions.reports_witness(a.me.witness),
+        no_github_login: a.versions.no_github_login(),
         manual: a.versions.manual(),
         ..(*a.me).clone()
     })

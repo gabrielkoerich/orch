@@ -12,6 +12,9 @@ use crate::store::cluster::version::WaitReport;
 use crate::store::cluster::{NodeId, discovery, local};
 use crate::store::{Task, TaskStatus};
 
+/// A voter that is set up to lead and has no token votes and never leads
+const NO_GITHUB_LOGIN: &str = "witness: no GitHub auth token";
+
 /// The cluster's members as this machine's service sees them
 pub async fn run() -> anyhow::Result<()> {
     if !cluster::enabled() {
@@ -60,6 +63,9 @@ pub async fn run() -> anyhow::Result<()> {
         }
         if !online {
             state.push("offline");
+        }
+        if m.answered.as_ref().is_some_and(|a| a.no_github_login) {
+            state.push(NO_GITHUB_LOGIN);
         }
         let waits = m
             .answered
