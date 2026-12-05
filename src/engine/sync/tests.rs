@@ -308,14 +308,80 @@ async fn ingest_updates_existing_tasks() {
         .await
         .unwrap();
 
-    // Should have updated the title
+    // The title follows the issue, the status stays the store's
     let task = store
         .get_by_external_id("owner/repo", "42")
         .await
         .unwrap()
         .unwrap();
     assert_eq!(task.title, "Updated title");
-    assert_eq!(task.status, TaskStatus::Routed);
+    assert_eq!(task.status, TaskStatus::New);
+}
+
+#[serial(cooldown_state)]
+#[tokio::test]
+async fn first_ingest_without_a_status_label_is_new() {
+    cooldown::reset_global_state().await;
+    let backend: Arc<dyn ExternalBackend> =
+        IngestMockBackend::with_tasks(vec![(Status::New, make_ext_task("7", "Plain issue"))]);
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+
+    ingest_external_tasks(&backend, "owner/repo", &store)
+        .await
+        .unwrap();
+
+    let task = store
+        .get_by_external_id("owner/repo", "7")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.status, TaskStatus::New);
+}
+
+#[serial(cooldown_state)]
+#[tokio::test]
+async fn a_new_task_keeps_new_whatever_status_label_its_issue_still_carries() {
+    cooldown::reset_global_state().await;
+    let labels = [
+        Status::Routed,
+        Status::InProgress,
+        Status::NeedsReview,
+        Status::InReview,
+        Status::Approved,
+        Status::Blocked,
+    ];
+    for (n, label) in labels.into_iter().enumerate() {
+        let id = (100 + n).to_string();
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        store
+            .create(&NewTask {
+                external_id: Some(id.clone()),
+                repo: "owner/repo".to_string(),
+                origin: "github".to_string(),
+                title: "Retried task".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let backend: Arc<dyn ExternalBackend> =
+            IngestMockBackend::with_tasks(vec![(label, make_ext_task(&id, "Retried task"))]);
+
+        ingest_external_tasks(&backend, "owner/repo", &store)
+            .await
+            .unwrap();
+
+        let task = store
+            .get_by_external_id("owner/repo", &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            task.status,
+            TaskStatus::New,
+            "{} on the issue overwrote the store's new",
+            label.as_label()
+        );
+    }
 }
 
 #[serial(cooldown_state)]

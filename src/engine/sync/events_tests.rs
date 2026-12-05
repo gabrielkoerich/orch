@@ -8,6 +8,7 @@ use crate::engine::review::poll::GhReviewClient;
 use crate::engine::router::RouterConfig;
 use crate::engine::service::relay::Event;
 use crate::engine::tasks::TaskManager;
+use crate::engine::tasks::unblock::{Unblocked, unblock_task};
 use crate::github::http::PrReviewBatchData;
 use crate::github::types::{GitHubReview, GitHubUser};
 use crate::store::{NewTask, Task, TaskStatus, TaskStore};
@@ -35,6 +36,13 @@ impl Issues {
             .lock()
             .unwrap()
             .insert(task.id.0.clone(), (task, None));
+    }
+
+    fn put_with_status(&self, task: ExternalTask, status: Status) {
+        self.single
+            .lock()
+            .unwrap()
+            .insert(task.id.0.clone(), (task, Some(status)));
     }
 }
 
@@ -500,4 +508,47 @@ async fn a_check_that_has_not_completed_reads_no_pr() {
     assert_eq!(h.deliver(&event, &gh).await, Followup::None);
     assert_eq!(gh.reads.load(Ordering::SeqCst), 0);
     assert_eq!(h.issues.list_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_first_ingest_takes_the_status_from_the_label() {
+    let h = Harness::new().await;
+    h.issues
+        .put_with_status(issue("12", "Add a flag", "body"), Status::Blocked);
+
+    h.deliver(&issues_event("opened", 12), &Prs::default())
+        .await;
+
+    assert_eq!(h.task("12").await.unwrap().status, TaskStatus::Blocked);
+}
+
+#[tokio::test]
+async fn a_label_event_with_the_old_labels_does_not_undo_a_retry() {
+    let h = Harness::new().await;
+    h.issues
+        .put_with_status(issue("12", "Add a flag", "body"), Status::Blocked);
+    h.deliver(&issues_event("opened", 12), &Prs::default())
+        .await;
+    assert_eq!(h.task("12").await.unwrap().status, TaskStatus::Blocked);
+
+    let moved = unblock_task(&h.store, Some(&h.backend), REPO, "12", None)
+        .await
+        .unwrap();
+    assert_eq!(moved, Unblocked::New);
+
+    // GitHub still shows `status:blocked` while the retry changes the labels one by one
+    for action in ["unlabeled", "unlabeled", "labeled"] {
+        h.deliver(&issues_event(action, 12), &Prs::default()).await;
+    }
+
+    assert_eq!(h.task("12").await.unwrap().status, TaskStatus::New);
+    let routable = h
+        .task_manager
+        .list_external_by_status(Status::New)
+        .await
+        .unwrap();
+    assert!(
+        routable.iter().any(|t| t.id.0 == "12"),
+        "the next tick routes the retried task"
+    );
 }
