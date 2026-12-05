@@ -38,6 +38,7 @@ use openraft::storage::Adaptor;
 use openraft::{BasicNode, SnapshotPolicy};
 
 use crate::config as crate_config;
+use crate::github::{app, token};
 use crate::store::TaskStore;
 use futures::future::join_all;
 
@@ -76,10 +77,18 @@ pub async fn start(store: &TaskStore, raft_db: &Path) -> anyhow::Result<Node> {
         .ok_or_else(|| anyhow::anyhow!("no cluster.secret in the config"))?;
     let tailnet = discovery::status().await?;
     let plan = config::plan(&cfg, &tailnet)?;
+    // Only the leader calls GitHub, so a voter with no token must not become one
+    let login = if plan.elect {
+        github_login().await
+    } else {
+        Login::Found
+    };
+    let boot = boot(&plan, matches!(login, Login::Found));
+    let elect = boot.elect;
     tracing::info!(
         name = %plan.name,
         addr = %plan.addr,
-        elect = plan.elect,
+        elect,
         learner = plan.learner,
         "starting cluster node"
     );
@@ -91,18 +100,141 @@ pub async fn start(store: &TaskStore, raft_db: &Path) -> anyhow::Result<Node> {
             id: plan.id,
             addr: plan.addr.clone(),
             secret: cfg.secret.clone(),
-            voters: plan.voters.clone(),
-            elect: plan.elect,
+            voters: boot.voters,
+            elect,
             version: Version::current(),
             auto_upgrade: cfg.auto_upgrade,
         },
     )
     .await?;
+    if boot.held {
+        node.versions.hold_for_login();
+        if let Login::Failed(err) = login {
+            tracing::warn!(
+                %err,
+                "could not read this machine's GitHub auth token, so it acts as a witness and never leads. Fix the token and run `orch service restart`"
+            );
+        } else {
+            tracing::warn!(
+                "this machine has no GitHub auth token, so it acts as a witness and never leads. It may lead once `gh auth login`, GH_TOKEN or gh.auth.token gives it one"
+            );
+            tokio::spawn(wait_for_login(node.clone(), plan.voters.clone()));
+        }
+    }
     if plan.learner {
         tokio::spawn(join_loop(node.clone(), plan, cfg));
     }
 
     Ok(node)
+}
+
+/// What the token lookup found
+enum Login {
+    Found,
+    Missing,
+    /// A reference in the config could not be read, such as a denied passbox prompt
+    Failed(String),
+}
+
+/// A GitHub auth token from the usual places, or the GitHub App. Makes no call to GitHub, so a
+/// rejected token or an outage never turns a machine into a witness
+async fn github_login() -> Login {
+    if app::configured() {
+        return Login::Found;
+    }
+
+    match token::shared().get_token().await {
+        Ok(Some(_)) => Login::Found,
+        Ok(None) => Login::Missing,
+        Err(e) => Login::Failed(format!("{e:#}")),
+    }
+}
+
+/// How a node starts, from the config's plan and whether the machine has a GitHub login
+pub(crate) struct Boot {
+    pub elect: bool,
+    /// The voters to initialize with. Empty for a held node, which waits for a leader as a witness does
+    pub voters: BTreeMap<NodeId, String>,
+    /// The config lets the node lead and the missing login stops it
+    pub held: bool,
+}
+
+pub(crate) fn boot(plan: &config::Plan, login: bool) -> Boot {
+    let held = plan.elect && !login;
+    Boot {
+        elect: plan.elect && login,
+        voters: if held {
+            BTreeMap::new()
+        } else {
+            plan.voters.clone()
+        },
+        held,
+    }
+}
+
+/**
+ * End the hold: the node stops reporting itself as a witness and stands for election. A node that
+ * waits for an upgrade must not lead, and `step_aside` can switch election off at any moment, so
+ * the upgrade state is read again after the switch. On a cluster that no node initialized, a
+ * node is in no membership and never campaigns, so it initializes with the voters from its plan
+ **/
+async fn release(node: &Node, voters: BTreeMap<NodeId, String>) {
+    node.versions.login_found();
+    if node.versions.needs_upgrade().is_some() {
+        return;
+    }
+
+    node.raft.runtime_config().elect(true);
+    if node.versions.needs_upgrade().is_some() {
+        node.raft.runtime_config().elect(false);
+        return;
+    }
+
+    // initialize starts an election whatever the switch says, so the upgrade state is read last
+    if voters.is_empty() || node.versions.needs_upgrade().is_some() {
+        return;
+    }
+
+    let members: BTreeMap<NodeId, BasicNode> = voters
+        .into_iter()
+        .map(|(id, addr)| (id, BasicNode::new(addr)))
+        .collect();
+    // A cluster that already has a membership refuses, which is the usual case
+    if let Err(e) = node.raft.initialize(members).await {
+        tracing::debug!(err = %e, "raft already initialized");
+    }
+}
+
+/// Let a held node lead once a token is there, with no restart. One way only: a node that may
+/// lead keeps that until it restarts, so a token lookup that fails once does not move the lead
+async fn wait_for_login(node: Node, voters: BTreeMap<NodeId, String>) {
+    let mut checks = 0u32;
+    loop {
+        // Often at first, for a keychain that is locked or a login that follows the start
+        let wait = if checks < LOGIN_FAST_CHECKS {
+            LOGIN_CHECK_FAST
+        } else {
+            LOGIN_CHECK_EVERY
+        };
+        time::sleep(wait).await;
+        checks = checks.saturating_add(1);
+        match github_login().await {
+            Login::Found => {
+                release(&node, voters).await;
+                tracing::info!("found a GitHub auth token, this machine may lead now");
+                return;
+            }
+            // Another try would ask again, for example with a passbox prompt
+            Login::Failed(err) => {
+                tracing::warn!(
+                    %err,
+                    "could not read this machine's GitHub auth token, it stays a witness. Fix the token and run `orch service restart`"
+                );
+                return;
+            }
+            Login::Missing => {}
+        }
+    }
 }
 
 async fn join_loop(node: Node, plan: config::Plan, cfg: config::ClusterConfig) {
@@ -196,6 +328,9 @@ pub struct Answered {
     /// Why the node is behind the leader and has not upgraded yet
     #[serde(default)]
     pub upgrade_wait: Option<WaitReport>,
+    /// The node is set up to lead and acts as a witness, since it has no GitHub auth token
+    #[serde(default)]
+    pub no_github_login: bool,
 }
 
 /// The members with the version each one reports. Peers are asked over `hello`, which proves the secret
@@ -222,6 +357,7 @@ pub async fn describe(node: &Node) -> Vec<Member> {
                 auto_upgrade: hello.auto_upgrade,
                 upgrade_error: hello.upgrade_error.clone(),
                 upgrade_wait: hello.upgrade_wait.clone(),
+                no_github_login: hello.no_github_login,
                 name: hello.name.clone(),
                 manual: hello.manual.clone(),
             });
@@ -258,6 +394,7 @@ pub fn members(node: &Node) -> Vec<Member> {
                     auto_upgrade: node.versions.auto_upgrade(),
                     upgrade_error: node.versions.upgrade_error(),
                     upgrade_wait: node.versions.upgrade_wait(),
+                    no_github_login: node.versions.no_github_login(),
                     name: node.name.to_string(),
                     manual: node.versions.manual(),
                 }),
@@ -283,6 +420,12 @@ pub const SINGLE_NODE_ID: NodeId = 1;
 
 /// How long a leader waits for the majority before it gives up on a GitHub write
 pub const MAJORITY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often a node held as a witness looks for a GitHub auth token
+const LOGIN_CHECK_EVERY: Duration = Duration::from_secs(120);
+/// The first checks come faster, for two minutes
+const LOGIN_CHECK_FAST: Duration = Duration::from_secs(10);
+const LOGIN_FAST_CHECKS: u32 = 12;
 
 /// openraft has one number for the heartbeat and for the time a send of entries may take. At
 /// 250 ms, half of the sends to a node 170 ms away timed out
@@ -446,6 +589,11 @@ impl Node {
         let m = self.raft.metrics();
         let m = m.borrow();
         m.current_leader == Some(m.id)
+    }
+
+    /// True while this node acts as a witness only because it has no GitHub auth token
+    pub fn no_github_login(&self) -> bool {
+        self.versions.no_github_login()
     }
 
     /// The version this node stamps on its writes. None on a single node
@@ -622,6 +770,7 @@ pub async fn start_node_with(
         auto_upgrade: cfg.auto_upgrade,
         upgrade_error: None,
         upgrade_wait: None,
+        no_github_login: false,
         manual: None,
     };
     let app = network::router(

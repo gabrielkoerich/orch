@@ -913,6 +913,7 @@ async fn probe_never_sends_the_secret_and_rejects_a_peer_without_proof() {
                     auto_upgrade: false,
                     upgrade_error: None,
                     upgrade_wait: None,
+                    no_github_login: false,
                     manual: None,
                 })
             }
@@ -1773,6 +1774,158 @@ fn entries_behind_counts_from_the_last_confirmed_index() {
     assert_eq!(entries_behind(None, None), None);
     // A stale metric must not underflow
     assert_eq!(entries_behind(Some(5), Some(9)), Some(0));
+}
+
+/// Longer than a follower waits to campaign once its leader is gone: the lease plus the longest
+/// election timeout, which is 4 s with the test heartbeat. A voter that may lead does so within it
+const WOULD_HAVE_LED: Duration = Duration::from_secs(6);
+
+/// One node set up to lead and held for its missing token, as `boot` starts it, and two witnesses
+async fn held_voter_and_witnesses(
+    dirs: &[tempfile::TempDir],
+    leader: Option<NodeId>,
+) -> (BTreeMap<NodeId, String>, BTreeMap<NodeId, Member>) {
+    let (voters, mut listeners) = voters(dirs.len() as u64).await;
+    let mut members = BTreeMap::new();
+    for id in 1..=dirs.len() as u64 {
+        let m = start_member(
+            dirs[usize::try_from(id - 1).unwrap()].path(),
+            id,
+            &voters,
+            "s3cret",
+            Some(id) == leader,
+            listeners.remove(&id).unwrap(),
+        )
+        .await;
+        members.insert(id, m);
+    }
+    members[&2].node.versions().hold_for_login();
+    (voters, members)
+}
+
+#[test]
+fn a_voter_starts_held_only_when_the_config_lets_it_lead_and_it_has_no_token() {
+    let voters = BTreeMap::from([(1, "a:1".to_string()), (2, "b:1".to_string())]);
+    let plan = |elect: bool| config::Plan {
+        name: "n".into(),
+        id: 1,
+        addr: "a:1".into(),
+        voters: if elect {
+            voters.clone()
+        } else {
+            BTreeMap::new()
+        },
+        elect,
+        learner: false,
+    };
+
+    let with_token = boot(&plan(true), true);
+    assert!(with_token.elect && !with_token.held);
+    assert_eq!(with_token.voters, voters);
+
+    // No election and no voters to initialize with, the way a witness starts
+    let held = boot(&plan(true), false);
+    assert!(!held.elect && held.held);
+    assert!(held.voters.is_empty());
+
+    // A configured witness or a learner is what its config says, with or without a token
+    for login in [true, false] {
+        let witness = boot(&plan(false), login);
+        assert!(!witness.elect && !witness.held);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_voter_with_no_github_token_never_leads_until_it_has_one() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (voters, mut members) = held_voter_and_witnesses(&dirs, Some(1)).await;
+    assert_eq!(leader_of(&members).await, 1);
+
+    // Its peers hear the reason, and that it is a witness for now
+    let seen = describe(&members[&1].node).await;
+    let held = seen.iter().find(|m| m.id == 2).unwrap().answered.clone();
+    assert!(held.unwrap().no_github_login);
+    let plain = seen.iter().find(|m| m.id == 3).unwrap().answered.clone();
+    assert!(!plain.unwrap().no_github_login);
+    assert!(members[&2].node.no_github_login());
+
+    // With the only leader gone, the held node has a majority with the witness and still waits
+    members.remove(&1).unwrap().node.stop().await;
+    time::sleep(WOULD_HAVE_LED).await;
+    assert!(
+        !members[&2].node.is_leader(),
+        "a node with no token took the lead"
+    );
+    assert!(!members[&3].node.is_leader());
+
+    // The control: once released, the same node leads inside the same window
+    release(&members[&2].node, voters).await;
+    let led = time::timeout(WOULD_HAVE_LED, leader_of(&members)).await;
+    assert_eq!(led.ok(), Some(2));
+    assert!(!members[&2].node.no_github_login());
+    let seen = describe(&members[&3].node).await;
+    let freed = seen.iter().find(|m| m.id == 2).unwrap().answered.clone();
+    assert!(!freed.unwrap().no_github_login);
+    for (_, m) in members {
+        m.node.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_released_voter_that_waits_for_an_upgrade_still_never_leads() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (voters, mut members) = held_voter_and_witnesses(&dirs, Some(1)).await;
+    assert_eq!(leader_of(&members).await, 1);
+
+    // step_aside switches election off for a node that needs a newer version
+    members[&2].node.versions().hold(Version(99, 0, 0));
+    time::sleep(Duration::from_millis(200)).await;
+    members.remove(&1).unwrap().node.stop().await;
+    release(&members[&2].node, voters).await;
+
+    time::sleep(WOULD_HAVE_LED).await;
+    assert!(
+        !members[&2].node.is_leader(),
+        "a node that needs an upgrade took the lead"
+    );
+    // The hold for the token is over, so it reports the upgrade and no missing token
+    assert!(!members[&2].node.no_github_login());
+    for (_, m) in members {
+        m.node.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_released_voter_starts_a_cluster_that_no_node_initialized() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    // No node may lead at the first start, so none initializes and there is no membership
+    let (voters, members) = held_voter_and_witnesses(&dirs, None).await;
+    time::sleep(Duration::from_secs(1)).await;
+    assert!(members.values().all(|m| !m.node.is_leader()));
+
+    release(&members[&2].node, voters).await;
+    assert_eq!(leader_of(&members).await, 2);
+    for (_, m) in members {
+        m.node.stop().await;
+    }
+}
+
+#[test]
+fn a_node_reports_itself_as_a_witness_while_it_is_held() {
+    let v = Versions::new(Some(NEW));
+    // Without a hold the config decides
+    assert!(!v.reports_witness(false));
+    assert!(v.reports_witness(true));
+    assert!(!v.no_github_login());
+
+    v.hold_for_login();
+    assert!(v.reports_witness(false));
+    assert!(v.no_github_login());
+
+    // It started as a witness for the hold, and is none once the token is there
+    v.login_found();
+    assert!(!v.reports_witness(true));
+    assert!(!v.no_github_login());
 }
 
 #[tokio::test(flavor = "multi_thread")]

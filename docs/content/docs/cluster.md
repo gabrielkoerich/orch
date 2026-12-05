@@ -37,6 +37,16 @@ The design and its trade-offs are in `docs/specs/2026-10-26-multi-machine-cluste
 | Witness | yes | no | no | always on, a few MB of disk. A small VPS or a home server works |
 | Learner | no | no | yes, for the projects it hosts | nothing extra, it can sleep |
 
+The token in "Needs" is a requirement. Only the leader calls GitHub, so a voter leads only when it has a GitHub auth token: `GH_TOKEN`, `GITHUB_TOKEN`, `gh.auth.token` in the config, the login of `gh auth login`, or the GitHub App with its key. A voter with none of these acts as a witness. It votes, never leads and runs nothing, and `orch nodes` shows `witness: no GitHub auth token` for it on every machine. It logs one warning when the service starts.
+
+The check reads the token and makes no call to GitHub, so a rejected token or an outage never turns a machine into a witness. A held machine looks for a token every 10 seconds for the first two minutes and every 2 minutes after that, and may lead from then on with no restart. The check goes one way: a machine that may lead keeps that until it restarts.
+
+Costs:
+
+- A machine that loses its token while it runs still leads until the next restart.
+- When no voter has a token, the cluster has no leader. Each held machine says why in `orch nodes` and in its log.
+- A voter whose token cannot be read at start is held too, for example a locked keychain or a `gh.auth.token` reference that fails. When it is the only machine with a login, the cluster has no leader until the token is found. A reference that fails is not tried again, so that machine stays a witness until the service restarts.
+
 A decision needs a majority of voters, so voters must be machines that stay on. A machine that sleeps, like a laptop, should be a learner. While it sleeps, the others keep routing and running every project they host, and only tasks for projects that machine alone hosts wait.
 
 ## How the leader is chosen
@@ -180,7 +190,7 @@ A task with no owner runs on the leader.
 
 ## Projects other machines host
 
-The cluster's projects are every project in the node registry, offline machines included. The leader polls GitHub, ingests issues, routes, reviews and merges for all of them, whether or not it has a checkout. A machine that hosts no project can lead.
+The cluster's projects are every project in the node registry, offline machines included. The leader polls GitHub, ingests issues, routes, reviews and merges for all of them, whether or not it has a checkout. A machine that hosts no project can lead, when it has a GitHub auth token (see [Roles](#roles)).
 
 For a project it does not host, the leader reads `.orch.yml` from the default branch through the GitHub contents API. It refreshes the file every 30 seconds while it leads, with the ETag of the last answer, so an unchanged file costs no rate limit. The copy is in `~/.orch/state/cluster/projects/<owner>/<repo>/`. A file that does not parse keeps the last good one. A leader that hosts the project reads its own checkout, as before. Without a `cluster` section orch makes no such call.
 

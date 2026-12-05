@@ -63,7 +63,9 @@ pub(crate) async fn publish(
         agents: router.read().await.available_agents.clone(),
         max_parallel,
         version: node.version(),
-        witness: config::get("cluster.witness").is_ok_and(|w| w == "true"),
+        // A voter with no GitHub auth token runs nothing either, like a configured witness
+        witness: config::get("cluster.witness").is_ok_and(|w| w == "true")
+            || node.no_github_login(),
         seen: Utc::now().to_rfc3339(),
     };
     if let Err(e) = registry::write(store, &entry).await {
