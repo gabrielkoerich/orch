@@ -24,6 +24,7 @@ use crate::sys::cmd::CommandErrorContext;
 // AtomicBool/Ordering removed — shutdown is now immediate (reset tasks + break)
 use crate::backends::Status;
 use crate::channels::notification;
+use crate::engine::git::cow;
 use crate::engine::git::git_ops;
 use crate::engine::git::worktree;
 use crate::engine::service::upgrade;
@@ -103,6 +104,8 @@ pub(crate) async fn reconcile_startup_worktrees(
         let repo_root_path = PathBuf::from(&repo_root);
         let default_branch = worktree::detect_default_branch(&repo_root_path).await;
         let worktrees = list_project_worktrees(&repo_root_path).await?;
+        cow::remove_checkout_template(&repo_root_path, &worktree::project_name(&repo_root_path))
+            .await;
 
         // Fetch refs once for all worktrees in this project, so rebase below
         // operates on up-to-date origin/* refs without N sequential fetches.

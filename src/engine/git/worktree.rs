@@ -625,24 +625,17 @@ pub async fn setup_worktree(
             &default_branch,
         )
         .await;
-        let cloned = match super::cow::create_worktree(
+        let cloned = super::cow::create_worktree(
             &main_dir,
             &project_name(&main_dir),
             &worktree_dir,
             &branch_name_str,
             &template_start,
         )
-        .await
-        {
-            Ok(()) => {
-                tracing::info!(task_id, "worktree cloned from project template");
-                true
-            }
-            Err(e) => {
-                tracing::debug!(task_id, error = %e, "copy-on-write worktree unavailable, using git worktree add");
-                false
-            }
-        };
+        .await?;
+        if cloned {
+            tracing::info!(task_id, "worktree cloned with copy-on-write");
+        }
 
         if !cloned {
             let output = Command::new("git")
@@ -892,6 +885,7 @@ mod tests {
 
     use std::env;
     use std::fs as std_fs;
+    use std::future::Future;
     use std::process;
     use std::time::Duration;
 
@@ -1276,6 +1270,150 @@ mod tests {
             // SAFETY: nextest runs each test in its own process, so no other test touches the environment
             None => unsafe { env::remove_var("ORCH_HOME") },
         }
+    }
+
+    // A project checkout with a pushed `main` and a pushed `branch` holding `file`
+    fn project_with_branch(branch: &str, file: &str) -> (tempfile::TempDir, tempfile::TempDir) {
+        let remote = tempfile::tempdir().unwrap();
+        git(remote.path(), &["init", "--bare"]);
+        let project = tempfile::tempdir().unwrap();
+        git(
+            project.path(),
+            &["clone", remote.path().to_str().unwrap(), "."],
+        );
+        git(project.path(), &["config", "user.email", "t@t.com"]);
+        git(project.path(), &["config", "user.name", "T"]);
+        std_fs::write(project.path().join("f.txt"), "base\n").unwrap();
+        git(project.path(), &["add", "."]);
+        git(project.path(), &["commit", "-m", "base"]);
+        git(project.path(), &["push", "origin", "HEAD:main"]);
+        git(project.path(), &["remote", "set-head", "origin", "main"]);
+        git(project.path(), &["checkout", "-q", "-b", branch]);
+        std_fs::write(project.path().join(file), "work\n").unwrap();
+        git(project.path(), &["add", "."]);
+        git(project.path(), &["commit", "-m", "work"]);
+        git(project.path(), &["push", "origin", branch]);
+        git(project.path(), &["checkout", "-q", "main"]);
+        git(project.path(), &["branch", "-D", branch]);
+        (remote, project)
+    }
+
+    // Runs `body` with ORCH_HOME in a temp dir, and with copy-on-write off when `cow` is false
+    async fn with_orch_home<F: Future<Output = ()>>(cow: bool, body: impl FnOnce(PathBuf) -> F) {
+        let home = tempfile::tempdir().unwrap();
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::set_var("ORCH_HOME", home.path()) };
+        if !cow {
+            // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+            unsafe { env::set_var("ORCH_COW_WORKTREES", "0") };
+        }
+        body(home.path().to_path_buf()).await;
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::remove_var("ORCH_COW_WORKTREES") };
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::remove_var("ORCH_HOME") };
+    }
+
+    async fn resumes_a_saved_branch(cow: bool) {
+        let (_remote, project) = project_with_branch("saved-br", "saved.txt");
+        let dir = project.path().to_path_buf();
+        with_orch_home(cow, |_| async move {
+            let store = Arc::new(TaskStore::open_memory().await.unwrap());
+            let id = store
+                .create_internal("test/repo", "resume", "", "test", "1", None)
+                .await
+                .unwrap();
+            store
+                .set_fields(id, &[("branch", serde_json::json!("saved-br"))])
+                .await
+                .unwrap();
+            let opt = Some(store);
+            let setup =
+                setup_worktree(&format!("internal:{id}"), "resume", &dir, &opt, "test/repo")
+                    .await
+                    .unwrap();
+            assert_eq!(setup.branch, "saved-br");
+            assert_eq!(
+                git_stdout(&setup.work_dir, &["symbolic-ref", "--short", "HEAD"]),
+                "saved-br"
+            );
+            assert!(setup.work_dir.join("saved.txt").exists());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(orch_home)]
+    async fn setup_worktree_resumes_a_saved_branch() {
+        resumes_a_saved_branch(true).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(orch_home)]
+    async fn setup_worktree_resumes_a_saved_branch_with_a_plain_worktree() {
+        resumes_a_saved_branch(false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(orch_home)]
+    async fn setup_worktree_gives_a_child_task_its_parent_branch() {
+        let (_remote, project) = project_with_branch("parent-br", "parent.txt");
+        let dir = project.path().to_path_buf();
+        with_orch_home(true, |_| async move {
+            let store = Arc::new(TaskStore::open_memory().await.unwrap());
+            let parent = store
+                .create_internal("test/repo", "parent", "", "test", "1", None)
+                .await
+                .unwrap();
+            store
+                .set_fields(parent, &[("branch", serde_json::json!("parent-br"))])
+                .await
+                .unwrap();
+            let child = store
+                .create_internal("test/repo", "child", "", "test", "2", Some(parent))
+                .await
+                .unwrap();
+            let opt = Some(store);
+            let setup = setup_worktree(
+                &format!("internal:{child}"),
+                "child",
+                &dir,
+                &opt,
+                "test/repo",
+            )
+            .await
+            .unwrap();
+            assert_eq!(setup.branch, "parent-br");
+            assert_eq!(
+                git_stdout(&setup.work_dir, &["symbolic-ref", "--short", "HEAD"]),
+                "parent-br"
+            );
+            assert!(setup.work_dir.join("parent.txt").exists());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(orch_home)]
+    async fn setup_worktree_falls_back_to_a_plain_worktree_on_a_new_branch() {
+        let (_remote, project) = project_with_branch("other", "other.txt");
+        let dir = project.path().to_path_buf();
+        with_orch_home(false, |home| async move {
+            let setup = setup_worktree("internal:7", "plain", &dir, &None, "test/repo")
+                .await
+                .unwrap();
+            assert_eq!(
+                git_stdout(&setup.work_dir, &["symbolic-ref", "--short", "HEAD"]),
+                setup.branch
+            );
+            assert_eq!(
+                std_fs::read_to_string(setup.work_dir.join("f.txt")).unwrap(),
+                "base\n"
+            );
+            assert!(!setup.work_dir.join("other.txt").exists());
+            assert!(!home.join("state/templates").exists());
+        })
+        .await;
     }
 
     /// When neither `origin/<branch>` nor `origin/<default_branch>` exist,
