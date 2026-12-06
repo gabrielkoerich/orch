@@ -648,7 +648,7 @@ pub(crate) fn detect_stale_session(text: &str) -> Option<AgentError> {
 }
 
 /// Exit code returned by `timeout(1)` when the child is killed.
-const TIMEOUT_EXIT_CODE: i32 = 124;
+pub(crate) const TIMEOUT_EXIT_CODE: i32 = 124;
 
 /// Default assumed timeout duration when we only have the exit code.
 const DEFAULT_TIMEOUT_SECS: u64 = 1800;

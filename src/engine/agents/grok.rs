@@ -20,12 +20,14 @@
 //! `--sandbox off`. Orch still isolates the agent in the worktree and denies
 //! `rm` and `git push`. Control sessions (`deny_read_only`) use `read-only`.
 
-use std::iter;
 use std::time::Duration;
 
 use tokio::process::Command;
 
 use super::claude::{self, ClaudeRunner};
+use super::patterns::{
+    RATE_LIMIT_SCAN_HEAD_BYTES, RATE_LIMIT_SCAN_TAIL_BYTES, TIMEOUT_EXIT_CODE, safe_head, safe_tail,
+};
 use super::{
     AgentError, AgentRunner, ParsedResponse, PermissionRules, SandboxLevel, StreamEvent,
     shell_single_quote,
@@ -107,13 +109,16 @@ impl AgentRunner for GrokRunner {
     }
 
     fn classify_error(&self, exit_code: i32, stdout: &str, stderr: &str) -> AgentError {
+        // A phrase in the agent's own work must not hide a run that hit its time limit
+        if exit_code == TIMEOUT_EXIT_CODE {
+            return Self::parser().classify_error(exit_code, stdout, stderr);
+        }
         let extracted = startup_errors(stdout);
-        for message in extracted
-            .iter()
-            .map(String::as_str)
-            .chain(iter::once(stdout))
-            .chain(iter::once(stderr))
-        {
+        for message in extracted.iter().map(String::as_str).chain([
+            safe_head(stdout, RATE_LIMIT_SCAN_HEAD_BYTES),
+            safe_tail(stdout, RATE_LIMIT_SCAN_TAIL_BYTES),
+            stderr,
+        ]) {
             if let Some(err) = classify_grok_message(message) {
                 return err;
             }
@@ -305,29 +310,31 @@ fn startup_errors(stdout: &str) -> Vec<String> {
     out
 }
 
-/// Grok phrases the shared classifier does not already name
-fn classify_grok_message(message: &str) -> Option<AgentError> {
-    let lower = message.to_lowercase();
-    if lower.contains("not logged in")
-        || lower.contains("please log in")
-        || lower.contains("grok login")
-        || lower.contains("xai_api_key")
-        || lower.contains("authentication failed")
-        || lower.contains("could not refresh")
-    {
-        return Some(AgentError::Auth {
-            message: message.to_string(),
-        });
-    }
-    if lower.contains("permission required") {
-        return Some(AgentError::PermissionDenied {
-            message: message.to_string(),
-        });
-    }
-    if lower.contains("the wait for background work ran out") {
-        return Some(AgentError::Timeout {
-            elapsed: Duration::from_secs(GROK_BACKGROUND_WAIT_SECS),
-        });
+const GROK_AUTH_PHRASES: [&str; 6] = [
+    "not logged in",
+    "please log in",
+    "grok login",
+    "xai_api_key",
+    "authentication failed",
+    "could not refresh",
+];
+
+/// Grok phrases the shared classifier does not already name. The error holds the matching line
+fn classify_grok_message(text: &str) -> Option<AgentError> {
+    for line in text.lines() {
+        let lower = line.to_lowercase();
+        let message = line.trim().to_string();
+        if GROK_AUTH_PHRASES.iter().any(|p| lower.contains(p)) {
+            return Some(AgentError::Auth { message });
+        }
+        if lower.contains("permission required") {
+            return Some(AgentError::PermissionDenied { message });
+        }
+        if lower.contains("the wait for background work ran out") {
+            return Some(AgentError::Timeout {
+                elapsed: Duration::from_secs(GROK_BACKGROUND_WAIT_SECS),
+            });
+        }
     }
     None
 }
@@ -497,6 +504,46 @@ mod tests {
         let stdout = r#"{"type":"error","message":"Not logged in. Run grok login."}"#;
         let err = runner().classify_error(1, stdout, "");
         assert!(matches!(err, AgentError::Auth { .. }), "{err}");
+    }
+
+    #[test]
+    fn classify_error_time_limit_ignores_auth_and_credit_phrases_in_tool_output() {
+        let stdout = [
+            r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"grok login is ~/.grok/auth.json plus XAI_API_KEY. payment required, out of credits"}]}}"#,
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"stop_reason":"cancelled","errors":["cancelled"]}"#,
+        ]
+        .join("\n");
+        let err = runner().classify_error(124, &stdout, "");
+        assert!(matches!(err, AgentError::Timeout { .. }), "{err}");
+    }
+
+    #[test]
+    fn classify_error_prefers_the_error_event_over_a_login_phrase_in_tool_output() {
+        let filler = "x".repeat(4000);
+        let stdout = [
+            r#"{"type":"system","subtype":"init","session_id":"s1"}"#.to_string(),
+            format!(
+                r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","content":"{filler} run grok login first {filler}"}}]}}}}"#
+            ),
+            r#"{"type":"error","message":"rate limit reached, try again later"}"#.to_string(),
+        ]
+        .join("\n");
+        let err = runner().classify_error(1, &stdout, "");
+        assert!(matches!(err, AgentError::RateLimit { .. }), "{err}");
+    }
+
+    #[test]
+    fn classify_error_login_message_is_the_matching_line() {
+        let stdout = [
+            r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
+            r#"{"type":"error","message":"Not logged in"}"#,
+        ]
+        .join("\n");
+        match runner().classify_error(1, &stdout, "") {
+            AgentError::Auth { message } => assert_eq!(message, "Not logged in"),
+            other => panic!("expected auth, got {other}"),
+        }
     }
 
     #[test]
