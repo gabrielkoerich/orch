@@ -19,6 +19,7 @@ pub mod agent;
 pub mod context;
 pub mod fallback;
 pub mod ndjson;
+mod prep;
 #[cfg(test)]
 mod recorded_fixtures;
 pub mod response;
@@ -55,6 +56,7 @@ use crate::sys::home;
 use crate::sys::tmux::TmuxManager;
 use anyhow::Context;
 use chrono::Utc;
+pub(crate) use prep::PreparationTimedOut;
 pub use response::WeightSignal;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -69,6 +71,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::fs;
 use tokio::task;
+use tokio::time::timeout;
 
 /// Fully materialized task-run audit data.
 #[derive(Debug, Clone)]
@@ -666,6 +669,15 @@ impl fmt::Display for NoProjectDir {
 
 impl error::Error for NoProjectDir {}
 
+/// What `run` has when preparation ends, before the agent session is waited on
+enum Prepared {
+    Done(Option<RunExecution>),
+    Spawned {
+        init: Box<task_init::TaskInitResult>,
+        started: session::StartedSession,
+    },
+}
+
 /// Task runner configuration.
 pub struct TaskRunner {
     /// Repository slug (owner/repo)
@@ -674,6 +686,10 @@ pub struct TaskRunner {
     orch_home: PathBuf,
     /// Unified task store for run audit trail
     store: Option<Arc<TaskStore>>,
+    /// How long preparation may run before the tmux session exists
+    prep_limit: Duration,
+    /// Test seam. Preparation waits at this step until `prep_limit`
+    hold_prep: Option<String>,
 }
 
 impl Debug for TaskRunner {
@@ -696,6 +712,8 @@ impl TaskRunner {
             repo,
             orch_home,
             store: None,
+            prep_limit: prep::PREP_LIMIT,
+            hold_prep: None,
         }
     }
 
@@ -703,6 +721,20 @@ impl TaskRunner {
     #[must_use]
     pub fn with_store(mut self, store: Arc<TaskStore>) -> Self {
         self.store = Some(store);
+        self
+    }
+
+    /// How long preparation may run before the tmux session exists
+    #[must_use]
+    pub fn with_prep_limit(mut self, limit: Duration) -> Self {
+        self.prep_limit = limit;
+        self
+    }
+
+    /// Test seam. Preparation waits at `step` until the time limit
+    #[must_use]
+    pub fn with_prep_hold(mut self, step: impl Into<String>) -> Self {
+        self.hold_prep = Some(step.into());
         self
     }
 
@@ -891,6 +923,116 @@ impl TaskRunner {
         }
     }
 
+    /// Guards, worktree, prompts and tmux spawn. The session wait stays in [`Self::run`].
+    async fn prepare_until_spawn(
+        &self,
+        task_id: &str,
+        agent: Option<&str>,
+        model: Option<&str>,
+        backend: Option<&dyn ExternalBackend>,
+    ) -> anyhow::Result<Prepared> {
+        let guards = prep::step("guards").await;
+        let attempts = match task_init::check_guards(task_id, &self.repo, &self.store).await {
+            Ok(task_init::GuardOutcome::Proceed(attempts)) => attempts,
+            Ok(task_init::GuardOutcome::Skip) => return Ok(Prepared::Done(None)),
+            Ok(task_init::GuardOutcome::MaxAttempts) => {
+                return Ok(Prepared::Done(Some(
+                    self.max_attempts_blocked(task_id, backend).await?,
+                )));
+            }
+            Err(e) => return Err(e),
+        };
+        drop(guards);
+        prep::remember_attempts(attempts);
+
+        let project_dir = {
+            let _step = prep::step("project dir").await;
+            self.resolve_project_dir().await?
+        };
+
+        let init = task_init::prepare_task(
+            task_id,
+            agent,
+            model,
+            backend,
+            &self.repo,
+            &project_dir,
+            attempts,
+            &self.store,
+        )
+        .await?;
+
+        // A sandbox that cannot start blocks the task, which never runs without it. It is the
+        // operator's setup that fails, so no agent or model is cooled down
+        if init.invocation.sandbox {
+            let _step = prep::step("preflight").await;
+            if let Err(e) = sandbox::argv(
+                &init.invocation.sandbox_scope(),
+                &env::temp_dir().join("orch-sandbox-preflight"),
+            )
+            .await
+            {
+                return Ok(Prepared::Done(Some(
+                    self.sandbox_blocked(task_id, e.to_string()).await,
+                )));
+            }
+        }
+
+        let started = session::start_session(task_id, &init.invocation).await;
+        Ok(Prepared::Spawned {
+            init: Box::new(init),
+            started,
+        })
+    }
+
+    /// The caller marks the task blocked from the returned status. A task that ran out of
+    /// attempts did not finish, so it must never reach done
+    async fn max_attempts_blocked(
+        &self,
+        task_id: &str,
+        backend: Option<&dyn ExternalBackend>,
+    ) -> anyhow::Result<RunExecution> {
+        if backend.is_some() {
+            // If this was label-forced to a specific agent, remove the agent label
+            // so that /retry can route to a different agent instead of looping.
+            let route_reason = self
+                .get_field(task_id, "route_reason")
+                .await
+                .unwrap_or_default();
+            if route_reason.starts_with("label agent:") {
+                let agent_label = route_reason.trim_start_matches("label ");
+                let gh = GhHttp::new()?;
+                match gh.remove_label(&self.repo, task_id, agent_label).await {
+                    Err(e) => {
+                        tracing::warn!(task_id, label = agent_label, err = %e, "failed to remove agent label after max attempts");
+                    }
+                    _ => {
+                        tracing::info!(
+                            task_id,
+                            label = agent_label,
+                            "removed forced agent label after max attempts — /retry will use free routing"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(RunExecution {
+            status: "blocked".to_string(),
+            exit_code: None,
+            audit: RunAudit {
+                stdout: String::new(),
+                stderr: String::new(),
+                parsed_response: String::new(),
+                outcome: "failed".to_string(),
+                error: "max attempts reached".to_string(),
+                input_tokens: 0,
+                output_tokens: 0,
+                total_cost_usd: 0.0,
+                duration_secs: 0.0,
+            },
+        })
+    }
+
     /// Run a task through the full execution pipeline.
     ///
     /// Returns `Ok(None)` if the runner guard skipped the task (caller should not
@@ -910,94 +1052,45 @@ impl TaskRunner {
             "starting task execution"
         );
 
-        // Check task guards; returns outcome indicating whether to proceed.
-        let attempts = match task_init::check_guards(task_id, &self.repo, &self.store).await {
-            Ok(task_init::GuardOutcome::Proceed(a)) => a,
-            Ok(task_init::GuardOutcome::Skip) => {
-                return Ok(None);
-            }
-            Ok(task_init::GuardOutcome::MaxAttempts) => {
-                // The caller marks the task blocked from the returned status, a task that ran out
-                // of attempts did not finish, so it must never reach done
-                if backend.is_some() {
-                    // If this was label-forced to a specific agent, remove the agent label
-                    // so that /retry can route to a different agent instead of looping.
-                    let route_reason = self
-                        .get_field(task_id, "route_reason")
-                        .await
-                        .unwrap_or_default();
-                    if route_reason.starts_with("label agent:") {
-                        let agent_label = route_reason.trim_start_matches("label ");
-                        let gh = GhHttp::new()?;
-                        match gh.remove_label(&self.repo, task_id, agent_label).await {
-                            Err(e) => {
-                                tracing::warn!(task_id, label = agent_label, err = %e, "failed to remove agent label after max attempts");
-                            }
-                            _ => {
-                                tracing::info!(
-                                    task_id,
-                                    label = agent_label,
-                                    "removed forced agent label after max attempts — /retry will use free routing"
-                                );
-                            }
-                        }
-                    }
-                }
-                return Ok(Some(RunExecution {
-                    status: "blocked".to_string(),
-                    exit_code: None,
-                    audit: RunAudit {
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        parsed_response: String::new(),
-                        outcome: "failed".to_string(),
-                        error: "max attempts reached".to_string(),
-                        input_tokens: 0,
-                        output_tokens: 0,
-                        total_cost_usd: 0.0,
-                        duration_secs: 0.0,
-                    },
-                }));
-            }
-            Err(e) => return Err(e),
-        };
-
-        // Resolve project directory
-        let project_dir = self.resolve_project_dir().await?;
-
-        // Prepare task: worktree, context, prompts, and agent invocation
-        let init = task_init::prepare_task(
-            task_id,
-            agent,
-            model,
-            backend,
-            &self.repo,
-            &project_dir,
-            attempts,
-            &self.store,
-        )
-        .await?;
-
-        // A sandbox that cannot start blocks the task, which never runs without it. It is the
-        // operator's setup that fails, so no agent or model is cooled down
-        if init.invocation.sandbox
-            && let Err(e) = sandbox::argv(
-                &init.invocation.sandbox_scope(),
-                &env::temp_dir().join("orch-sandbox-preflight"),
-            )
-            .await
-        {
-            return Ok(Some(self.sandbox_blocked(task_id, e.to_string()).await));
-        }
-
-        // Run agent session: spawn in tmux, wait for completion, collect output
-        let (tmux, tmux_session, session_output) = session::run_agent_session(
-            task_id,
-            &init.invocation,
-            &init.attempt_dir,
-            &self.orch_home,
+        let progress = prep::PrepProgress::new("start").with_hold(self.hold_prep.clone());
+        let watch = progress.clone();
+        // Boxed so the preparation future stays off this frame (large_futures)
+        let timed = timeout(
+            self.prep_limit,
+            Box::pin(prep::scope(
+                progress,
+                self.prepare_until_spawn(task_id, agent, model, backend),
+            )),
         )
         .await;
+        let prepared = match timed {
+            Err(_elapsed) => {
+                return Err(PreparationTimedOut {
+                    step: watch.current(),
+                    attempts: watch.attempts(),
+                }
+                .into());
+            }
+            Ok(result) => result?,
+        };
+        let (init, started) = match prepared {
+            Prepared::Done(execution) => return Ok(execution),
+            Prepared::Spawned { init, started } => (init, started),
+        };
+
+        let (tmux, tmux_session, session_output) = if let Some(output) = started.early {
+            (started.tmux, started.session, output)
+        } else {
+            let output = session::finish_session(
+                task_id,
+                &init.invocation,
+                &init.attempt_dir,
+                &self.orch_home,
+                &started,
+            )
+            .await;
+            (started.tmux, started.session, output)
+        };
 
         // The pre-flight policy passed but the one built at spawn did not: block the same way
         if let Some(reason) = session_output.sandbox_error.clone() {
@@ -1390,6 +1483,11 @@ impl TaskRunner {
         {
             Ok(run_result) => run_result,
             Err(e) => {
+                let outcome = if e.downcast_ref::<PreparationTimedOut>().is_some() {
+                    "aborted"
+                } else {
+                    "failed"
+                };
                 if let Some(run_id) = run_audit_id
                     && let Some(ref store) = self.store
                     && let Err(complete_err) = store
@@ -1399,7 +1497,7 @@ impl TaskRunner {
                             stdout: "",
                             stderr: "",
                             parsed: "",
-                            outcome: "failed",
+                            outcome,
                             error: &e.to_string(),
                             tokens: RunTokenUsage::default(),
                         })

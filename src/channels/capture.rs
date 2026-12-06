@@ -163,6 +163,16 @@ impl CaptureService {
         );
     }
 
+    /// Whether capture has seen the tmux session alive. False when nothing is registered
+    pub async fn seen_alive(&self, repo: &str, task_id: &str) -> bool {
+        let skey = session_key(repo, task_id);
+        self.buffers
+            .read()
+            .await
+            .get(&skey)
+            .is_some_and(|buffer| buffer.seen_alive)
+    }
+
     /// Unregister a session (stop tracking).
     pub async fn unregister_session(&self, repo: &str, task_id: &str) {
         let skey = session_key(repo, task_id);

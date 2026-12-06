@@ -106,7 +106,8 @@ pub fn spawn(
                             Entry::Occupied(existing) => {
                                 let existing_id = existing.get().clone();
                                 drop(existing);
-                                if existing_id == *task_id {
+                                let existing_task_id = DispatchGuard::task_id(&existing_id);
+                                if existing_task_id == task_id.as_str() {
                                     tracing::debug!(
                                         task_id,
                                         "task locked by dispatch flow, skipping event-driven review"
@@ -114,7 +115,7 @@ pub fn spawn(
                                 } else {
                                     tracing::warn!(
                                         task_id,
-                                        existing_task_id = existing_id,
+                                        existing_task_id,
                                         dispatch_key,
                                         "dispatch key collision: unexpected task already holds this key"
                                     );
@@ -122,7 +123,7 @@ pub fn spawn(
                                 continue;
                             }
                             Entry::Vacant(slot) => {
-                                slot.insert(task_id.clone());
+                                slot.insert(DispatchGuard::claim_for(task_id));
                             }
                         }
                     }

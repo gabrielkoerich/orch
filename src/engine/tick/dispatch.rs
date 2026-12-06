@@ -13,7 +13,7 @@ use crate::engine::router::config as router_config;
 use crate::engine::router::{
     RouteResult, RouteResultError, Router, RouterConfig, get_route_result,
 };
-use crate::engine::runner::{NoProjectDir, TaskRunner, WeightSignal};
+use crate::engine::runner::{NoProjectDir, PreparationTimedOut, TaskRunner, WeightSignal};
 use crate::engine::tasks;
 use crate::engine::tasks::dependencies;
 use crate::engine::tasks::dispatch_guard::DispatchGuard;
@@ -33,6 +33,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
+use tokio::sync::watch;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time;
 
@@ -189,45 +190,12 @@ async fn dispatch_tasks_for_repo(
         // change, so list_by_status(Routed) can still return this task. The tmux session
         // does not exist until the runner completes worktree setup (~10s later), so the
         // session_exists check alone is insufficient.
-        let dispatch_key = format!("{}/{}", repo, task.id.0);
-        // Atomically claim the dispatch slot.  DashMap lets us distinguish:
-        //   - same task already in-flight (expected): log debug and skip.
-        //   - different task holds the same key (should never happen): log warning and skip.
-        // A plain DashSet::insert would return false for both cases without distinction.
-        {
-            match dispatching.entry(dispatch_key.clone()) {
-                Entry::Occupied(existing) => {
-                    let existing_id = existing.get().clone();
-                    drop(existing); // release shard lock before logging
-                    if existing_id == task.id.0 {
-                        tracing::debug!(
-                            task_id = task.id.0,
-                            "task already dispatching, skipping duplicate"
-                        );
-                    } else {
-                        tracing::warn!(
-                            task_id = task.id.0,
-                            existing_task_id = existing_id,
-                            dispatch_key,
-                            "dispatch key collision: unexpected task already holds this key"
-                        );
-                    }
-                    continue;
-                }
-                Entry::Vacant(slot) => {
-                    slot.insert(task.id.0.clone());
-                    // Promoted from debug! to info! (issue #3526): paired with the
-                    // "dispatch guard released" line in dispatch_guard.rs, this is the
-                    // only direct evidence of how long a dispatch guard was actually held
-                    // for a given key. Both were debug!, silently dropped under the
-                    // default "orch=info" filter (main.rs) — see the reclaim-skip log
-                    // promotions above for the full rationale.
-                    tracing::info!(task_id = task.id.0, dispatch_key, "dispatch guard claimed");
-                }
-            }
-        }
-        // RAII guard — removes dispatch_key on drop even if the spawned task panics.
-        let dispatch_guard = DispatchGuard::new(Arc::clone(dispatching), dispatch_key.clone());
+        // Atomically claim the dispatch slot. The value is a claim token, so a stale
+        // claim can be removed without dropping the claim a newer run just took.
+        let Some(dispatch_guard) = claim_dispatch(dispatching, store, repo, &task.id.0).await
+        else {
+            continue;
+        };
         let task_id = task.id.0.clone();
 
         // Load routing result from store (stored during Phase 3a). Loaded before the
@@ -356,6 +324,77 @@ async fn dispatch_tasks_for_repo(
     Ok(())
 }
 
+/// A claim this young may belong to a dispatch that has not yet set `in_progress`
+const STALE_CLAIM_AFTER: Duration = Duration::from_secs(60);
+
+/// Claim `repo/task_id`. A claim held for a task that is not running is released, once,
+/// and the claim is tried again. A live claim is left alone.
+async fn claim_dispatch(
+    dispatching: &Arc<DashMap<String, String>>,
+    store: &TaskStore,
+    repo: &str,
+    task_id: &str,
+) -> Option<DispatchGuard> {
+    let key = format!("{repo}/{task_id}");
+    for _ in 0..2 {
+        let claim = match dispatching.entry(key.clone()) {
+            Entry::Occupied(existing) => existing.get().clone(),
+            Entry::Vacant(slot) => {
+                let claim = DispatchGuard::claim_for(task_id);
+                slot.insert(claim.clone());
+                // info, paired with "dispatch guard released" (issue #3526). Both were
+                // debug and never reached orch.log under the default orch=info filter.
+                tracing::info!(task_id, dispatch_key = key, "dispatch guard claimed");
+                return Some(DispatchGuard::from_claim(
+                    Arc::clone(dispatching),
+                    key,
+                    claim,
+                ));
+            }
+        };
+        if DispatchGuard::task_id(&claim) != task_id {
+            tracing::warn!(
+                task_id,
+                existing_task_id = DispatchGuard::task_id(&claim),
+                dispatch_key = key,
+                "dispatch key collision: unexpected task already holds this key"
+            );
+            return None;
+        }
+        let young = DispatchGuard::claim_age(&claim).is_some_and(|age| age < STALE_CLAIM_AFTER);
+        if young || claim_is_live(store, repo, task_id).await {
+            tracing::debug!(task_id, "task already dispatching, skipping duplicate");
+            return None;
+        }
+        tracing::warn!(
+            task_id,
+            dispatch_key = key,
+            "stale dispatch claim for a task that is not in_progress, releasing it"
+        );
+        DispatchGuard::end_claim(&key, &claim);
+        dispatching.remove_if(&key, |_, value| value == &claim);
+    }
+    None
+}
+
+/// True when the task is `in_progress` and still owns the claim. A store error keeps it.
+async fn claim_is_live(store: &TaskStore, repo: &str, task_id: &str) -> bool {
+    match store.resolve_task_id(repo, task_id).await {
+        Ok(Some(id)) => match store.get(id).await {
+            Ok(task) => task.status == TaskStatus::InProgress,
+            Err(e) => {
+                tracing::warn!(task_id, err = %e, "cannot read task status, keeping the dispatch claim");
+                true
+            }
+        },
+        Ok(None) => false,
+        Err(e) => {
+            tracing::warn!(task_id, err = %e, "cannot read task status, keeping the dispatch claim");
+            true
+        }
+    }
+}
+
 /// What a task run needs from the engine, on the leader and on a worker alike
 pub(super) struct Run {
     pub(super) backend: Arc<dyn ExternalBackend>,
@@ -401,18 +440,46 @@ pub(super) async fn start_run(
     let task_manager_for_spawn = task_manager;
     let store_for_spawn = store;
 
+    // Tracked before spawn, so a cancel that lands first is already set when the run polls
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    DispatchGuard::track(dispatch_guard.key(), dispatch_guard.claim(), cancel_tx);
+
     let repo_ctx = repo_owned.clone();
     tokio::spawn(REPO_CONTEXT.scope(repo_ctx, async move {
-        let _dispatch_guard = dispatch_guard; // released on drop (normal or panic)
         let dispatch_start = Instant::now();
-        // The write timeout on this branch grows the run future past clippy's large_futures limit
-        let outcome = Box::pin(runner.run_with_context(
-            &task_owned,
-            &backend,
-            &tmux,
-            route_result.as_ref(),
-        ))
-        .await;
+        // The claim can be released before this task is polled. A replacement keeps its session
+        if !dispatch_guard.holds() {
+            if !dispatch_guard.replaced() {
+                capture
+                    .unregister_session(&repo_owned, &task_id_for_cleanup)
+                    .await;
+            }
+            drop(permit);
+            return;
+        }
+        // Boxed so the run future stays off this frame (large_futures)
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|stop| *stop) => {
+                tracing::info!(task_id, "dispatch run cancelled");
+                None
+            }
+            outcome = Box::pin(runner.run_with_context(
+                &task_owned,
+                &backend,
+                &tmux,
+                route_result.as_ref(),
+            )) => Some(outcome),
+        };
+        let Some(outcome) = outcome else {
+            if !dispatch_guard.replaced() {
+                capture
+                    .unregister_session(&repo_owned, &task_id_for_cleanup)
+                    .await;
+            }
+            drop(permit);
+            return;
+        };
         // A failed lookup applies nothing either, the task may belong to another node now
         let keep = match store_for_spawn
             .moved_away_by_ref(&repo_owned, &task_id)
@@ -472,6 +539,13 @@ pub(super) async fn start_run(
                 }
                 tracing::info!(task_id, display_status, "task run finished, applying status");
 
+                let lost_claim = !dispatch_guard.holds();
+                if lost_claim {
+                    tracing::info!(
+                        task_id,
+                        "dispatch run lost its claim, leaving status unchanged"
+                    );
+                } else {
                 // Send weight signal back to the router
                 let _ = weight_tx.send(signal).await;
 
@@ -510,8 +584,23 @@ pub(super) async fn start_run(
                         tracing::warn!(task_id, ?e, "failed to update task status after completion");
                     }
                 }
+                }
             }
             Err(e) => {
+                let timeout = e.downcast_ref::<PreparationTimedOut>().map(|timed_out| {
+                    (timed_out.step.clone(), timed_out.attempts)
+                });
+                if let Some((step, attempts)) = timeout {
+                    if dispatch_guard.holds() {
+                        restore_routed_after_prep_timeout(
+                            &task_manager_for_spawn,
+                            &task_id,
+                            &step,
+                            attempts,
+                        )
+                        .await;
+                    }
+                } else if dispatch_guard.holds() {
                 tracing::error!(task_id, ?e, "task runner failed");
                 let duration = dispatch_start.elapsed().as_secs_f64();
                 if e.downcast_ref::<NoProjectDir>().is_some() {
@@ -568,16 +657,51 @@ pub(super) async fn start_run(
                         tracing::error!(task_id, err = %ue, "update_task_status(NeedsReview) failed — task may be stuck");
                     }
                 }
+                }
             }
         }
 
-        // Unregister session from capture
-        capture.unregister_session(&repo_owned, &task_id_for_cleanup).await;
+        // A replacement registered its own session. Dropping this claim must not remove it
+        if !dispatch_guard.replaced() {
+            capture
+                .unregister_session(&repo_owned, &task_id_for_cleanup)
+                .await;
+        }
 
         // Release the semaphore permit
         drop(permit);
-        // _dispatch_guard drops here, removing the key from the dispatching set.
+        // dispatch_guard drops here, removing this claim when it is still the one stored
     }));
+}
+
+/// Preparation did not start the agent. The task goes back to routed, the attempt count is
+/// restored, and no agent or model is cooled
+async fn restore_routed_after_prep_timeout(
+    task_manager: &TaskManager,
+    task_id: &str,
+    step: &str,
+    attempts: Option<u32>,
+) {
+    tracing::warn!(
+        task_id,
+        step,
+        "preparation timed out, returning the task to routed"
+    );
+    let message = format!("preparation timed out at step {step}");
+    let mut fields = vec![("last_error", serde_json::json!(message))];
+    if let Some(attempts) = attempts {
+        fields.push(("attempts", serde_json::json!(attempts)));
+    }
+    if let Err(e) = task_manager
+        .update_task_status_and_result(&ExternalId(task_id.to_string()), Status::Routed, &fields)
+        .await
+    {
+        tracing::error!(
+            task_id,
+            err = %e,
+            "failed to return task to routed after preparation timeout"
+        );
+    }
 }
 
 /// Hand a routed task to another node: one command moves it to `in_progress` with the owner and

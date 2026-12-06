@@ -852,7 +852,8 @@ async fn route_on(store: &Arc<TaskStore>, id: &str) -> anyhow::Result<()> {
 /// Run a task (manual execution).
 pub async fn run(id: Option<String>) -> anyhow::Result<()> {
     let store = Arc::new(cli::init_store().await?);
-    run_on(&store, id).await
+    // Boxed so the run future stays off this frame (large_futures)
+    Box::pin(run_on(&store, id)).await
 }
 
 async fn run_on(store: &Arc<TaskStore>, id: Option<String>) -> anyhow::Result<()> {
