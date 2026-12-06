@@ -1220,7 +1220,7 @@ async fn ingest_issues(
 
     // Upsert into the store, collecting store IDs for batch status check
     // Also acknowledge newly detected issues (eyes reaction).
-    let mut id_status_pairs: Vec<(i64, Status)> = Vec::new();
+    let mut id_status_pairs: Vec<(i64, String, Status)> = Vec::new();
     // Collect (store_id, node_id) for newly ingested tasks so we can batch-fetch
     // estimate values from GitHub Projects after the loop.
     let mut new_task_node_ids: Vec<(i64, String)> = Vec::new();
@@ -1228,11 +1228,15 @@ async fn ingest_issues(
     // (each get_by_external_id call is an individual SQL query). If the
     // lookup fails, fall back to an empty set so we conservatively treat
     // tasks as new (they will be upserted below).
-    let existing_ext_ids: HashSet<String> = match store.existing_external_ids(repo).await {
-        Ok(s) => s,
+    // Without the lookup every issue looks new, so no status is read from a label this pass
+    let (existing_ext_ids, ids_known): (HashSet<String>, bool) = match store
+        .existing_external_ids(repo)
+        .await
+    {
+        Ok(s) => (s, true),
         Err(e) => {
             tracing::warn!(repo = repo, err = %e, "ingest: failed to load existing external ids — proceeding");
-            HashSet::new()
+            (HashSet::new(), false)
         }
     };
     for (task, status) in all_tasks {
@@ -1318,8 +1322,11 @@ async fn ingest_issues(
                         "ingest: dependency sync failed"
                     );
                 }
-                if let Some(s) = status {
-                    id_status_pairs.push((store_id, *s));
+                if let Some(s) = status
+                    && is_new
+                    && ids_known
+                {
+                    id_status_pairs.push((store_id, task.id.0.clone(), *s));
                 }
                 // Acknowledge newly detected issues with an eyes reaction.
                 if is_new {
@@ -1368,13 +1375,10 @@ async fn ingest_issues(
         }
     }
 
-    // Batch-fetch all upserted tasks in a single query, then sync status for NEW tasks.
-    // Only sync status from backend → store for NEW tasks (first ingest).
-    // Once a task exists in the store, its status is authoritative —
-    // re-ingestion must not overwrite store-first status changes
-    // (e.g., store has Routed but GitHub still shows New labels).
+    // A status label counts only on an issue's first ingest. The store owns the status after that,
+    // so an event still carrying `status:blocked` cannot undo a retry that just set `new` (#4337)
     if !id_status_pairs.is_empty() {
-        let all_ids: Vec<i64> = id_status_pairs.iter().map(|(id, _)| *id).collect();
+        let all_ids: Vec<i64> = id_status_pairs.iter().map(|(id, _, _)| *id).collect();
         let existing_map = match store.get_batch(&all_ids).await {
             Ok(map) => map,
             Err(e) => {
@@ -1382,14 +1386,22 @@ async fn ingest_issues(
                 return Ok(());
             }
         };
-        for (store_id, status) in id_status_pairs {
+        for (store_id, external_id, status) in id_status_pairs {
             if let Some(existing) = existing_map.get(&store_id)
                 && existing.status == TaskStatus::New
             {
                 let db_status = status_to_task_status(status);
-                if db_status != TaskStatus::New
-                    && let Err(e) = store.update_status(store_id, db_status).await
-                {
+                if db_status == TaskStatus::New {
+                    continue;
+                }
+                tracing::info!(
+                    repo,
+                    task_id = store_id,
+                    issue = external_id,
+                    label = status.as_label(),
+                    "ingest: first ingest takes the status from the issue label"
+                );
+                if let Err(e) = store.update_status(store_id, db_status).await {
                     tracing::debug!(?e, "ingest: status sync failed");
                 }
             }
