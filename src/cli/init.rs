@@ -723,7 +723,7 @@ mod tests {
             yaml,
             format!(
                 "projects:\n  - {}\n\nagents:\n  - claude\n\nrouter:\n  fallback_executor: claude\n",
-                host.project_path.display()
+                projects_yaml::format_yaml_string(&host.project_path.display().to_string())
             )
         );
         assert!(!yaml.contains("mode:"));

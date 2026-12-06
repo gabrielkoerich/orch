@@ -212,6 +212,19 @@ hermetic-tests: review-images
         orch-review-run \
         'cargo nextest run --offline --no-fail-fast'
 
+# Run the suite with an empty HOME and ORCH_HOME, so a test that reads the operator's config fails here
+test-empty-home *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Pinned before HOME moves, or rustup reinstalls the toolchain and cargo rebuilds every crate
+    export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+    export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+    tmp="${TMPDIR:-/tmp}"
+    HOME="$(mktemp -d "${tmp%/}/orch-home.XXXXXX")" \
+    ORCH_HOME="$(mktemp -d "${tmp%/}/orch-state.XXXXXX")" \
+    GIT_CONFIG_GLOBAL=/dev/null \
+    cargo nextest run {{args}}
+
 # Install the zola-docs theme for the docs site, CI does the same through zola-docs-action
 docs-theme:
     #!/usr/bin/env bash
