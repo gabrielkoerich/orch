@@ -517,16 +517,12 @@ impl AgentRunner for OpenCodeRunner {
             ""
         };
 
-        // `opencode run` is a client of a background service that runs every tool outside the
-        // sandbox. `--standalone` keeps the server in this process tree, and its pty helper's
-        // socket must sit where the sandbox allows one
-        let (pty_env, standalone) = if permissions.sandbox == SandboxLevel::Os {
-            (
-                r#"mkdir -p "$TMPDIR/pty" && OPENCODE_PTY_SOCKET_DIR="$TMPDIR/pty" "#,
-                "--standalone ",
-            )
+        // `opencode run` starts a background service that outlives the call, `--standalone` keeps
+        // a private server in this process tree. Inside the sandbox its pty socket must sit in TMPDIR
+        let pty_env = if permissions.sandbox == SandboxLevel::Os {
+            r#"mkdir -p "$TMPDIR/pty" && OPENCODE_PTY_SOCKET_DIR="$TMPDIR/pty" "#
         } else {
-            ("", "")
+            ""
         };
 
         // Append variant flag when present
@@ -536,7 +532,7 @@ impl AgentRunner for OpenCodeRunner {
         // stage in the runner script's pipeline, so PIPESTATUS[0] there would
         // always report cat's (always-zero) exit code instead of opencode's.
         format!(
-            r#"{pty_env}OPENCODE_CONFIG_CONTENT={config} {timeout_cmd} opencode run {standalone}{model_flag} {variant_part} {skip_perms}\
+            r#"{pty_env}OPENCODE_CONFIG_CONTENT={config} {timeout_cmd} opencode run --standalone {model_flag} {variant_part} {skip_perms}\
   --format json - < <(cat "{sys_file}" "{msg_file}")"#,
             config = super::shell_single_quote(NO_SNAPSHOT_CONFIG),
             sys_file = sys_file,
@@ -653,9 +649,11 @@ impl AgentRunner for OpenCodeRunner {
         // ~/.config/opencode/opencode.json interactive defaults (e.g.
         // "edit":"ask") from producing PermissionError events that the router
         // would misclassify as model failures.
+        // `--standalone` so the call leaves no background service running
         let mut cmd = Command::new("opencode");
         cmd.env("OPENCODE_CONFIG_CONTENT", NO_SNAPSHOT_CONFIG)
             .arg("run")
+            .arg("--standalone")
             .arg("--format")
             .arg("json")
             .arg("--dangerously-skip-permissions");

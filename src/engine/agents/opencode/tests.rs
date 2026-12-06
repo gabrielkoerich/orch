@@ -321,7 +321,7 @@ fn build_command_opencode() {
 }
 
 #[test]
-fn build_command_opencode_keeps_its_server_inside_the_os_sandbox() {
+fn build_command_opencode_runs_a_private_server_with_and_without_the_os_sandbox() {
     let r = runner();
     let perms = PermissionRules {
         sandbox: SandboxLevel::Os,
@@ -341,8 +341,44 @@ fn build_command_opencode_keeps_its_server_inside_the_os_sandbox() {
         "/tmp/msg.txt",
         &PermissionRules::default(),
     );
-    assert!(!cmd.contains("--standalone"), "got: {cmd}");
+    assert!(cmd.contains("opencode run --standalone "), "got: {cmd}");
     assert!(!cmd.contains("OPENCODE_PTY_SOCKET_DIR"), "got: {cmd}");
+}
+
+fn router_args(model: Option<&str>) -> Vec<String> {
+    let cmd = runner().router_command("classify this", model).unwrap();
+    cmd.as_std()
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn router_command_opencode_runs_a_private_server() {
+    for model in [
+        None,
+        Some("provider/test-model"),
+        Some("provider/test-model@high"),
+    ] {
+        let args = router_args(model);
+        assert_eq!(
+            args.first().map(String::as_str),
+            Some("run"),
+            "got: {args:?}"
+        );
+        let standalone = args.iter().position(|a| a == "--standalone");
+        let prompt = args.iter().position(|a| a == "classify this");
+        assert!(
+            matches!((standalone, prompt), (Some(s), Some(p)) if s < p),
+            "got: {args:?}"
+        );
+        assert_eq!(prompt, Some(args.len() - 1), "got: {args:?}");
+    }
+    let args = router_args(Some("provider/test-model@high"));
+    assert!(
+        args.windows(2).any(|w| w == ["--variant", "high"]),
+        "got: {args:?}"
+    );
 }
 
 #[test]
