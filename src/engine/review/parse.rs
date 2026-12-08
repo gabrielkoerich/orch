@@ -230,88 +230,53 @@ pub(super) async fn parse_review_output(
     ) {
         Ok(response) => (response, text_for_review),
         Err(e) => 'undecided: {
-            if let Some(response) = runner::response::infer_review_response(&text_for_review) {
-                tracing::warn!(
-                    task_id = task.id.0,
-                    agent = %ctx.review_agent,
-                    "review response parsed via keyword fallback"
-                );
-                (response, text_for_review)
-            } else {
-                // Guard: if the raw NDJSON signals a completed session
-                // (terminal_reason:completed without is_error:true), do NOT run
-                // generic pattern-based rate-limit detection over it. Token
-                // counts in the telemetry blob can contain bare "429" values
-                // that would otherwise be misclassified as HTTP 429 errors.
-                let ndjson_completed = ndjson_completed_no_error;
-
-                // Missing type:result or terminal_reason:completed: recover from assistant
-                // text, and never synthesize status=done from it
-                if ndjson_completed || !has_result_envelope {
-                    let assistant_text =
-                        agents::collect_assistant_messages_text(&ctx.review_agent, &raw_output);
-                    if !assistant_text.is_empty() {
-                        if let Ok(response) =
-                            runner::response::parse_review_response(&assistant_text)
-                        {
-                            tracing::debug!(
-                                task_id = task.id.0,
-                                agent = %ctx.review_agent,
-                                "found review response JSON in assistant message (terminal_reason:completed)"
-                            );
-                            break 'undecided (response, assistant_text);
-                        }
-                        if let Some(response) =
-                            runner::response::infer_review_response(&assistant_text)
-                        {
-                            tracing::warn!(
-                                task_id = task.id.0,
-                                agent = %ctx.review_agent,
-                                "inferred review response from assistant message (terminal_reason:completed)"
-                            );
-                            break 'undecided (response, assistant_text);
-                        }
+            let undecided = classify_undecided_review(
+                &ctx.review_agent,
+                &raw_output,
+                &text_for_review,
+                agent_result.as_ref(),
+                ndjson_completed_no_error,
+                has_result_envelope,
+            );
+            let (outcome, stored_error) = match undecided {
+                UndecidedReview::Rescued {
+                    response,
+                    text,
+                    source,
+                } => {
+                    match source {
+                        RescueSource::KeywordFallback => tracing::warn!(
+                            task_id = task.id.0,
+                            agent = %ctx.review_agent,
+                            "review response parsed via keyword fallback"
+                        ),
+                        RescueSource::AssistantJson => tracing::debug!(
+                            task_id = task.id.0,
+                            agent = %ctx.review_agent,
+                            "found review response JSON in assistant message (terminal_reason:completed)"
+                        ),
+                        RescueSource::AssistantInferred => tracing::warn!(
+                            task_id = task.id.0,
+                            agent = %ctx.review_agent,
+                            "inferred review response from assistant message (terminal_reason:completed)"
+                        ),
                     }
+                    break 'undecided (response, text);
                 }
-
-                // Scan only bounded head/tail windows, not the full review text.
-                // The full transcript may contain agent work product (e.g. a
-                // diff or markdown report quoting an `outcome`/`rate_limit`
-                // table cell) that incidentally matches these patterns; real
-                // CLI errors appear at the start or end of the output. See
-                // `classify_from_text` in runner::agents for the same rationale.
-                let scan_head = agents::patterns::safe_head(
-                    &text_for_review,
-                    agents::patterns::RATE_LIMIT_SCAN_HEAD_BYTES,
-                );
-                let scan_tail = agents::patterns::safe_tail(
-                    &text_for_review,
-                    agents::patterns::RATE_LIMIT_SCAN_TAIL_BYTES,
-                );
-
-                if let Some(err) = (!ndjson_completed)
-                    .then(|| {
-                        agents::patterns::detect_rate_limit(scan_head)
-                            .or_else(|| agents::patterns::detect_rate_limit(scan_tail))
-                    })
-                    .flatten()
-                {
-                    let agents::AgentError::RateLimit { message } = &err else {
-                        unreachable!("detect_rate_limit only returns AgentError::RateLimit")
-                    };
-                    tracing::warn!(
-                        task_id = task.id.0,
-                        agent = %ctx.review_agent,
-                        "review agent hit rate limit — adding to cooldown"
-                    );
-                    // Route through record_review_agent_failure/outcome_for_agent_error
-                    // (not the generic record_agent_failure_with_message + hardcoded
-                    // "rate_limit" string) so billing-cycle exhaustion messages caught by
-                    // this inline text scan get the same model-scoped persistent cooldown
-                    // and outcome classification as the AgentError-based failure path
-                    // above (issue #3551, gap left by #3530).
-                    let summary = runner::fallback::summarize_rate_limit_error(message);
-                    let stored_error = format!("{} rate limit: {summary}", ctx.review_agent);
+                UndecidedReview::AgentFailure { err, stored_error } => {
+                    if matches!(err, agents::AgentError::RateLimit { .. }) {
+                        tracing::warn!(
+                            task_id = task.id.0,
+                            agent = %ctx.review_agent,
+                            "review agent hit rate limit — adding to cooldown"
+                        );
+                    } else {
+                        tracing::warn!(
+                            task_id = task.id.0,
+                            agent = %ctx.review_agent,
+                            "review agent hit auth error — adding to cooldown"
+                        );
+                    }
                     record_review_agent_failure(
                         &task.id.0,
                         &ctx.review_agent,
@@ -319,55 +284,9 @@ pub(super) async fn parse_review_output(
                         &err,
                     )
                     .await;
-                    complete_review_run(
-                        store,
-                        run.run_id,
-                        Some(exit_code),
-                        &raw_output,
-                        &stderr,
-                        &text_for_review,
-                        outcome_for_agent_error(&err),
-                        &stored_error,
-                        token_usage,
-                    )
-                    .await;
-                    return ReviewPhase::EarlyReturn(ReviewDecision::Failed(stored_error));
+                    (outcome_for_agent_error(&err), stored_error)
                 }
-
-                if let Some(err) = agents::patterns::detect_auth_error(scan_tail) {
-                    let agents::AgentError::Auth { message } = &err else {
-                        unreachable!("detect_auth_error only returns AgentError::Auth")
-                    };
-                    tracing::warn!(
-                        task_id = task.id.0,
-                        agent = %ctx.review_agent,
-                        "review agent hit auth error — adding to cooldown"
-                    );
-                    let stored_error = format!("auth error: {message}");
-                    record_review_agent_failure(
-                        &task.id.0,
-                        &ctx.review_agent,
-                        ctx.review_model.as_deref(),
-                        &err,
-                    )
-                    .await;
-                    complete_review_run(
-                        store,
-                        run.run_id,
-                        Some(exit_code),
-                        &raw_output,
-                        &stderr,
-                        &text_for_review,
-                        outcome_for_agent_error(&err),
-                        &stored_error,
-                        token_usage,
-                    )
-                    .await;
-                    return ReviewPhase::EarlyReturn(ReviewDecision::Failed(stored_error));
-                }
-
-                // Cut off at the output token limit (opencode step_finish reason=length)
-                if agent_result.as_ref().is_some_and(|r| r.truncated_by_length) {
+                UndecidedReview::Truncated => {
                     tracing::warn!(
                         task_id = task.id.0,
                         agent = %ctx.review_agent,
@@ -378,27 +297,14 @@ pub(super) async fn parse_review_output(
                     if let Some(model) = ctx.review_model.as_deref() {
                         cooldown::record_transient_model_failure(&ctx.review_agent, model).await;
                     }
-                    let stored_error = "truncated: review output was cut off before completion \
-                        (output/reasoning token budget exceeded)"
-                        .to_string();
-                    complete_review_run(
-                        store,
-                        run.run_id,
-                        Some(exit_code),
-                        &raw_output,
-                        &stderr,
-                        &text_for_review,
+                    (
                         "truncated",
-                        &stored_error,
-                        token_usage,
+                        "truncated: review output was cut off before completion \
+                        (output/reasoning token budget exceeded)"
+                            .to_string(),
                     )
-                    .await;
-                    return ReviewPhase::EarlyReturn(ReviewDecision::Failed(stored_error));
                 }
-
-                // No envelope and last content is thinking/tool_use: retry without
-                // the format-failure cooldown (issue #3734)
-                if agents::claude::review_session_exited_mid_thought(&raw_output) {
+                UndecidedReview::Incomplete => {
                     tracing::warn!(
                         task_id = task.id.0,
                         agent = %ctx.review_agent,
@@ -406,50 +312,39 @@ pub(super) async fn parse_review_output(
                         "review session exited mid-thought with no result envelope \
                          — storing as incomplete and retrying without persistent cooldown"
                     );
-                    let stored_error =
-                        "incomplete: review session exited before producing a decision".to_string();
-                    complete_review_run(
-                        store,
-                        run.run_id,
-                        Some(exit_code),
-                        &raw_output,
-                        &stderr,
-                        &text_for_review,
+                    (
                         "incomplete",
-                        &stored_error,
-                        token_usage,
+                        "incomplete: review session exited before producing a decision".to_string(),
                     )
-                    .await;
-                    return ReviewPhase::EarlyReturn(ReviewDecision::Failed(stored_error));
                 }
-
-                tracing::error!(
-                    task_id = task.id.0,
-                    error = %e,
-                    agent = %ctx.review_agent,
-                    output = %text_for_review.chars().take(300).collect::<String>(),
-                    raw_output = %raw_output.chars().take(1000).collect::<String>(),
-                    "failed to parse review response"
-                );
-                if let Some(model) = ctx.review_model.as_deref() {
-                    cooldown::record_transient_model_failure(&ctx.review_agent, model).await;
+                UndecidedReview::ParseError => {
+                    tracing::error!(
+                        task_id = task.id.0,
+                        error = %e,
+                        agent = %ctx.review_agent,
+                        output = %text_for_review.chars().take(300).collect::<String>(),
+                        raw_output = %raw_output.chars().take(1000).collect::<String>(),
+                        "failed to parse review response"
+                    );
+                    if let Some(model) = ctx.review_model.as_deref() {
+                        cooldown::record_transient_model_failure(&ctx.review_agent, model).await;
+                    }
+                    ("parse_error", format!("parse error: {e}"))
                 }
-                complete_review_run(
-                    store,
-                    run.run_id,
-                    Some(exit_code),
-                    &raw_output,
-                    &stderr,
-                    &text_for_review,
-                    "parse_error",
-                    &format!("parse error: {e}"),
-                    token_usage,
-                )
-                .await;
-                return ReviewPhase::EarlyReturn(ReviewDecision::Failed(format!(
-                    "parse error: {e}"
-                )));
-            }
+            };
+            complete_review_run(
+                store,
+                run.run_id,
+                Some(exit_code),
+                &raw_output,
+                &stderr,
+                &text_for_review,
+                outcome,
+                &stored_error,
+                token_usage,
+            )
+            .await;
+            return ReviewPhase::EarlyReturn(ReviewDecision::Failed(stored_error));
         }
     };
 
@@ -498,4 +393,131 @@ pub(super) async fn parse_review_output(
         review_notes_for_comment,
         decision,
     })
+}
+
+/// Why a review produced no decision, or the decision rescued from elsewhere in the output
+pub(super) enum UndecidedReview {
+    Rescued {
+        response: runner::response::ReviewResponse,
+        text: String,
+        source: RescueSource,
+    },
+    AgentFailure {
+        err: agents::AgentError,
+        stored_error: String,
+    },
+    Truncated,
+    Incomplete,
+    ParseError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RescueSource {
+    KeywordFallback,
+    AssistantJson,
+    AssistantInferred,
+}
+
+/// Decides what went wrong when `text_for_review` is not a review decision, with no side effects
+pub(super) fn classify_undecided_review(
+    agent: &str,
+    raw_output: &str,
+    text_for_review: &str,
+    agent_result: Option<&agents::AgentResult>,
+    ndjson_completed_no_error: bool,
+    has_result_envelope: bool,
+) -> UndecidedReview {
+    if let Some(response) = runner::response::infer_review_response(text_for_review) {
+        return UndecidedReview::Rescued {
+            response,
+            text: text_for_review.to_string(),
+            source: RescueSource::KeywordFallback,
+        };
+    }
+
+    // Guard: if the raw NDJSON signals a completed session
+    // (terminal_reason:completed without is_error:true), do NOT run
+    // generic pattern-based rate-limit detection over it. Token
+    // counts in the telemetry blob can contain bare "429" values
+    // that would otherwise be misclassified as HTTP 429 errors.
+    let ndjson_completed = ndjson_completed_no_error;
+
+    // Missing type:result or terminal_reason:completed: recover from assistant
+    // text, and never synthesize status=done from it
+    if ndjson_completed || !has_result_envelope {
+        let assistant_text = agents::collect_assistant_messages_text(agent, raw_output);
+        if !assistant_text.is_empty() {
+            if let Ok(response) = runner::response::parse_review_response(&assistant_text) {
+                return UndecidedReview::Rescued {
+                    response,
+                    text: assistant_text,
+                    source: RescueSource::AssistantJson,
+                };
+            }
+            if let Some(response) = runner::response::infer_review_response(&assistant_text) {
+                return UndecidedReview::Rescued {
+                    response,
+                    text: assistant_text,
+                    source: RescueSource::AssistantInferred,
+                };
+            }
+        }
+    }
+
+    // Scan only bounded head/tail windows, not the full review text.
+    // The full transcript may contain agent work product (e.g. a
+    // diff or markdown report quoting an `outcome`/`rate_limit`
+    // table cell) that incidentally matches these patterns; real
+    // CLI errors appear at the start or end of the output. See
+    // `classify_from_text` in runner::agents for the same rationale.
+    let scan_head = agents::patterns::safe_head(
+        text_for_review,
+        agents::patterns::RATE_LIMIT_SCAN_HEAD_BYTES,
+    );
+    let scan_tail = agents::patterns::safe_tail(
+        text_for_review,
+        agents::patterns::RATE_LIMIT_SCAN_TAIL_BYTES,
+    );
+
+    if let Some(err) = (!ndjson_completed)
+        .then(|| {
+            agents::patterns::detect_rate_limit(scan_head)
+                .or_else(|| agents::patterns::detect_rate_limit(scan_tail))
+        })
+        .flatten()
+    {
+        let agents::AgentError::RateLimit { message } = &err else {
+            unreachable!("detect_rate_limit only returns AgentError::RateLimit")
+        };
+        // The caller routes this through record_review_agent_failure/outcome_for_agent_error
+        // (not the generic record_agent_failure_with_message + hardcoded
+        // "rate_limit" string) so billing-cycle exhaustion messages caught by
+        // this inline text scan get the same model-scoped persistent cooldown
+        // and outcome classification as the AgentError-based failure path
+        // (issue #3551, gap left by #3530).
+        let summary = runner::fallback::summarize_rate_limit_error(message);
+        let stored_error = format!("{agent} rate limit: {summary}");
+        return UndecidedReview::AgentFailure { err, stored_error };
+    }
+
+    if let Some(err) = agents::patterns::detect_auth_error(scan_tail) {
+        let agents::AgentError::Auth { message } = &err else {
+            unreachable!("detect_auth_error only returns AgentError::Auth")
+        };
+        let stored_error = format!("auth error: {message}");
+        return UndecidedReview::AgentFailure { err, stored_error };
+    }
+
+    // Cut off at the output token limit (opencode step_finish reason=length)
+    if agent_result.is_some_and(|r| r.truncated_by_length) {
+        return UndecidedReview::Truncated;
+    }
+
+    // No envelope and last content is thinking/tool_use: retry without
+    // the format-failure cooldown (issue #3734)
+    if agents::claude::review_session_exited_mid_thought(raw_output) {
+        return UndecidedReview::Incomplete;
+    }
+
+    UndecidedReview::ParseError
 }
