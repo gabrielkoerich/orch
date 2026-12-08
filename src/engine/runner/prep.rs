@@ -20,6 +20,9 @@ use tokio::task_local;
 /// with no attempt and no cooldown
 pub(crate) const PREP_LIMIT: Duration = Duration::from_secs(180);
 
+/// The step that runs `tmux new-session`. A timeout here can leave a session behind
+pub(crate) const SPAWN_STEP: &str = "spawn";
+
 /// A preparation step at least this long is logged at info, so a hang names its step
 const SLOW_STEP: Duration = Duration::from_secs(2);
 
