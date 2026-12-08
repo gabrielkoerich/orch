@@ -38,16 +38,19 @@ pub struct StartedSession {
 }
 
 /// Spawn the agent in tmux. Does not wait for it to finish.
-pub async fn start_session(task_id: &str, invocation: &agent::AgentInvocation) -> StartedSession {
+pub async fn start_session(
+    tmux: TmuxManager,
+    task_id: &str,
+    invocation: &agent::AgentInvocation,
+) -> StartedSession {
     // Use the pre-computed timeout from the invocation (set by task_init.rs, which
     // reads workflow.timeout_seconds and applies per-complexity overrides).
     // Add 120s grace so the shell timeout (in runner.sh) fires before Tokio kills the session.
     let task_timeout = Duration::from_secs(invocation.timeout_seconds + 120);
-    let tmux = TmuxManager::new();
     // Start timing before session setup so elapsed includes spawn/setup time.
     let session_start = Instant::now();
 
-    let spawn_step = super::prep::step("spawn").await;
+    let spawn_step = super::prep::step(super::prep::SPAWN_STEP).await;
     let spawned = agent::spawn_in_tmux(&tmux, invocation).await;
     drop(spawn_step);
 
@@ -139,7 +142,7 @@ pub async fn run_agent_session(
     attempt_dir: &Path,
     orch_home: &Path,
 ) -> (TmuxManager, String, SessionOutput) {
-    let started = start_session(task_id, invocation).await;
+    let started = start_session(TmuxManager::new(), task_id, invocation).await;
     if let Some(output) = started.early {
         return (started.tmux, started.session, output);
     }

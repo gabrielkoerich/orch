@@ -690,6 +690,8 @@ pub struct TaskRunner {
     prep_limit: Duration,
     /// Test seam. Preparation waits at this step until `prep_limit`
     hold_prep: Option<String>,
+    /// The tmux server the agent session starts on, also where a timed out spawn is ended
+    tmux: TmuxManager,
 }
 
 impl Debug for TaskRunner {
@@ -714,6 +716,7 @@ impl TaskRunner {
             store: None,
             prep_limit: prep::PREP_LIMIT,
             hold_prep: None,
+            tmux: TmuxManager::new(),
         }
     }
 
@@ -735,6 +738,14 @@ impl TaskRunner {
     #[must_use]
     pub fn with_prep_hold(mut self, step: impl Into<String>) -> Self {
         self.hold_prep = Some(step.into());
+        self
+    }
+
+    /// Test seam. The tmux server sessions start on
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_tmux(mut self, tmux: TmuxManager) -> Self {
+        self.tmux = tmux;
         self
     }
 
@@ -978,7 +989,7 @@ impl TaskRunner {
             }
         }
 
-        let started = session::start_session(task_id, &init.invocation).await;
+        let started = session::start_session(self.tmux.clone(), task_id, &init.invocation).await;
         Ok(Prepared::Spawned {
             init: Box::new(init),
             started,
@@ -1033,6 +1044,37 @@ impl TaskRunner {
         })
     }
 
+    /// Run `prepare` under `prep_limit`.
+    ///
+    /// The limit covers the spawn, and dropping the future does not undo a `tmux new-session`
+    /// that already ran. Dispatch skips a task with a live session, so a session found after a
+    /// timeout at the spawn step is the one this run started, and nothing would collect it
+    async fn limit_preparation<T>(
+        &self,
+        task_id: &str,
+        prepare: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        let progress = prep::PrepProgress::new("start").with_hold(self.hold_prep.clone());
+        let watch = progress.clone();
+        let timed = timeout(self.prep_limit, prep::scope(progress, prepare)).await;
+        let Err(_elapsed) = timed else {
+            return timed?;
+        };
+        let step = watch.current();
+        if step == prep::SPAWN_STEP {
+            let session = self.tmux.session_name(&self.repo, task_id);
+            tracing::warn!(task_id, %session, "preparation timed out during spawn, ending the session");
+            if let Err(e) = self.tmux.kill_session(&session).await {
+                tracing::error!(task_id, %session, err = %e, "failed to end the session of a timed out spawn");
+            }
+        }
+        Err(PreparationTimedOut {
+            step,
+            attempts: watch.attempts(),
+        }
+        .into())
+    }
+
     /// Run a task through the full execution pipeline.
     ///
     /// Returns `Ok(None)` if the runner guard skipped the task (caller should not
@@ -1052,27 +1094,13 @@ impl TaskRunner {
             "starting task execution"
         );
 
-        let progress = prep::PrepProgress::new("start").with_hold(self.hold_prep.clone());
-        let watch = progress.clone();
-        // Boxed so the preparation future stays off this frame (large_futures)
-        let timed = timeout(
-            self.prep_limit,
-            Box::pin(prep::scope(
-                progress,
-                self.prepare_until_spawn(task_id, agent, model, backend),
-            )),
-        )
-        .await;
-        let prepared = match timed {
-            Err(_elapsed) => {
-                return Err(PreparationTimedOut {
-                    step: watch.current(),
-                    attempts: watch.attempts(),
-                }
-                .into());
-            }
-            Ok(result) => result?,
-        };
+        let prepared = self
+            // Boxed so the preparation future stays off this frame (large_futures)
+            .limit_preparation(
+                task_id,
+                Box::pin(self.prepare_until_spawn(task_id, agent, model, backend)),
+            )
+            .await?;
         let (init, started) = match prepared {
             Prepared::Done(execution) => return Ok(execution),
             Prepared::Spawned { init, started } => (init, started),

@@ -6,6 +6,7 @@ use crate::engine::agents::patterns::safe_tail as safe_utf8_tail;
 use crate::store::{NewTask, TaskStatus, TaskStore};
 use async_trait::async_trait;
 use chrono::Utc;
+use std::future;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use tokio::process::Command;
@@ -1947,4 +1948,72 @@ fn max_reroutes_from_defaults_when_neither_parses() {
 #[test]
 fn max_reroutes_from_keeps_a_configured_zero() {
     assert_eq!(max_reroutes_from(Some("0"), Some("7")), 0);
+}
+
+// ── preparation time limit ───────────────────────────────────────────────
+
+/// A spawn cut off by the time limit after `tmux new-session` ran must not leave the agent
+/// running in the worktree, where nothing collects its run and its pane blocks dispatch
+#[tokio::test]
+async fn a_preparation_timeout_during_spawn_ends_the_session() {
+    let tmux = TmuxManager::isolated();
+    let runner = TaskRunner::new("owner/repo".to_string())
+        .with_prep_limit(Duration::from_millis(200))
+        .with_tmux(tmux.clone());
+    let session = tmux.session_name("owner/repo", "4352");
+
+    let spawn = async {
+        let _step = prep::step(prep::SPAWN_STEP).await;
+        let created = tmux
+            .create_session("owner/repo", "4352", "/tmp", "sleep 30", &[])
+            .await;
+        if created.is_err() || !tmux.session_exists(&session).await {
+            return Ok(false);
+        }
+        future::pending::<anyhow::Result<bool>>().await
+    };
+    let result = runner.limit_preparation("4352", spawn).await;
+
+    match result {
+        Ok(false) => eprintln!("Skipping test: tmux not available"),
+        Ok(true) => panic!("preparation cannot finish"),
+        Err(e) => {
+            let timed_out = e.downcast_ref::<PreparationTimedOut>().unwrap();
+            assert_eq!(timed_out.step, "spawn");
+            assert!(!tmux.session_exists(&session).await);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_preparation_timeout_before_spawn_leaves_sessions_alone() {
+    let tmux = TmuxManager::isolated();
+    let runner = TaskRunner::new("owner/repo".to_string())
+        .with_prep_limit(Duration::from_millis(200))
+        .with_prep_hold("guards")
+        .with_tmux(tmux.clone());
+    let Ok(session) = tmux
+        .create_session("owner/repo", "4353", "/tmp", "sleep 30", &[])
+        .await
+    else {
+        eprintln!("Skipping test: tmux not available");
+        return;
+    };
+    if !tmux.session_exists(&session).await {
+        eprintln!("Skipping test: the tmux session did not start");
+        return;
+    }
+
+    let held = async {
+        let _step = prep::step("guards").await;
+        Ok(())
+    };
+    let err = runner.limit_preparation("4353", held).await.unwrap_err();
+
+    assert_eq!(
+        err.downcast_ref::<PreparationTimedOut>().unwrap().step,
+        "guards"
+    );
+    assert!(tmux.session_exists(&session).await);
+    tmux.kill_session(&session).await.unwrap();
 }
