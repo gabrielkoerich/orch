@@ -1,5 +1,6 @@
 //! Copy-on-write task worktrees cloned from a per-project template by the git-cow crate, see docs/content/docs/cow-worktrees.md
 
+use crate::cli::parse_github_slug;
 use crate::engine::git::worktree;
 use crate::sys::home;
 use std::path::{Path, PathBuf};
@@ -196,6 +197,84 @@ fn remove_hidden(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+enum Owner {
+    Repo(PathBuf),
+    // The worktree entry the template's `.git` names was pruned, so no repository owns it
+    Pruned,
+}
+
+// The template was made from whichever clone of the project orch used then, which may not be the
+// configured checkout. `git worktree remove` only works in the repository that registered it
+fn template_owner(repo: &Path, template: &Path) -> Owner {
+    let dot = template.join(".git");
+    if !dot.is_file() {
+        return Owner::Repo(repo.to_path_buf());
+    }
+    let common = |dir: &Path| {
+        git_cow::git(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .ok()
+        .and_then(|p| fs::canonicalize(p).ok())
+    };
+    let Some(gitdir) = fs::read_to_string(&dot).ok().and_then(|s| {
+        s.trim()
+            .strip_prefix("gitdir:")
+            .map(|g| template.join(g.trim()))
+    }) else {
+        return Owner::Repo(repo.to_path_buf());
+    };
+    if !gitdir.exists() {
+        return Owner::Pruned;
+    }
+    match common(template) {
+        Some(owner) if common(repo).as_ref() != Some(&owner) => Owner::Repo(owner),
+        _ => Owner::Repo(repo.to_path_buf()),
+    }
+}
+
+// Two clones of one repository share their origin, another repository with the same folder name
+// does not
+fn same_repository(a: &Path, b: &Path) -> bool {
+    let origin = |dir: &Path| {
+        let url = git_cow::git(dir, &["remote", "get-url", "origin"]).ok()?;
+        Some(match parse_github_slug(&url) {
+            Some((owner, name)) => format!("{owner}/{name}").to_lowercase(),
+            None => url
+                .trim_end_matches('/')
+                .trim_end_matches(".git")
+                .to_string(),
+        })
+    };
+    matches!((origin(a), origin(b)), (Some(x), Some(y)) if x == y)
+}
+
+// Only a template git-cow made has its lock beside it, anything else is left alone as git-cow does
+fn remove_pruned_template(template: &Path) -> io::Result<()> {
+    let name = template.file_name().unwrap_or_default().to_string_lossy();
+    let beside = |ext: &str| template.with_file_name(format!(".{name}.{ext}"));
+    if !beside("lock").exists() {
+        return Err(io::Error::other(format!(
+            "{} names a pruned worktree and git-cow did not make it",
+            template.display()
+        )));
+    }
+    fs::remove_dir_all(template)?;
+    for dir in ["warm", "trash"] {
+        if beside(dir).is_dir() {
+            fs::remove_dir_all(beside(dir))?;
+        }
+    }
+    for ext in ["warmed", "lock"] {
+        match fs::remove_file(beside(ext)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 // A project with a checkout keeps no template, so one left by an older orch is removed. Runs at
 // startup, before any task can clone, and does nothing once the template is gone
 pub async fn remove_checkout_template(repo_root: &Path, project: &str) {
@@ -217,16 +296,22 @@ async fn remove_own_template(repo_root: &Path, project: &str, bare_too: bool) {
     if fs::symlink_metadata(&template).is_err() {
         return;
     }
-    if worktree::belongs_to_other_repo(&template, repo_root).await {
-        tracing::debug!(template = %template.display(), repo = %repo_root.display(), "template of another repository, leaving it");
-        return;
-    }
+    let other = worktree::belongs_to_other_repo(&template, repo_root).await;
+    let theirs = worktree::worktree_common_dir(&template).await;
     let repo = repo_root.to_path_buf();
     let res = task::spawn_blocking(move || {
         if !bare_too && is_bare(&repo) {
             return Ok(None);
         }
-        git_cow::remove_template(&repo, &template).map(|()| Some(template))
+        if other && theirs.is_some_and(|t| t.exists() && !same_repository(&repo, &t)) {
+            tracing::debug!(template = %template.display(), repo = %repo.display(), "template of another repository, leaving it");
+            return Ok(None);
+        }
+        match template_owner(&repo, &template) {
+            Owner::Repo(owner) => git_cow::remove_template(&owner, &template)?,
+            Owner::Pruned => remove_pruned_template(&template)?,
+        }
+        io::Result::Ok(Some(template))
     })
     .await;
     match res {
@@ -605,6 +690,78 @@ mod tests {
         }
         // SAFETY: nextest runs each test in its own process, so no other test touches the environment
         unsafe { env::remove_var("ORCH_HOME") };
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(orch_home)]
+    async fn startup_removes_a_checkout_template_registered_in_another_clone() {
+        let (remote, project, home) = repo_with_origin();
+        let other = home.path().join("other");
+        sh(
+            home.path(),
+            &["clone", remote.path().to_str().unwrap(), "other"],
+        );
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::set_var("ORCH_HOME", home.path()) };
+        let templates = home.path().join("state/templates");
+        fs::create_dir_all(&templates).unwrap();
+        let wt = home.path().join("worktrees/p/old");
+        fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        if git_cow::can_clone(&templates, wt.parent().unwrap()) {
+            // The template an older orch made from a second clone of the project
+            let p = templates.join("p");
+            git_cow::add(&other, &p, "origin/main", &wt, Some("old"), None).unwrap();
+            assert!(git_out(&other, &["worktree", "list"]).contains("templates"));
+
+            remove_checkout_template(project.path(), "p").await;
+            assert!(!p.exists());
+            assert!(
+                !git_out(&other, &["worktree", "list"]).contains("templates"),
+                "the other clone's worktree entry must go too"
+            );
+            assert!(wt.join("a.txt").exists());
+        }
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::remove_var("ORCH_HOME") };
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(orch_home)]
+    async fn startup_removes_a_checkout_template_whose_worktree_entry_was_pruned() {
+        let (remote, project, home) = repo_with_origin();
+        let other = home.path().join("other");
+        sh(
+            home.path(),
+            &["clone", remote.path().to_str().unwrap(), "other"],
+        );
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::set_var("ORCH_HOME", home.path()) };
+        let templates = home.path().join("state/templates");
+        fs::create_dir_all(&templates).unwrap();
+        let wt = home.path().join("worktrees/p/old");
+        fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        if git_cow::can_clone(&templates, wt.parent().unwrap()) {
+            let p = templates.join("p");
+            git_cow::add(&other, &p, "origin/main", &wt, Some("old"), None).unwrap();
+            fs::remove_dir_all(other.join(".git/worktrees/p")).unwrap();
+
+            remove_checkout_template(project.path(), "p").await;
+            assert!(!p.exists());
+            assert!(!templates.join(".p.lock").exists());
+        }
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::remove_var("ORCH_HOME") };
+    }
+
+    #[test]
+    fn a_pruned_template_git_cow_did_not_make_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("p");
+        fs::create_dir_all(&t).unwrap();
+        fs::write(t.join(".git"), "gitdir: /nonexistent/.git/worktrees/p\n").unwrap();
+        assert!(matches!(template_owner(dir.path(), &t), Owner::Pruned));
+        assert!(remove_pruned_template(&t).is_err());
+        assert!(t.join(".git").exists());
     }
 
     #[tokio::test]
