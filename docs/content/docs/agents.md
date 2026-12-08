@@ -171,7 +171,7 @@ On Linux the sandbox needs `bwrap` and unprivileged user namespaces, and the blo
 
 Orch creates worktrees before launching agents. Agents do NOT create worktrees themselves.
 
-**Path:** `~/.orch/worktrees/<project>/<branch>/` — worktrees are always placed under `~/.orch/worktrees` with a project/branch layout. Worktrees live in orch home directory (`ORCH_HOME`, default `~/.orch`) and are safe to remove by the cleanup process once branches are merged.
+**Path:** `~/.orch/worktrees/<owner>.<repo>/<branch>/` — worktrees are always placed under `~/.orch/worktrees` with a project/branch layout, keyed by the repo slug. Worktrees live in orch home directory (`ORCH_HOME`, default `~/.orch`) and are safe to remove by the cleanup process once branches are merged.
 
 **Steps:**
 1. `gh issue develop <issue> --base main --name <branch>` — registers branch with GitHub

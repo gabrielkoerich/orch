@@ -1,5 +1,6 @@
 //! Copy-on-write task worktrees cloned from a per-project template by the git-cow crate, see docs/content/docs/cow-worktrees.md
 
+use crate::engine::git::worktree;
 use crate::sys::home;
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
@@ -198,12 +199,31 @@ fn remove_hidden(dir: &Path) -> io::Result<()> {
 // A project with a checkout keeps no template, so one left by an older orch is removed. Runs at
 // startup, before any task can clone, and does nothing once the template is gone
 pub async fn remove_checkout_template(repo_root: &Path, project: &str) {
-    let repo = repo_root.to_path_buf();
+    remove_own_template(repo_root, project, false).await;
+}
+
+// Older orch versions keyed templates by the project folder name, which projects with the same
+// folder name share. This project's template there is removed, a bare clone makes a new one
+pub async fn remove_legacy_template(repo_root: &Path, legacy: &str, project: &str) {
+    if legacy != project {
+        remove_own_template(repo_root, legacy, true).await;
+    }
+}
+
+async fn remove_own_template(repo_root: &Path, project: &str, bare_too: bool) {
     let Ok(template) = template_dir(project) else {
         return;
     };
+    if fs::symlink_metadata(&template).is_err() {
+        return;
+    }
+    if worktree::belongs_to_other_repo(&template, repo_root).await {
+        tracing::debug!(template = %template.display(), repo = %repo_root.display(), "template of another repository, leaving it");
+        return;
+    }
+    let repo = repo_root.to_path_buf();
     let res = task::spawn_blocking(move || {
-        if is_bare(&repo) || fs::symlink_metadata(&template).is_err() {
+        if !bare_too && is_bare(&repo) {
             return Ok(None);
         }
         git_cow::remove_template(&repo, &template).map(|()| Some(template))
@@ -211,11 +231,11 @@ pub async fn remove_checkout_template(repo_root: &Path, project: &str) {
     .await;
     match res {
         Ok(Ok(Some(path))) => {
-            tracing::info!(template = %path.display(), "removed the template of a project with a checkout");
+            tracing::info!(template = %path.display(), "removed a template orch no longer uses");
         }
         Ok(Ok(None)) => {}
         Ok(Err(e)) => {
-            tracing::warn!(error = %e, "could not remove the template of a project with a checkout");
+            tracing::warn!(error = %e, "could not remove a template orch no longer uses");
         }
         Err(e) => tracing::warn!(error = %e, "template removal task failed"),
     }
@@ -542,6 +562,46 @@ mod tests {
             // A second start finds nothing to remove, and task worktrees stay
             remove_checkout_template(project.path(), "p").await;
             assert!(wt_p.join("a.txt").exists());
+        }
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::remove_var("ORCH_HOME") };
+    }
+
+    /// Two projects with the same folder name share the legacy template path. The startup of one
+    /// never removes the template of the other, and removes its own (#4349)
+    #[tokio::test]
+    #[serial_test::serial(orch_home)]
+    async fn startup_removes_no_template_of_a_project_with_the_same_folder_name() {
+        let (_remote_a, project_a, home) = repo_with_origin();
+        let (remote_b, _project_b, _home_b) = repo_with_origin();
+        let bare_b = home.path().join("bare.git");
+        sh(
+            home.path(),
+            &[
+                "clone",
+                "--bare",
+                remote_b.path().to_str().unwrap(),
+                "bare.git",
+            ],
+        );
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        unsafe { env::set_var("ORCH_HOME", home.path()) };
+        let templates = home.path().join("state/templates");
+        fs::create_dir_all(&templates).unwrap();
+        let wt_b = home.path().join("worktrees/app/old-b");
+        fs::create_dir_all(wt_b.parent().unwrap()).unwrap();
+        if git_cow::can_clone(&templates, wt_b.parent().unwrap()) {
+            let shared = templates.join("app");
+            git_cow::add(&bare_b, &shared, "main", &wt_b, Some("old-b"), None).unwrap();
+
+            remove_checkout_template(project_a.path(), "app").await;
+            remove_legacy_template(project_a.path(), "app", "owner-a.app").await;
+            assert!(shared.join("a.txt").exists(), "B's template stays");
+            assert!(git_out(&bare_b, &["worktree", "list"]).contains("templates"));
+
+            remove_legacy_template(&bare_b, "app", "owner-b.app").await;
+            assert!(!shared.exists(), "B's own legacy template goes");
+            assert!(wt_b.join("a.txt").exists(), "B's task worktree stays");
         }
         // SAFETY: nextest runs each test in its own process, so no other test touches the environment
         unsafe { env::remove_var("ORCH_HOME") };

@@ -396,12 +396,8 @@ pub(crate) async fn cleanup_done_worktrees_with_opts(
     };
 
     if let Some(base) = worktrees_base {
-        let project = repo
-            .rsplit('/')
-            .next()
-            .unwrap_or(repo)
-            .trim_end_matches(".git");
-        let repo_worktrees = base.join(project);
+        let (own, legacy) = repo_worktree_folders(repo, &base);
+        let own_root = resolve_repo_root(repo).await.ok().map(PathBuf::from);
 
         // Build set of all known worktree paths for this repo (all statuses).
         let mut combined: HashSet<String> = HashSet::new();
@@ -415,48 +411,17 @@ pub(crate) async fn cleanup_done_worktrees_with_opts(
 
         // Also include active worktrees (in case task is in-memory but has a dir).
         if let Ok(project_dir) = resolve_project_dir_for_repo(repo)
-            && let Ok(active_wts) = worktree::list_project_worktrees(&project_dir).await
+            && let Ok(active_wts) = worktree::list_project_worktrees(repo, &project_dir).await
         {
             for wt in active_wts {
                 combined.insert(wt.to_string_lossy().to_string());
             }
         }
 
-        // Scan all branch directories and remove orphaned ones.
-        if let Ok(mut entries) = fs::read_dir(&repo_worktrees).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let Ok(entry_meta) = entry.metadata().await else {
-                    continue;
-                };
-                if !entry_meta.is_dir() {
-                    continue;
-                }
-                let wt_path = entry.path().to_string_lossy().to_string();
-                if combined.contains(&wt_path) {
-                    continue;
-                }
-                tracing::info!(worktree = %wt_path, "found orphaned worktree — attempting cleanup");
-                match resolve_repo_root_for_orphaned_worktree(&entry.path()).await {
-                    Ok(repo_root) => {
-                        let removed = remove_worktree_and_branch(
-                            "orphan-scan",
-                            &entry.path(),
-                            None,
-                            Path::new(&repo_root),
-                            false,
-                        )
-                        .await;
-                        if removed {
-                            tracing::info!(worktree = %wt_path, "orphaned worktree removed");
-                        } else {
-                            tracing::warn!(worktree = %wt_path, "orphaned worktree could not be removed");
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(worktree = %wt_path, err = %e, "could not resolve repo root for orphaned worktree");
-                    }
-                }
-            }
+        // Without this repo's root, nothing tells its worktrees from another project's there
+        let folders = [Some(own), legacy.filter(|_| own_root.is_some())];
+        for repo_worktrees in folders.into_iter().flatten() {
+            remove_orphans_in(&repo_worktrees, &combined, own_root.as_deref()).await;
         }
     }
 
@@ -596,6 +561,90 @@ async fn cleanup_task_worktree_impl(
     Ok(())
 }
 
+/// Remove the worktree folders under `dir` no task holds. A folder that points at a repository
+/// other than `own_root` belongs to another project with the same folder name and stays
+async fn remove_orphans_in(dir: &Path, known: &HashSet<String>, own_root: Option<&Path>) {
+    let Ok(mut entries) = fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let Ok(entry_meta) = entry.metadata().await else {
+            continue;
+        };
+        if !entry_meta.is_dir() {
+            continue;
+        }
+        let wt_path = entry.path().to_string_lossy().to_string();
+        if known.contains(&wt_path) {
+            continue;
+        }
+        if let Some(root) = own_root
+            && worktree::belongs_to_other_repo(&entry.path(), root).await
+        {
+            tracing::debug!(worktree = %wt_path, "worktree of another repository, leaving it");
+            continue;
+        }
+        tracing::info!(worktree = %wt_path, "found orphaned worktree — attempting cleanup");
+        match resolve_repo_root_for_orphaned_worktree(&entry.path()).await {
+            Ok(repo_root) => {
+                let removed = remove_worktree_and_branch(
+                    "orphan-scan",
+                    &entry.path(),
+                    None,
+                    Path::new(&repo_root),
+                    false,
+                )
+                .await;
+                if removed {
+                    tracing::info!(worktree = %wt_path, "orphaned worktree removed");
+                } else {
+                    tracing::warn!(worktree = %wt_path, "orphaned worktree could not be removed");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(worktree = %wt_path, err = %e, "could not resolve repo root for orphaned worktree");
+            }
+        }
+    }
+}
+
+/// The folders a repo's worktrees live in: its own `<owner>.<repo>` folder, and the folder older
+/// orch versions keyed by the project folder name, which other projects may share (#4349)
+fn repo_worktree_folders(repo: &str, base: &Path) -> (PathBuf, Option<PathBuf>) {
+    let project_dir = resolve_project_dir_for_repo(repo).ok();
+    let fallback = PathBuf::from(repo.rsplit('/').next().unwrap_or(repo));
+    let dir = project_dir.as_deref().unwrap_or(&fallback);
+    let own = base.join(worktree::project_key(repo, dir));
+    let legacy = base.join(worktree::project_name(dir));
+    let legacy = (legacy != own).then_some(legacy);
+    (own, legacy)
+}
+
+/// A task's worktree found by its branch name, in the repo's own folder, then in the legacy folder
+/// when the worktree there is this repository's
+async fn branch_worktree_candidate(
+    task_id: &str,
+    repo: &str,
+    base: &Path,
+    branch: &str,
+) -> Option<PathBuf> {
+    let (own, legacy) = repo_worktree_folders(repo, base);
+    let candidate = own.join(branch);
+    if fs::try_exists(&candidate).await.unwrap_or(false) {
+        return Some(candidate);
+    }
+    let candidate = legacy?.join(branch);
+    if !fs::try_exists(&candidate).await.unwrap_or(false) {
+        return None;
+    }
+    let root = resolve_repo_root(repo).await.ok()?;
+    if worktree::belongs_to_other_repo(&candidate, Path::new(&root)).await {
+        tracing::debug!(task_id, worktree = %candidate.display(), "worktree of another repository, leaving it");
+        return None;
+    }
+    Some(candidate)
+}
+
 /// Cleanup a single task's worktree and branches with explicit janitor options.
 ///
 /// Returns `Ok(true)` when cleanup was actually performed and the task was
@@ -657,51 +706,15 @@ async fn cleanup_task_worktree_with_opts_impl(
             }
         } {
             Some(wt.clone())
-        } else {
+        } else if let Some(ref b) = branch {
             // The recorded worktree path doesn't exist — try reconstructing from branch.
-            if let Some(ref b) = branch {
-                let project = repo
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(repo)
-                    .trim_end_matches(".git");
-                let candidate = worktrees_base.join(project).join(b);
-                if match fs::try_exists(&candidate).await {
-                    Ok(true) => true,
-                    Ok(false) => false,
-                    Err(e) => {
-                        tracing::warn!(task_id, err = %e, "try_exists failed — assuming candidate does not exist");
-                        false
-                    }
-                } {
-                    Some(candidate)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-    } else if let Some(ref b) = branch {
-        // No worktree path in store — try branch-based path.
-        let project = repo
-            .rsplit('/')
-            .next()
-            .unwrap_or(repo)
-            .trim_end_matches(".git");
-        let candidate = worktrees_base.join(project).join(b);
-        if match fs::try_exists(&candidate).await {
-            Ok(true) => true,
-            Ok(false) => false,
-            Err(e) => {
-                tracing::warn!(task_id, err = %e, "try_exists failed — assuming candidate does not exist");
-                false
-            }
-        } {
-            Some(candidate)
+            branch_worktree_candidate(task_id, repo, &worktrees_base, b).await
         } else {
             None
         }
+    } else if let Some(ref b) = branch {
+        // No worktree path in store — try branch-based path.
+        branch_worktree_candidate(task_id, repo, &worktrees_base, b).await
     } else {
         None
     };
@@ -836,7 +849,7 @@ async fn cleanup_task_worktree_with_opts_impl(
             if merged {
                 cow::warm_from_merged(
                     Path::new(&repo_root),
-                    &worktree::project_name(Path::new(&repo_root)),
+                    &worktree::project_key(repo, Path::new(&repo_root)),
                     &wt,
                 )
                 .await;
@@ -1186,6 +1199,11 @@ pub(crate) async fn remove_worktree_and_branch_for(
     keep_remote_branch: bool,
     pr_merged: bool,
 ) -> bool {
+    // Checked before the rescue, which would commit in another project's worktree (#4349)
+    if worktree::belongs_to_other_repo(wt, repo_root).await {
+        tracing::debug!(task_id, path = %wt.display(), repo_root = %repo_root.display(), "worktree of another repository, leaving it");
+        return false;
+    }
     if !pr_merged
         && let Some(br) = branch.filter(|b| !b.is_empty())
         && rescue_unpushed_work(task_id, Some(wt), br, repo_root).await == Rescue::Failed
@@ -1204,6 +1222,10 @@ async fn remove_worktree_and_branch_unchecked(
     repo_root: &Path,
     keep_remote_branch: bool,
 ) -> bool {
+    if worktree::belongs_to_other_repo(wt, repo_root).await {
+        tracing::debug!(task_id, path = %wt.display(), repo_root = %repo_root.display(), "worktree of another repository, leaving it");
+        return false;
+    }
     let repo_root_str = repo_root.to_string_lossy();
 
     // Remove worktree FIRST, then delete the branch.
@@ -1363,7 +1385,11 @@ async fn remove_worktree_in_place(task_id: &str, wt: &Path, repo_root: &Path) {
             // this as an already-gone worktree: physically remove the directory
             // and prune stale git metadata. Downgrade to debug — this is an
             // expected idempotency case, not a real error.
-            if stderr.contains("is not a working tree") {
+            if stderr.contains("is not a working tree")
+                && worktree::belongs_to_other_repo(wt, repo_root).await
+            {
+                tracing::warn!(task_id, path = %wt.display(), "not a worktree of this repository but of another one, keeping it");
+            } else if stderr.contains("is not a working tree") {
                 tracing::debug!(
                     task_id,
                     path = %wt.display(),
@@ -1656,11 +1682,13 @@ pub(crate) async fn resolve_repo_root_for_orphaned_worktree(wt: &Path) -> anyhow
             }
         }
 
-        // Try bare clone at ~/.orch/projects/<owner>/<project>.git
-        let parts: Vec<&str> = project_name.split('/').collect();
-        let bare = if parts.len() == 2 {
+        // Try bare clone at ~/.orch/projects/<owner>/<project>.git, from an `<owner>.<repo>` key
+        let bare = if let Some((owner, name)) = project_name.split_once('.')
+            && !owner.is_empty()
+            && !name.is_empty()
+        {
             home::projects_dir()
-                .map(|d| d.join(parts[0]).join(format!("{}.git", parts[1])))
+                .map(|d| d.join(owner).join(format!("{name}.git")))
                 .unwrap_or_default()
         } else {
             return Err(anyhow::anyhow!(
