@@ -1,16 +1,20 @@
 //! Finds the other orch nodes on the tailnet from `tailscale status --json`
 
 use std::collections::HashMap;
+use std::fmt;
 use std::iter;
 use std::time::Duration;
 
 use serde::Deserialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tokio::time;
 
 use super::NodeId;
 use crate::sys::cmd::CommandErrorContext;
+
+const FAILURE_DETAIL_MAX_BYTES: usize = 300;
 
 #[derive(Deserialize)]
 struct Status {
@@ -114,10 +118,43 @@ pub async fn status() -> anyhow::Result<Tailnet> {
     .await??;
     anyhow::ensure!(
         out.status.success(),
-        "tailscale status failed: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
+        "{}",
+        failure_message(&out.status, &out.stdout, &out.stderr)
     );
     parse(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The macOS CLI writes its failure to stdout, so an empty stderr falls back to stdout
+fn failure_message(status: &dyn fmt::Display, stdout: &[u8], stderr: &[u8]) -> String {
+    let stdout = String::from_utf8_lossy(stdout);
+    let stdout = stdout.trim();
+    let stderr = String::from_utf8_lossy(stderr);
+    let stderr = stderr.trim();
+    let backend = serde_json::from_str::<Value>(stdout)
+        .ok()
+        .and_then(|v| v.get("BackendState")?.as_str().map(str::to_owned))
+        .filter(|state| !state.is_empty());
+    let mut msg = match backend {
+        Some(state) => format!("tailscale status failed ({status}), backend state {state}"),
+        None => format!("tailscale status failed ({status})"),
+    };
+    let detail = if stderr.is_empty() { stdout } else { stderr };
+    if !detail.is_empty() {
+        msg.push_str(": ");
+        msg.push_str(capped(detail, FAILURE_DETAIL_MAX_BYTES));
+    }
+    msg
+}
+
+fn capped(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let end = (0..=max)
+        .rev()
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(0);
+    &text[..end]
 }
 
 /// A stable id from the node name, so a reinstall of orch keeps its Raft id
@@ -181,6 +218,43 @@ mod tests {
             node_id("m4"),
             u64::from_be_bytes(Sha256::digest(b"m4")[..8].try_into().unwrap())
         );
+    }
+
+    #[test]
+    fn failure_message_uses_stdout_when_stderr_is_empty() {
+        let msg = failure_message(
+            &"exit status: 1",
+            b"The Tailscale CLI failed to start: Failed to load preferences.\n",
+            b"",
+        );
+        assert_eq!(
+            msg,
+            "tailscale status failed (exit status: 1): The Tailscale CLI failed to start: Failed to load preferences."
+        );
+    }
+
+    #[test]
+    fn failure_message_names_the_backend_state_from_json() {
+        let msg = failure_message(&"exit status: 1", br#"{"BackendState": "NeedsLogin"}"#, b"");
+        assert!(
+            msg.starts_with("tailscale status failed (exit status: 1), backend state NeedsLogin: "),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn failure_message_prefers_stderr_and_caps_long_output() {
+        let msg = failure_message(&"exit status: 2", b"ignored", b"daemon not running");
+        assert_eq!(
+            msg,
+            "tailscale status failed (exit status: 2): daemon not running"
+        );
+        let long = "é".repeat(400);
+        let msg = failure_message(&"exit status: 1", long.as_bytes(), b"");
+        let detail = msg
+            .strip_prefix("tailscale status failed (exit status: 1): ")
+            .unwrap();
+        assert_eq!(detail.len(), FAILURE_DETAIL_MAX_BYTES);
     }
 
     #[test]
