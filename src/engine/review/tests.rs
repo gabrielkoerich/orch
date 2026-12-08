@@ -1407,6 +1407,196 @@ async fn parse_review_output_does_not_treat_task_done_synthesis_as_approval() {
     }
 }
 
+async fn start_review_run(store: &TaskStore, agent: &str, model: &str, key: &str) -> (i64, i64) {
+    let id = store
+        .create_internal("owner/repo", "Review", "", "test", key, None)
+        .await
+        .unwrap();
+    let run_id = store
+        .start_run(&StartRun {
+            task_id: id,
+            attempt: 1,
+            run_type: "review",
+            agent,
+            model,
+            command: "",
+            prompt: "",
+        })
+        .await
+        .unwrap();
+    (id, run_id)
+}
+
+async fn review_run_outcome(store: &TaskStore, task_id: i64, run_id: i64) -> (String, String) {
+    let run = store
+        .get_runs(task_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == run_id)
+        .expect("review run must exist");
+    (run.outcome, run.error)
+}
+
+/// Plain output with no result envelope that ends in a rate limit error is a rate limit failure
+#[serial_test::serial(cooldown_state)]
+#[tokio::test]
+async fn parse_review_output_rate_limit_at_tail_is_rate_limit_failure() {
+    cooldown::reset_global_state().await;
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let work_dir = TempDir::new().unwrap();
+    let agent = "claude";
+    let model = "sonnet-4353-rate-limit";
+    let ctx = test_review_context(agent, model, work_dir.path());
+    let (task_id, run_id) = start_review_run(&store, agent, model, "4353-rate").await;
+    write_review_output(
+        work_dir.path(),
+        "Reviewing the diff\nError: rate limit exceeded, please try again later",
+        1,
+    );
+
+    let task = test_review_task("4353-rate");
+    let phase = parse_review_output(
+        &task,
+        "owner/repo",
+        &ctx,
+        ReviewRun {
+            run_id: Some(run_id),
+        },
+        &store,
+    )
+    .await;
+
+    let ReviewPhase::EarlyReturn(ReviewDecision::Failed(reason)) = phase else {
+        panic!("expected Failed(rate limit)");
+    };
+    assert!(
+        reason.starts_with(&format!("{agent} rate limit:")),
+        "got {reason}"
+    );
+    let (outcome, error) = review_run_outcome(&store, task_id, run_id).await;
+    assert_eq!(outcome, "rate_limit");
+    assert_eq!(error, reason);
+}
+
+/// Plain output with no result envelope that ends in an auth error is an auth failure
+#[serial_test::serial(cooldown_state)]
+#[tokio::test]
+async fn parse_review_output_auth_error_at_tail_is_auth_failure() {
+    cooldown::reset_global_state().await;
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let work_dir = TempDir::new().unwrap();
+    let agent = "claude";
+    let model = "sonnet-4353-auth";
+    let ctx = test_review_context(agent, model, work_dir.path());
+    let (task_id, run_id) = start_review_run(&store, agent, model, "4353-auth").await;
+    let output = "Reviewing the diff\nError: invalid api key provided";
+    assert!(agents::patterns::detect_auth_error(output).is_some());
+    write_review_output(work_dir.path(), output, 1);
+
+    let task = test_review_task("4353-auth");
+    let phase = parse_review_output(
+        &task,
+        "owner/repo",
+        &ctx,
+        ReviewRun {
+            run_id: Some(run_id),
+        },
+        &store,
+    )
+    .await;
+
+    let ReviewPhase::EarlyReturn(ReviewDecision::Failed(reason)) = phase else {
+        panic!("expected Failed(auth error)");
+    };
+    assert!(reason.starts_with("auth error:"), "got {reason}");
+    let (outcome, error) = review_run_outcome(&store, task_id, run_id).await;
+    assert_eq!(outcome, "auth_error");
+    assert_eq!(error, reason);
+}
+
+/// A completed NDJSON session whose text holds a bare 429 is a parse error, not a rate limit
+#[serial_test::serial(cooldown_state)]
+#[tokio::test]
+async fn parse_review_output_completed_session_with_bare_429_is_parse_error() {
+    cooldown::reset_global_state().await;
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let work_dir = TempDir::new().unwrap();
+    let agent = "claude";
+    let model = "sonnet-4353-429";
+    let ctx = test_review_context(agent, model, work_dir.path());
+    let text = "Looked at the change. Usage was 429";
+    assert!(agents::patterns::detect_rate_limit(text).is_some());
+    let ndjson = format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","result":"{text}"}}"#
+    );
+    write_review_output(work_dir.path(), &ndjson, 0);
+
+    let task = test_review_task("4353-429");
+    let phase = parse_review_output(
+        &task,
+        "owner/repo",
+        &ctx,
+        ReviewRun { run_id: None },
+        &store,
+    )
+    .await;
+
+    let ReviewPhase::EarlyReturn(ReviewDecision::Failed(reason)) = phase else {
+        panic!("expected Failed(parse error)");
+    };
+    assert!(reason.starts_with("parse error:"), "got {reason}");
+}
+
+/// Opencode output cut off at the token limit is truncated and gets the short model cooldown
+#[serial_test::serial(cooldown_state)]
+#[tokio::test]
+async fn parse_review_output_length_cut_off_is_truncated_with_short_cooldown() {
+    cooldown::reset_global_state().await;
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let work_dir = TempDir::new().unwrap();
+    let agent = "opencode";
+    let model = "provider/model-4353-length";
+    let ctx = test_review_context(agent, model, work_dir.path());
+    let (task_id, run_id) = start_review_run(&store, agent, model, "4353-length").await;
+    let ndjson = concat!(
+        r#"{"type":"step_start","timestamp":1000,"part":{"type":"step-start"}}"#,
+        "\n",
+        r#"{"type":"text","timestamp":1001,"part":{"type":"text","text":"{\"decision\":"}}"#,
+        "\n",
+        r#"{"type":"step_finish","timestamp":1002,"part":{"type":"step-finish","reason":"length","tokens":{"input":5485,"output":759,"reasoning":31241}}}"#,
+    );
+    write_review_output(work_dir.path(), ndjson, 0);
+
+    let task = test_review_task("4353-length");
+    let phase = parse_review_output(
+        &task,
+        "owner/repo",
+        &ctx,
+        ReviewRun {
+            run_id: Some(run_id),
+        },
+        &store,
+    )
+    .await;
+
+    let ReviewPhase::EarlyReturn(ReviewDecision::Failed(reason)) = phase else {
+        panic!("expected Failed(truncated)");
+    };
+    assert!(reason.starts_with("truncated:"), "got {reason}");
+    let (outcome, error) = review_run_outcome(&store, task_id, run_id).await;
+    assert_eq!(outcome, "truncated");
+    assert_eq!(error, reason);
+    let now = chrono::Utc::now().timestamp();
+    let remaining = cooldown::cooldown_until(&format!("{agent}:{model}"))
+        .expect("a truncated review must apply a model cooldown")
+        .saturating_sub(now);
+    assert!(
+        remaining <= cooldown::TRANSIENT_MODEL_BACKOFF_BASE_SECS,
+        "a truncated review must apply the 5 minute cooldown, got {remaining}s"
+    );
+}
+
 /// Regression test for issue #3478: a successful review run must reset
 /// `failure_count:{agent}:{model}`, mirroring the runner's task-agent
 /// success path, for generic/transient failures (not the persistent-model
