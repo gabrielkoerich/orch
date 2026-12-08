@@ -564,31 +564,17 @@ pub async fn tick(
         }
 
         // Check if schedule matches
-        let is_due = match &state.last_run {
-            Some(last) => match crate_cron::check(&job.schedule, Some(last)) {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::error!(
-                        job_id = job.id,
-                        schedule = job.schedule,
-                        ?e,
-                        "invalid cron expression, skipping"
-                    );
-                    continue;
-                }
-            },
-            None => match crate_cron::check(&job.schedule, None) {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::error!(
-                        job_id = job.id,
-                        schedule = job.schedule,
-                        ?e,
-                        "invalid cron expression, skipping"
-                    );
-                    continue;
-                }
-            },
+        let is_due = match crate_cron::check(&job.schedule, state.last_run.as_deref()) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!(
+                    job_id = job.id,
+                    schedule = job.schedule,
+                    ?e,
+                    "invalid cron expression, skipping"
+                );
+                continue;
+            }
         };
 
         if !is_due {
