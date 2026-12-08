@@ -16,8 +16,9 @@ use crate::sys::cmd::CommandErrorContext;
 use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
-use std::process::Output;
-use std::time::Duration;
+use std::process::{self, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use pr::create_pr_if_needed;
 pub(crate) use pr::{
@@ -31,6 +32,7 @@ pub use push::{
     is_large_file_error, is_missing_remote_ref_error, is_transient_network_error, large_file_lines,
     push_branch,
 };
+use tokio::fs;
 use tokio::process::Command;
 use tokio::time;
 
@@ -97,6 +99,11 @@ pub(crate) enum RebaseOutcome {
     Skipped(String),
 }
 
+/// Subject of the commit that carries a dirty tree through a rebase left for the agent
+pub(crate) const WIP_BEFORE_REBASE: &str = "wip: uncommitted changes saved before rebase";
+
+static STASH_NONCE: AtomicU64 = AtomicU64::new(0);
+
 /// Stash uncommitted changes, rebase onto `target_ref`, then restore the stash.
 ///
 /// This is the single canonical implementation of the stash → rebase → restore
@@ -105,95 +112,38 @@ pub(crate) enum RebaseOutcome {
 ///
 /// # Concurrency safety
 /// Git stashes are repo-global; multiple worktrees share the same stash stack.
-/// This function captures the stash OID immediately after pushing and applies by
-/// that exact ref — never via `stash pop` — to avoid restoring a stash that
-/// belongs to a different concurrently-running worktree.
+/// The stash is pushed with a message unique to this call and found by that
+/// message, then applied and dropped by its OID, never via `stash pop`.
 ///
 /// # Stash failure handling
-/// If the stash push fails, or the OID cannot be captured after a successful push,
-/// the rebase is **skipped** and [`RebaseOutcome::Skipped`] is returned.  This
-/// preserves the dirty working tree intact rather than risking data loss.
+/// If the stash push fails, or its OID cannot be found, the rebase is skipped
+/// and [`RebaseOutcome::Skipped`] is returned.  When the stash does not apply
+/// after a successful rebase, the worktree goes back to the pre-rebase HEAD,
+/// the stash is applied there and [`RebaseOutcome::Skipped`] is returned.
+///
+/// With `abort_on_failure: false` a dirty tree is committed instead of stashed,
+/// so a conflict on it shows up in the rebase left for the agent.  After a clean
+/// rebase that commit is undone and the changes are uncommitted again.
 pub(crate) async fn stash_rebase_restore(
     dir: &Path,
     target_ref: &str,
     opts: StashRebaseOpts,
 ) -> anyhow::Result<RebaseOutcome> {
-    let stash_ref: Option<String> = if commit::has_changes(dir).await {
-        let stash_out = Command::new("git")
-            .args(["stash", "push", "--include-untracked", "-m", "orch-rebase"])
-            .current_dir(dir)
-            .output_with_context()
-            .await;
-
-        match stash_out {
-            Ok(o) if o.status.success() => {
-                let stdout_preview = String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                tracing::debug!(
-                    dir = %dir.display(),
-                    stdout = %stdout_preview,
-                    "git stash push succeeded before rebase"
-                );
-
-                // Capture the OID of the stash object just created so we can
-                // apply it back by that exact ref, regardless of any stashes
-                // that other worktrees may push between now and then.
-                let ref_out = Command::new("git")
-                    .args(["rev-parse", "refs/stash@{0}"])
-                    .current_dir(dir)
-                    .output_with_context()
-                    .await;
-                let stash_hash = ref_out
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .filter(|s| !s.is_empty());
-
-                if stash_hash.is_none() {
-                    // Stash was created but we can't track its ref.
-                    // Pop immediately to avoid orphaning the changes, then skip.
-                    tracing::warn!(
-                        dir = %dir.display(),
-                        "git stash succeeded but rev-parse failed — popping stash and skipping rebase"
-                    );
-                    let _ = Command::new("git")
-                        .args(["stash", "pop"])
-                        .current_dir(dir)
-                        .output_with_context()
-                        .await;
-                    return Ok(RebaseOutcome::Skipped(
-                        "stash OID capture failed".to_string(),
-                    ));
-                }
-                stash_hash
-            }
-            Ok(o) => {
-                let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                tracing::warn!(
-                    dir = %dir.display(),
-                    code = ?o.status.code(),
-                    stderr = %stderr,
-                    "git stash push failed — skipping rebase to preserve dirty state"
-                );
-                return Ok(RebaseOutcome::Skipped(format!(
-                    "stash push failed: {stderr}"
-                )));
-            }
-            Err(e) => {
-                tracing::warn!(
-                    dir = %dir.display(),
-                    error = %e,
-                    "failed to run git stash push — skipping rebase to preserve dirty state"
-                );
-                return Ok(RebaseOutcome::Skipped(format!("stash push error: {e}")));
-            }
+    let dirty = commit::has_changes(dir).await;
+    let pre_head = rev_parse(dir, "HEAD").await;
+    let mut wip = false;
+    let mut stash_oid = None;
+    if dirty && !opts.abort_on_failure {
+        if let Err(reason) = commit_wip(dir).await {
+            return Ok(RebaseOutcome::Skipped(reason));
         }
-    } else {
-        None
-    };
+        wip = true;
+    } else if dirty {
+        match push_stash(dir).await {
+            Ok(oid) => stash_oid = Some(oid),
+            Err(reason) => return Ok(RebaseOutcome::Skipped(reason)),
+        }
+    }
 
     let output = git()
         .await
@@ -201,123 +151,317 @@ pub(crate) async fn stash_rebase_restore(
         .current_dir(dir)
         .output_with_context()
         .await;
+    let rebased = matches!(&output, Ok(o) if o.status.success());
+    if !rebased && opts.abort_on_failure {
+        abort_rebase(dir).await;
+    }
+
+    if wip && !rebase_in_progress(dir).await {
+        undo_wip_commit(dir).await;
+    }
+
+    let restore = match &stash_oid {
+        Some(oid) => restore_stash(dir, oid, pre_head.as_deref()).await,
+        None => Restore::Applied,
+    };
 
     match output {
         Ok(o) if o.status.success() => {
             tracing::debug!(dir = %dir.display(), target_ref, "rebase succeeded");
-            restore_stash_by_hash(dir, stash_ref.as_deref()).await;
-            Ok(RebaseOutcome::Succeeded)
+            match restore {
+                Restore::Applied => Ok(RebaseOutcome::Succeeded),
+                Restore::OnOldHead => Ok(RebaseOutcome::Skipped(format!(
+                    "uncommitted changes conflict with {target_ref}"
+                ))),
+                Restore::Kept => Ok(RebaseOutcome::Skipped(format!(
+                    "uncommitted changes could not be restored after rebasing on {target_ref}, they are in stash {}",
+                    stash_oid.unwrap_or_default()
+                ))),
+            }
         }
         Ok(o) => {
             let stderr = sanitize_push_error(&String::from_utf8_lossy(&o.stderr));
             tracing::warn!(dir = %dir.display(), target_ref, err = %stderr, "rebase failed");
-            if opts.abort_on_failure {
-                let abort = Command::new("git")
-                    .args(["rebase", "--abort"])
-                    .current_dir(dir)
-                    .output_with_context()
-                    .await;
-                match abort {
-                    Err(e) => {
-                        tracing::warn!(dir = %dir.display(), error = %e, "git rebase --abort failed — worktree may be in inconsistent state");
-                    }
-                    Ok(o) if !o.status.success() => {
-                        let stderr = String::from_utf8_lossy(&o.stderr);
-                        tracing::warn!(dir = %dir.display(), stderr = %stderr, "git rebase --abort returned non-zero — worktree may be in inconsistent state");
-                    }
-                    _ => {}
-                }
-            }
-            restore_stash_by_hash(dir, stash_ref.as_deref()).await;
             Ok(RebaseOutcome::Failed(stderr))
         }
+        Err(e) => Err(e),
+    }
+}
+
+async fn rev_parse(dir: &Path, rev: &str) -> Option<String> {
+    Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", rev])
+        .current_dir(dir)
+        .output_with_context()
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+async fn abort_rebase(dir: &Path) {
+    let abort = Command::new("git")
+        .args(["rebase", "--abort"])
+        .current_dir(dir)
+        .output_with_context()
+        .await;
+    match abort {
         Err(e) => {
-            if opts.abort_on_failure {
-                let abort = Command::new("git")
-                    .args(["rebase", "--abort"])
-                    .current_dir(dir)
-                    .output_with_context()
-                    .await;
-                match abort {
-                    Err(e) => {
-                        tracing::warn!(dir = %dir.display(), error = %e, "git rebase --abort failed — worktree may be in inconsistent state");
-                    }
-                    Ok(o) if !o.status.success() => {
-                        let stderr = String::from_utf8_lossy(&o.stderr);
-                        tracing::warn!(dir = %dir.display(), stderr = %stderr, "git rebase --abort returned non-zero — worktree may be in inconsistent state");
-                    }
-                    _ => {}
-                }
+            tracing::warn!(dir = %dir.display(), error = %e, "git rebase --abort failed — worktree may be in inconsistent state");
+        }
+        Ok(o) if !o.status.success() => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            tracing::warn!(dir = %dir.display(), stderr = %stderr, "git rebase --abort returned non-zero — worktree may be in inconsistent state");
+        }
+        _ => {}
+    }
+}
+
+async fn commit_wip(dir: &Path) -> Result<(), String> {
+    for args in [
+        &["add", "-A"][..],
+        &["commit", "--no-verify", "-m", WIP_BEFORE_REBASE][..],
+    ] {
+        match git()
+            .await
+            .args(args)
+            .current_dir(dir)
+            .output_with_context()
+            .await
+        {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                tracing::warn!(dir = %dir.display(), stderr = %stderr, "could not commit the dirty tree before rebase, skipping rebase");
+                return Err(format!("wip commit failed: {stderr}"));
             }
-            restore_stash_by_hash(dir, stash_ref.as_deref()).await;
-            Err(e)
+            Err(e) => {
+                tracing::warn!(dir = %dir.display(), error = %e, "could not commit the dirty tree before rebase, skipping rebase");
+                return Err(format!("wip commit error: {e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn undo_wip_commit(dir: &Path) {
+    let subject = Command::new("git")
+        .args(["log", "-1", "--format=%s"])
+        .current_dir(dir)
+        .output_with_context()
+        .await
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    // The commit is gone when the new base already held the same change
+    if subject.as_deref() != Some(WIP_BEFORE_REBASE) {
+        return;
+    }
+    let reset = Command::new("git")
+        .args(["reset", "-q", "HEAD~1"])
+        .current_dir(dir)
+        .output_with_context()
+        .await;
+    if !reset.as_ref().is_ok_and(|o| o.status.success()) {
+        tracing::warn!(dir = %dir.display(), "could not undo the wip commit after rebase, the changes stay in it");
+    }
+}
+
+/// Push a stash with a message unique to this call and return its OID
+async fn push_stash(dir: &Path) -> Result<String, String> {
+    let message = format!(
+        "orch-rebase {} {}-{}-{}",
+        get_current_branch(dir).await,
+        process::id(),
+        STASH_NONCE.fetch_add(1, Ordering::Relaxed),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    );
+    let stash_out = Command::new("git")
+        .args(["stash", "push", "--include-untracked", "-m", &message])
+        .current_dir(dir)
+        .output_with_context()
+        .await;
+    match stash_out {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            tracing::warn!(
+                dir = %dir.display(),
+                code = ?o.status.code(),
+                stderr = %stderr,
+                "git stash push failed — skipping rebase to preserve dirty state"
+            );
+            return Err(format!("stash push failed: {stderr}"));
+        }
+        Err(e) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %e,
+                "failed to run git stash push — skipping rebase to preserve dirty state"
+            );
+            return Err(format!("stash push error: {e}"));
+        }
+    }
+
+    let list = Command::new("git")
+        .args(["stash", "list", "--format=%H %gs"])
+        .current_dir(dir)
+        .output_with_context()
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let oid = find_stash_oid_by_message(&list, &message);
+    if oid.is_none() {
+        tracing::error!(
+            dir = %dir.display(),
+            stash_message = %message,
+            "git stash push succeeded but its entry was not found, skipping rebase, recover the changes with git stash list"
+        );
+    }
+    oid.ok_or_else(|| "stash OID capture failed".to_string())
+}
+
+/// Find the OID of the stash whose reflog subject (`On <branch>: <message>`) carries `message`
+pub(crate) fn find_stash_oid_by_message(stash_list: &str, message: &str) -> Option<String> {
+    let suffix = format!(": {message}");
+    stash_list.lines().find_map(|line| {
+        let (oid, subject) = line.split_once(' ')?;
+        (subject == message || subject.ends_with(&suffix)).then(|| oid.to_string())
+    })
+}
+
+enum Restore {
+    /// The stash applied on the current HEAD
+    Applied,
+    /// The stash applied only after a reset to the pre-rebase HEAD
+    OnOldHead,
+    /// The stash could not be applied and stays on the stack
+    Kept,
+}
+
+/// Apply a stash entry by its OID and drop it from the stack.
+///
+/// When the apply fails, the worktree goes back to `pre_head`, where the stash
+/// was made, and the apply runs again.  When that fails too the entry stays on
+/// the stack and its OID is logged at `error`.
+async fn restore_stash(dir: &Path, stash_hash: &str, pre_head: Option<&str>) -> Restore {
+    if apply_stash(dir, stash_hash).await {
+        drop_stash(dir, stash_hash).await;
+        return Restore::Applied;
+    }
+
+    if let Some(pre_head) = pre_head {
+        tracing::warn!(
+            dir = %dir.display(),
+            stash = %stash_hash,
+            pre_head,
+            "stash apply failed after rebase, restoring it on the pre-rebase HEAD"
+        );
+        let reset = Command::new("git")
+            .args(["reset", "-q", "--hard", pre_head])
+            .current_dir(dir)
+            .output_with_context()
+            .await;
+        if reset.is_ok_and(|o| o.status.success()) {
+            remove_stash_untracked(dir, stash_hash).await;
+            if apply_stash(dir, stash_hash).await {
+                drop_stash(dir, stash_hash).await;
+                return Restore::OnOldHead;
+            }
+        }
+    }
+
+    tracing::error!(
+        dir = %dir.display(),
+        stash = %stash_hash,
+        "stash apply failed after rebase, the uncommitted changes are in this stash, recover them with git stash apply"
+    );
+    Restore::Kept
+}
+
+async fn apply_stash(dir: &Path, stash_hash: &str) -> bool {
+    Command::new("git")
+        .args(["stash", "apply", stash_hash])
+        .current_dir(dir)
+        .output_with_context()
+        .await
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Remove the untracked files a failed apply wrote, so the next apply does not refuse to overwrite them
+async fn remove_stash_untracked(dir: &Path, stash_hash: &str) {
+    let untracked = format!("{stash_hash}^3");
+    if rev_parse(dir, &untracked).await.is_none() {
+        return;
+    }
+    let Ok(out) = Command::new("git")
+        .args(["ls-tree", "-r", "-z", "--name-only", &untracked])
+        .current_dir(dir)
+        .output_with_context()
+        .await
+    else {
+        return;
+    };
+    for path in out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let path = dir.join(String::from_utf8_lossy(path).as_ref());
+        if let Err(e) = fs::remove_file(&path).await
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), error = %e, "could not remove a file the failed stash apply wrote");
         }
     }
 }
 
-/// Apply a stash entry by its OID and drop it from the stack on success.
-///
-/// On failure the entry is preserved so it can be recovered manually.
-async fn restore_stash_by_hash(dir: &Path, stash_hash: Option<&str>) {
-    let Some(stash_hash) = stash_hash else {
-        return;
-    };
-
-    let apply = Command::new("git")
-        .args(["stash", "apply", stash_hash])
+async fn drop_stash(dir: &Path, stash_hash: &str) {
+    let list = Command::new("git")
+        .args(["stash", "list", "--format=%H %gd"])
         .current_dir(dir)
         .output_with_context()
         .await;
-    if apply.is_ok_and(|o| o.status.success()) {
-        let list = Command::new("git")
-            .args(["stash", "list", "--format=%H %gd"])
-            .current_dir(dir)
-            .output_with_context()
-            .await;
-        if let Ok(list_out) = list
-            && list_out.status.success()
-        {
-            let list_str = String::from_utf8_lossy(&list_out.stdout);
-            if let Some(stash_ref) = find_stash_ref_by_hash(&list_str, stash_hash) {
-                match Command::new("git")
-                    .args(["stash", "drop", &stash_ref])
-                    .current_dir(dir)
-                    .output_with_context()
-                    .await
-                {
-                    Ok(drop_out) if !drop_out.status.success() => {
-                        let stderr = String::from_utf8_lossy(&drop_out.stderr);
-                        tracing::warn!(
-                            dir = %dir.display(),
-                            stash_ref = %stash_ref,
-                            err = %stderr,
-                            "stash drop failed after apply — entry may remain on stack"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            dir = %dir.display(),
-                            stash_ref = %stash_ref,
-                            error = %e,
-                            "stash drop command failed after apply — entry may remain on stack"
-                        );
-                    }
-                    _ => {}
-                }
-            } else {
-                tracing::warn!(
-                    dir = %dir.display(),
-                    stash = %stash_hash,
-                    "stash applied but could not find ref by hash — stash entry may be orphaned on stack"
-                );
-            }
-        }
-    } else {
+    let Ok(list_out) = list else {
+        return;
+    };
+    if !list_out.status.success() {
+        return;
+    }
+    let list_str = String::from_utf8_lossy(&list_out.stdout);
+    let Some(stash_ref) = find_stash_ref_by_hash(&list_str, stash_hash) else {
         tracing::warn!(
             dir = %dir.display(),
             stash = %stash_hash,
-            "stash apply failed after rebase — stash preserved for manual recovery"
+            "stash applied but could not find ref by hash — stash entry may be orphaned on stack"
         );
+        return;
+    };
+    match Command::new("git")
+        .args(["stash", "drop", &stash_ref])
+        .current_dir(dir)
+        .output_with_context()
+        .await
+    {
+        Ok(drop_out) if !drop_out.status.success() => {
+            let stderr = String::from_utf8_lossy(&drop_out.stderr);
+            tracing::warn!(
+                dir = %dir.display(),
+                stash_ref = %stash_ref,
+                err = %stderr,
+                "stash drop failed after apply — entry may remain on stack"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                stash_ref = %stash_ref,
+                error = %e,
+                "stash drop command failed after apply — entry may remain on stack"
+            );
+        }
+        _ => {}
     }
 }
 

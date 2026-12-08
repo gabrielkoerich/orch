@@ -1662,3 +1662,174 @@ async fn push_branch_pushes_the_task_branch_when_checkout_is_default_develop() {
     assert_eq!(git_sha(&bare, "refs/heads/feature"), feature_sha);
     assert_ne!(git_sha(&bare, "refs/heads/develop"), feature_sha);
 }
+
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// `a` on `feature` with `shared.txt`, and a newer `origin/main` that rewrote that file
+fn feature_behind_conflicting_main(root: &Path) -> (PathBuf, PathBuf) {
+    let (bare, a) = publish_default(root, "main");
+    write_commit(&a, "shared.txt", "base\n", "shared");
+    git_ok(&a, &["push", "origin", "main"]);
+    git_ok(&a, &["checkout", "-b", "feature"]);
+    write_commit(&a, "feature.txt", "feature\n", "feature");
+
+    let other = root.join("other");
+    git_ok(
+        root,
+        &["clone", bare.to_str().unwrap(), other.to_str().unwrap()],
+    );
+    init_identity(&other);
+    write_commit(&other, "shared.txt", "main changed this\n", "main change");
+    git_ok(&other, &["push", "origin", "main"]);
+    git_ok(&a, &["fetch", "origin"]);
+    (bare, a)
+}
+
+#[test]
+fn find_stash_oid_by_message_matches_only_the_exact_message() {
+    let list = "aaaa On feature: orch-rebase feature 1-0-5\nbbbb On feature: orch-rebase feature 1-0-50\ncccc orch-rebase x";
+    assert_eq!(
+        find_stash_oid_by_message(list, "orch-rebase feature 1-0-50"),
+        Some("bbbb".to_string())
+    );
+    assert_eq!(
+        find_stash_oid_by_message(list, "orch-rebase feature 1-0-5"),
+        Some("aaaa".to_string())
+    );
+    assert_eq!(
+        find_stash_oid_by_message(list, "orch-rebase x"),
+        Some("cccc".to_string())
+    );
+    assert_eq!(find_stash_oid_by_message(list, "orch-rebase y"), None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stash_rebase_restore_keeps_a_conflicting_diff_on_the_old_head() {
+    let root = tempfile::tempdir().unwrap();
+    let (_bare, a) = feature_behind_conflicting_main(root.path());
+    let head = git_sha(&a, "HEAD");
+    fs::write(a.join("shared.txt"), "agent work\n").unwrap();
+    fs::write(a.join("new.txt"), "untracked agent work\n").unwrap();
+
+    let outcome = stash_rebase_restore(&a, "origin/main", StashRebaseOpts::default())
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(&outcome, RebaseOutcome::Skipped(r) if r.contains("conflict with origin/main")),
+        "{outcome:?}"
+    );
+    assert_eq!(git_sha(&a, "HEAD"), head);
+    assert_eq!(
+        fs::read_to_string(a.join("shared.txt")).unwrap(),
+        "agent work\n"
+    );
+    assert_eq!(
+        fs::read_to_string(a.join("new.txt")).unwrap(),
+        "untracked agent work\n"
+    );
+    assert_eq!(git_out(&a, &["stash", "list"]), "");
+    assert!(!rebase_in_progress(&a).await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stash_rebase_restore_commits_a_dirty_tree_into_a_rebase_left_for_the_agent() {
+    let root = tempfile::tempdir().unwrap();
+    let (_bare, a) = feature_behind_conflicting_main(root.path());
+    write_commit(&a, "shared.txt", "feature changed this\n", "feature change");
+    fs::write(a.join("wip.txt"), "uncommitted agent work\n").unwrap();
+
+    let outcome = stash_rebase_restore(
+        &a,
+        "origin/main",
+        StashRebaseOpts {
+            abort_on_failure: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(outcome, RebaseOutcome::Failed(_)), "{outcome:?}");
+    assert!(rebase_in_progress(&a).await);
+    assert_eq!(
+        git_out(&a, &["log", "-1", "--format=%s", "refs/heads/feature"]),
+        WIP_BEFORE_REBASE
+    );
+    assert_eq!(
+        git_out(&a, &["show", "refs/heads/feature:wip.txt"]),
+        "uncommitted agent work"
+    );
+    assert_eq!(git_out(&a, &["stash", "list"]), "");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stash_rebase_restore_uncommits_the_dirty_tree_after_a_clean_rebase_left_for_the_agent() {
+    let root = tempfile::tempdir().unwrap();
+    let (_bare, a) = feature_behind_conflicting_main(root.path());
+    fs::write(a.join("feature.txt"), "agent work\n").unwrap();
+    fs::write(a.join("wip.txt"), "uncommitted agent work\n").unwrap();
+
+    let outcome = stash_rebase_restore(
+        &a,
+        "origin/main",
+        StashRebaseOpts {
+            abort_on_failure: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(outcome, RebaseOutcome::Succeeded), "{outcome:?}");
+    assert_eq!(git_out(&a, &["log", "-1", "--format=%s"]), "feature");
+    assert_eq!(
+        git_out(&a, &["merge-base", "HEAD", "origin/main"]),
+        git_sha(&a, "origin/main")
+    );
+    assert_eq!(
+        fs::read_to_string(a.join("feature.txt")).unwrap(),
+        "agent work\n"
+    );
+    assert_eq!(
+        git_out(&a, &["status", "--porcelain", "wip.txt"]),
+        "?? wip.txt"
+    );
+    assert_eq!(git_out(&a, &["stash", "list"]), "");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stash_rebase_restore_rebases_and_restores_a_diff_without_conflict() {
+    let root = tempfile::tempdir().unwrap();
+    let (_bare, a) = feature_behind_conflicting_main(root.path());
+    fs::write(a.join("feature.txt"), "agent work\n").unwrap();
+    fs::write(a.join("new.txt"), "untracked agent work\n").unwrap();
+
+    let outcome = stash_rebase_restore(&a, "origin/main", StashRebaseOpts::default())
+        .await
+        .unwrap();
+
+    assert!(matches!(outcome, RebaseOutcome::Succeeded), "{outcome:?}");
+    assert_eq!(
+        git_out(&a, &["merge-base", "HEAD", "origin/main"]),
+        git_sha(&a, "origin/main")
+    );
+    assert_eq!(
+        fs::read_to_string(a.join("feature.txt")).unwrap(),
+        "agent work\n"
+    );
+    assert_eq!(
+        fs::read_to_string(a.join("new.txt")).unwrap(),
+        "untracked agent work\n"
+    );
+    assert_eq!(git_out(&a, &["stash", "list"]), "");
+}
