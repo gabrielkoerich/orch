@@ -544,14 +544,11 @@ pub async fn handle_error(
             // tracking, exhaustion checks, and fallback pacing.
             // Credit-shaped errors that escaped the Auth/RateLimit classifiers still
             // need the credit cooldown and counter, not the generic 5 min backoff.
-            if let Some(reason) = cooldown::detect_credit_exhaustion(message) {
+            if cooldown::record_credit_exhaustion_from_message(agent_name, model_name, message)
+                .await
+                .is_some()
+            {
                 credit_recorded = true;
-                match model_name {
-                    Some(model) if reason == CreditExhaustionReason::BillingCycleExhausted => {
-                        cooldown::record_persistent_model_failure(agent_name, model).await;
-                    }
-                    _ => cooldown::record_credit_exhaustion(agent_name, reason).await,
-                }
             } else {
                 if let Some(model) = model_name {
                     response::record_model_failure(agent_name, model).await;
