@@ -2033,6 +2033,7 @@ jobs:
     #[derive(Default)]
     struct RecordingBackend {
         labels: Vec<String>,
+        get_error: Option<String>,
         pull: Option<PullRequestCompletion>,
         moves: Mutex<Vec<(String, Status)>>,
         creates: Mutex<u32>,
@@ -2041,6 +2042,9 @@ jobs:
     #[async_trait]
     impl TaskReader for RecordingBackend {
         async fn get_task(&self, id: &ExternalId) -> anyhow::Result<ExternalTask> {
+            if let Some(e) = &self.get_error {
+                anyhow::bail!("{e}");
+            }
             let mut task = NoopBackend.get_task(id).await?;
             task.labels.clone_from(&self.labels);
             Ok(task)
@@ -2436,6 +2440,147 @@ jobs:
             job_state(&store, repo).await.active_task_id,
             Some(format!("internal:{}", created.id))
         );
+    }
+
+    const NOT_FOUND: &str = "GitHub API GET https://api.github.com/repos/o/r/issues/42 failed (404 Not Found): Not Found";
+
+    const SERVER_ERROR: &str = "GitHub API GET https://api.github.com/repos/o/r/issues/42 failed (500 Internal Server Error): boom";
+
+    /// An external job with no task template, so running it leaves `last_task_status` alone
+    const EXTERNAL_EMPTY_JOB: &str = r#"
+jobs:
+  - id: weekly
+    schedule: "* * * * *"
+    external: true
+"#;
+
+    /// Records `active_task_id` for the job and ticks once with `backend`
+    async fn tick_external(
+        config: &str,
+        active_task_id: &str,
+        backend: RecordingBackend,
+    ) -> (JobState, Arc<RecordingBackend>) {
+        let tmp = tempdir().unwrap();
+        let cfg = write_config(tmp.path(), config);
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let repo = "owner/repo";
+        let mut state = JobState::new(repo, "weekly");
+        state.active_task_id = Some(active_task_id.to_string());
+        store.upsert_job_state(&state).await.unwrap();
+        let recording = Arc::new(backend);
+        let dyn_backend: Arc<dyn ExternalBackend> = Arc::clone(&recording) as _;
+
+        tick(&cfg, &dyn_backend, Some(&store), repo, None)
+            .await
+            .unwrap();
+
+        (job_state(&store, repo).await, recording)
+    }
+
+    #[tokio::test]
+    async fn due_job_skips_while_its_internal_task_is_active() {
+        for status in [TaskStatus::InProgress, TaskStatus::Waiting] {
+            let tmp = tempdir().unwrap();
+            let cfg = write_config(tmp.path(), TASK_JOB);
+            let store = Arc::new(TaskStore::open_memory().await.unwrap());
+            let repo = "owner/repo";
+            let id = job_task(&store, repo, status).await;
+
+            tick_with_store(&cfg, &store, repo).await;
+
+            assert_eq!(store.list_all_internal(repo).await.unwrap().len(), 1);
+            assert_eq!(store.get(id).await.unwrap().status, status);
+            let state = job_state(&store, repo).await;
+            assert_eq!(state.active_task_id, Some(format!("internal:{id}")));
+            assert_eq!(state.last_run, None, "{status:?} must not run the job");
+        }
+    }
+
+    #[tokio::test]
+    async fn due_job_creates_a_task_when_its_internal_task_is_missing() {
+        let tmp = tempdir().unwrap();
+        let cfg = write_config(tmp.path(), TASK_JOB);
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let repo = "owner/repo";
+        let mut state = JobState::new(repo, "weekly");
+        state.active_task_id = Some("internal:999".to_string());
+        store.upsert_job_state(&state).await.unwrap();
+
+        tick_with_store(&cfg, &store, repo).await;
+
+        let tasks = store.list_all_internal(repo).await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        let state = job_state(&store, repo).await;
+        assert_eq!(
+            state.active_task_id,
+            Some(format!("internal:{}", tasks[0].id))
+        );
+        assert!(state.last_run.is_some());
+    }
+
+    #[tokio::test]
+    async fn due_job_clears_an_external_task_that_returns_404() {
+        let backend = RecordingBackend {
+            get_error: Some(NOT_FOUND.to_string()),
+            ..RecordingBackend::default()
+        };
+        let (state, _) = tick_external(EXTERNAL_EMPTY_JOB, "42", backend).await;
+
+        assert_eq!(state.active_task_id, None);
+        assert_eq!(state.last_task_status.as_deref(), Some("error"));
+        assert!(state.last_run.is_some());
+    }
+
+    #[tokio::test]
+    async fn due_job_creates_a_task_after_its_external_task_returns_404() {
+        let backend = RecordingBackend {
+            get_error: Some(NOT_FOUND.to_string()),
+            ..RecordingBackend::default()
+        };
+        let (state, recording) = tick_external(EXTERNAL_TASK_JOB, "42", backend).await;
+
+        assert_eq!(*recording.creates.lock().unwrap(), 1);
+        assert_eq!(state.active_task_id.as_deref(), Some("99"));
+        assert_eq!(state.last_task_status.as_deref(), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn due_job_keeps_its_external_task_on_a_transient_error() {
+        let backend = RecordingBackend {
+            get_error: Some(SERVER_ERROR.to_string()),
+            ..RecordingBackend::default()
+        };
+        let (state, recording) = tick_external(EXTERNAL_TASK_JOB, "42", backend).await;
+
+        assert_eq!(*recording.creates.lock().unwrap(), 0);
+        assert_eq!(state.active_task_id.as_deref(), Some("42"));
+        assert_eq!(state.last_run, None);
+        assert_eq!(state.last_task_status, None);
+    }
+
+    #[tokio::test]
+    async fn due_job_treats_an_external_task_without_a_status_label_as_active() {
+        let (state, recording) =
+            tick_external(EXTERNAL_TASK_JOB, "42", RecordingBackend::default()).await;
+
+        assert_eq!(*recording.creates.lock().unwrap(), 0);
+        assert!(recording.moves.lock().unwrap().is_empty());
+        assert_eq!(state.active_task_id.as_deref(), Some("42"));
+        assert_eq!(state.last_run, None);
+    }
+
+    #[tokio::test]
+    async fn due_job_treats_an_empty_active_task_id_as_none() {
+        // A lookup would fail and skip the tick, so a created task shows none ran
+        let backend = RecordingBackend {
+            get_error: Some(SERVER_ERROR.to_string()),
+            ..RecordingBackend::default()
+        };
+        let (state, recording) = tick_external(EXTERNAL_TASK_JOB, "", backend).await;
+
+        assert_eq!(*recording.creates.lock().unwrap(), 1);
+        assert_eq!(state.active_task_id.as_deref(), Some("99"));
+        assert!(state.last_run.is_some());
     }
 
     #[test]
