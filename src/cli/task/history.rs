@@ -129,40 +129,35 @@ pub async fn logs(id: &str) -> anyhow::Result<()> {
         println!("ID: {}", resolved.display_spec());
     }
 
-    // Task store fields
+    // Agent, model, and attempts from store — single DB round-trip.
+    if let Some(ref s) = store
+        && let Ok(Some(t)) = s.get_by_external_id(&repo, &task_key).await
     {
-        {
-            // Agent, model, and attempts from store — single DB round-trip.
-            if let Some(ref s) = store
-                && let Ok(Some(t)) = s.get_by_external_id(&repo, &task_key).await
-            {
-                if let Some(ref agent) = t.agent {
-                    println!("Agent: {agent}");
-                }
-                if let Some(ref model) = t.model {
-                    println!("Model: {model}");
-                }
-                if t.attempts > 0 {
-                    println!("Attempts: {}", t.attempts);
-                }
-            }
-
-            // Token & cost summary
-            let usage = store::get_token_usage(&store, &repo, &task_key).await;
-            let cost = store::get_reported_cost(&store, &repo, &task_key).await;
-            let total_tokens = usage.total_tokens();
-            if total_tokens > 0 || cost.is_some() {
-                println!("\nCost summary:");
-                println!("  input tokens:  {}", usage.input_tokens);
-                println!("  output tokens: {}", usage.output_tokens);
-                println!("  total tokens:  {total_tokens}");
-                println!("  cost:          {}", format_cost(cost.unwrap_or(0.0)));
-            }
-
-            let mem = store::get_recent_memory(&store, &repo, &task_key, 10).await;
-            print!("{}", format_memory_section(&mem));
+        if let Some(ref agent) = t.agent {
+            println!("Agent: {agent}");
+        }
+        if let Some(ref model) = t.model {
+            println!("Model: {model}");
+        }
+        if t.attempts > 0 {
+            println!("Attempts: {}", t.attempts);
         }
     }
+
+    // Token & cost summary
+    let usage = store::get_token_usage(&store, &repo, &task_key).await;
+    let cost = store::get_reported_cost(&store, &repo, &task_key).await;
+    let total_tokens = usage.total_tokens();
+    if total_tokens > 0 || cost.is_some() {
+        println!("\nCost summary:");
+        println!("  input tokens:  {}", usage.input_tokens);
+        println!("  output tokens: {}", usage.output_tokens);
+        println!("  total tokens:  {total_tokens}");
+        println!("  cost:          {}", format_cost(cost.unwrap_or(0.0)));
+    }
+
+    let mem = store::get_recent_memory(&store, &repo, &task_key, 10).await;
+    print!("{}", format_memory_section(&mem));
 
     // Show agent output from last attempt if available
     let attempt_n = store::opt_store_get_task(&store, &repo, &task_key)
@@ -216,9 +211,8 @@ pub async fn logs(id: &str) -> anyhow::Result<()> {
     }
 
     // Show audit trail from task_runs table (if available in store)
-    if let Ok(store) = cli::init_store().await
-        && let Ok(Some(store_id)) = store.resolve_task_id(&repo, &task_key).await
-        && let Ok(runs) = store.get_runs(store_id).await
+    if let Ok(Some(store_id)) = store_owned.resolve_task_id(&repo, &task_key).await
+        && let Ok(runs) = store_owned.get_runs(store_id).await
     {
         print!("{}", format_run_audit_trail(&runs));
     }
