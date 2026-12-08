@@ -1410,12 +1410,13 @@ impl Router {
                             error = %e,
                             "pool entry failed, recording cooldown and trying next"
                         );
-                        if !cooldown::record_credit_exhaustion_from_message(
+                        if cooldown::record_credit_exhaustion_from_message(
                             agent,
                             Some(model_str),
                             &err_msg,
                         )
                         .await
+                        .is_none()
                         {
                             cooldown::record_model_failure(agent, model_str).await;
                         }

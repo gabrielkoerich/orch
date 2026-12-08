@@ -64,8 +64,16 @@ async fn credit_exhaustion_inside_active_cooldown_keeps_counter_at_one() {
     *cooldown_store().lock().await = Some(Arc::clone(&store));
 
     let msg = "API error (status 402 Payment Required): usage balance exhausted, out of credits";
-    assert!(record_credit_exhaustion_from_message("credit_dup_agent", Some("m"), msg).await);
-    assert!(record_credit_exhaustion_from_message("credit_dup_agent", Some("m"), msg).await);
+    assert!(
+        record_credit_exhaustion_from_message("credit_dup_agent", Some("m"), msg)
+            .await
+            .is_some()
+    );
+    assert!(
+        record_credit_exhaustion_from_message("credit_dup_agent", Some("m"), msg)
+            .await
+            .is_some()
+    );
 
     assert!(is_agent_in_cooldown("credit_dup_agent"));
     let count = store
@@ -79,7 +87,11 @@ async fn credit_exhaustion_inside_active_cooldown_keeps_counter_at_one() {
 #[tokio::test]
 async fn non_credit_message_is_not_recorded_as_credit_exhaustion() {
     super::reset_global_state().await;
-    assert!(!record_credit_exhaustion_from_message("x_agent", Some("m"), "boom").await);
+    assert!(
+        record_credit_exhaustion_from_message("x_agent", Some("m"), "boom")
+            .await
+            .is_none()
+    );
     assert!(!is_agent_in_cooldown("x_agent"));
 }
 
