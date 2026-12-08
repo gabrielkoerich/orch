@@ -10,12 +10,87 @@ use crate::cli::task::reference;
 use crate::engine::agents::patterns;
 use crate::engine::tasks::priority::Priority;
 use crate::store;
+use crate::store::MemoryEntry;
+use crate::store::TaskRun;
 use crate::store::TaskStatus;
 use crate::store::TaskStore;
 use crate::sys::home;
 use crate::sys::tmux::TmuxManager;
+use std::fmt::Write as _;
 use std::fs;
 use std::sync::Arc;
+
+/// The memory section of `orch task logs`, empty when there are no entries.
+pub(super) fn format_memory_section(entries: &[MemoryEntry]) -> String {
+    let mut out = String::new();
+    if entries.is_empty() {
+        return out;
+    }
+    let _ = writeln!(out, "\nMemory (recent attempts):");
+    for m in entries {
+        let _ = writeln!(
+            out,
+            "- Attempt {} @ {}: agent={} model={}",
+            m.attempt,
+            m.timestamp,
+            m.agent,
+            m.model.as_deref().unwrap_or_default()
+        );
+        if let Some(err) = m.error.as_ref() {
+            let _ = writeln!(out, "    Error: {err}");
+        }
+        if !m.learnings.is_empty() {
+            let _ = writeln!(out, "    Learnings:");
+            for l in &m.learnings {
+                let _ = writeln!(out, "      - {l}");
+            }
+        }
+        if !m.files_modified.is_empty() {
+            let _ = writeln!(out, "    Files modified:");
+            for f in &m.files_modified {
+                let _ = writeln!(out, "      - {f}");
+            }
+        }
+    }
+    out
+}
+
+/// The run audit trail of `orch task logs`, empty when there are no runs.
+pub(super) fn format_run_audit_trail(runs: &[TaskRun]) -> String {
+    let mut out = String::new();
+    if runs.is_empty() {
+        return out;
+    }
+    let _ = writeln!(out, "\n--- Run audit trail ({} runs) ---", runs.len());
+    for run in runs {
+        let _ = writeln!(
+            out,
+            "\n  Run #{} [{}] agent={} model={} outcome={}",
+            run.attempt, run.run_type, run.agent, run.model, run.outcome,
+        );
+        if let Some(code) = run.exit_code {
+            let _ = writeln!(out, "    exit_code: {code}");
+        }
+        if !run.error.is_empty() {
+            let _ = writeln!(out, "    error: {}", run.error);
+        }
+        if run.input_tokens > 0 || run.output_tokens > 0 || run.total_cost_usd > 0.0 {
+            let _ = writeln!(
+                out,
+                "    tokens: {}in/{}out  cost: {}  duration: {:.1}s",
+                run.input_tokens,
+                run.output_tokens,
+                format_cost(run.total_cost_usd),
+                run.duration_secs,
+            );
+        }
+        let _ = writeln!(out, "    started: {}", run.started_at);
+        if let Some(ref completed) = run.completed_at {
+            let _ = writeln!(out, "    completed: {completed}");
+        }
+    }
+    out
+}
 
 /// Show logs / post-mortem for a task (internal or external).
 pub async fn logs(id: &str) -> anyhow::Result<()> {
@@ -54,69 +129,35 @@ pub async fn logs(id: &str) -> anyhow::Result<()> {
         println!("ID: {}", resolved.display_spec());
     }
 
-    // Task store fields
+    // Agent, model, and attempts from store — single DB round-trip.
+    if let Some(ref s) = store
+        && let Ok(Some(t)) = s.get_by_external_id(&repo, &task_key).await
     {
-        {
-            // Agent, model, and attempts from store — single DB round-trip.
-            if let Some(ref s) = store
-                && let Ok(Some(t)) = s.get_by_external_id(&repo, &task_key).await
-            {
-                if let Some(ref agent) = t.agent {
-                    println!("Agent: {agent}");
-                }
-                if let Some(ref model) = t.model {
-                    println!("Model: {model}");
-                }
-                if t.attempts > 0 {
-                    println!("Attempts: {}", t.attempts);
-                }
-            }
-
-            // Token & cost summary
-            let usage = store::get_token_usage(&store, &repo, &task_key).await;
-            let cost = store::get_reported_cost(&store, &repo, &task_key).await;
-            let total_tokens = usage.total_tokens();
-            if total_tokens > 0 || cost.is_some() {
-                println!("\nCost summary:");
-                println!("  input tokens:  {}", usage.input_tokens);
-                println!("  output tokens: {}", usage.output_tokens);
-                println!("  total tokens:  {total_tokens}");
-                println!("  cost:          {}", format_cost(cost.unwrap_or(0.0)));
-            }
-
-            // Memory (recent attempts)
-            {
-                let mem = store::get_recent_memory(&store, &repo, &task_key, 10).await;
-                if !mem.is_empty() {
-                    println!("\nMemory (recent attempts):");
-                    for m in mem {
-                        println!(
-                            "- Attempt {} @ {}: agent={} model={}",
-                            m.attempt,
-                            m.timestamp,
-                            m.agent,
-                            m.model.clone().unwrap_or_default()
-                        );
-                        if let Some(err) = m.error.as_ref() {
-                            println!("    Error: {err}");
-                        }
-                        if !m.learnings.is_empty() {
-                            println!("    Learnings:");
-                            for l in &m.learnings {
-                                println!("      - {l}");
-                            }
-                        }
-                        if !m.files_modified.is_empty() {
-                            println!("    Files modified:");
-                            for f in &m.files_modified {
-                                println!("      - {f}");
-                            }
-                        }
-                    }
-                }
-            }
+        if let Some(ref agent) = t.agent {
+            println!("Agent: {agent}");
+        }
+        if let Some(ref model) = t.model {
+            println!("Model: {model}");
+        }
+        if t.attempts > 0 {
+            println!("Attempts: {}", t.attempts);
         }
     }
+
+    // Token & cost summary
+    let usage = store::get_token_usage(&store, &repo, &task_key).await;
+    let cost = store::get_reported_cost(&store, &repo, &task_key).await;
+    let total_tokens = usage.total_tokens();
+    if total_tokens > 0 || cost.is_some() {
+        println!("\nCost summary:");
+        println!("  input tokens:  {}", usage.input_tokens);
+        println!("  output tokens: {}", usage.output_tokens);
+        println!("  total tokens:  {total_tokens}");
+        println!("  cost:          {}", format_cost(cost.unwrap_or(0.0)));
+    }
+
+    let mem = store::get_recent_memory(&store, &repo, &task_key, 10).await;
+    print!("{}", format_memory_section(&mem));
 
     // Show agent output from last attempt if available
     let attempt_n = store::opt_store_get_task(&store, &repo, &task_key)
@@ -170,37 +211,10 @@ pub async fn logs(id: &str) -> anyhow::Result<()> {
     }
 
     // Show audit trail from task_runs table (if available in store)
-    if let Ok(store) = cli::init_store().await
-        && let Ok(Some(store_id)) = store.resolve_task_id(&repo, &task_key).await
-        && let Ok(runs) = store.get_runs(store_id).await
-        && !runs.is_empty()
+    if let Ok(Some(store_id)) = store_owned.resolve_task_id(&repo, &task_key).await
+        && let Ok(runs) = store_owned.get_runs(store_id).await
     {
-        println!("\n--- Run audit trail ({} runs) ---", runs.len());
-        for run in &runs {
-            println!(
-                "\n  Run #{} [{}] agent={} model={} outcome={}",
-                run.attempt, run.run_type, run.agent, run.model, run.outcome,
-            );
-            if let Some(code) = run.exit_code {
-                println!("    exit_code: {code}");
-            }
-            if !run.error.is_empty() {
-                println!("    error: {}", run.error);
-            }
-            if run.input_tokens > 0 || run.output_tokens > 0 || run.total_cost_usd > 0.0 {
-                println!(
-                    "    tokens: {}in/{}out  cost: {}  duration: {:.1}s",
-                    run.input_tokens,
-                    run.output_tokens,
-                    format_cost(run.total_cost_usd),
-                    run.duration_secs,
-                );
-            }
-            println!("    started: {}", run.started_at);
-            if let Some(ref completed) = run.completed_at {
-                println!("    completed: {completed}");
-            }
-        }
+        print!("{}", format_run_audit_trail(&runs));
     }
 
     // If tmux session is live, append recent pane capture

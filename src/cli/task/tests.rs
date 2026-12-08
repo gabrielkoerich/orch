@@ -326,3 +326,153 @@ async fn close_cleanup_does_not_kill_same_numbered_sessions_in_other_projects() 
         "closing a#42 must leave the b#42 reviewer running"
     );
 }
+
+fn memory_entry(model: Option<&str>) -> store::MemoryEntry {
+    store::MemoryEntry {
+        attempt: 2,
+        agent: "claude".to_string(),
+        model: model.map(str::to_string),
+        learnings: vec![],
+        error: None,
+        files_modified: vec![],
+        approach: "ignored".to_string(),
+        timestamp: "2026-12-01T10:00:00Z".to_string(),
+    }
+}
+
+#[test]
+fn format_memory_section_empty() {
+    assert_eq!(history::format_memory_section(&[]), "");
+}
+
+#[test]
+fn format_memory_section_bare_entry() {
+    let out = history::format_memory_section(&[memory_entry(Some("sonnet"))]);
+    assert_eq!(
+        out,
+        "\nMemory (recent attempts):\n- Attempt 2 @ 2026-12-01T10:00:00Z: agent=claude model=sonnet\n"
+    );
+}
+
+#[test]
+fn format_memory_section_full_entry() {
+    let mut m = memory_entry(Some("sonnet"));
+    m.error = Some("boom".to_string());
+    m.learnings = vec!["run fmt".to_string(), "read docs".to_string()];
+    m.files_modified = vec!["src/a.rs".to_string()];
+    let out = history::format_memory_section(&[m]);
+    assert_eq!(
+        out,
+        "\nMemory (recent attempts):\n\
+         - Attempt 2 @ 2026-12-01T10:00:00Z: agent=claude model=sonnet\n\
+         \x20   Error: boom\n\
+         \x20   Learnings:\n\
+         \x20     - run fmt\n\
+         \x20     - read docs\n\
+         \x20   Files modified:\n\
+         \x20     - src/a.rs\n"
+    );
+}
+
+#[test]
+fn format_memory_section_without_model() {
+    let out = history::format_memory_section(&[memory_entry(None), memory_entry(Some("x"))]);
+    assert_eq!(
+        out,
+        "\nMemory (recent attempts):\n\
+         - Attempt 2 @ 2026-12-01T10:00:00Z: agent=claude model=\n\
+         - Attempt 2 @ 2026-12-01T10:00:00Z: agent=claude model=x\n"
+    );
+}
+
+fn task_run() -> store::TaskRun {
+    store::TaskRun {
+        id: 1,
+        task_id: 7,
+        attempt: 1,
+        run_type: "task".to_string(),
+        agent: "codex".to_string(),
+        model: "m1".to_string(),
+        command: String::new(),
+        prompt: String::new(),
+        env_vars: String::new(),
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        parsed_response: String::new(),
+        outcome: "success".to_string(),
+        error: String::new(),
+        input_tokens: 0,
+        output_tokens: 0,
+        total_cost_usd: 0.0,
+        duration_secs: 0.0,
+        started_at: "2026-12-01T10:00:00Z".to_string(),
+        completed_at: Some("2026-12-01T10:05:00Z".to_string()),
+    }
+}
+
+#[test]
+fn format_run_audit_trail_empty() {
+    assert_eq!(history::format_run_audit_trail(&[]), "");
+}
+
+#[test]
+fn format_run_audit_trail_bare_run() {
+    let out = history::format_run_audit_trail(&[task_run()]);
+    assert_eq!(
+        out,
+        "\n--- Run audit trail (1 runs) ---\n\
+         \n  Run #1 [task] agent=codex model=m1 outcome=success\n\
+         \x20   started: 2026-12-01T10:00:00Z\n\
+         \x20   completed: 2026-12-01T10:05:00Z\n"
+    );
+}
+
+#[test]
+fn format_run_audit_trail_full_run() {
+    let mut run = task_run();
+    run.exit_code = Some(1);
+    run.error = "failed".to_string();
+    run.input_tokens = 100;
+    run.output_tokens = 20;
+    run.total_cost_usd = 0.5;
+    run.duration_secs = 12.34;
+    let out = history::format_run_audit_trail(&[run]);
+    assert_eq!(
+        out,
+        format!(
+            "\n--- Run audit trail (1 runs) ---\n\
+             \n  Run #1 [task] agent=codex model=m1 outcome=success\n\
+             \x20   exit_code: 1\n\
+             \x20   error: failed\n\
+             \x20   tokens: 100in/20out  cost: {}  duration: 12.3s\n\
+             \x20   started: 2026-12-01T10:00:00Z\n\
+             \x20   completed: 2026-12-01T10:05:00Z\n",
+            format_cost(0.5)
+        )
+    );
+}
+
+#[test]
+fn format_run_audit_trail_without_completion() {
+    let mut first = task_run();
+    first.completed_at = None;
+    let mut second = task_run();
+    second.attempt = 2;
+    second.run_type = "review".to_string();
+    second.completed_at = None;
+    second.output_tokens = 5;
+    let out = history::format_run_audit_trail(&[first, second]);
+    assert_eq!(
+        out,
+        format!(
+            "\n--- Run audit trail (2 runs) ---\n\
+             \n  Run #1 [task] agent=codex model=m1 outcome=success\n\
+             \x20   started: 2026-12-01T10:00:00Z\n\
+             \n  Run #2 [review] agent=codex model=m1 outcome=success\n\
+             \x20   tokens: 0in/5out  cost: {}  duration: 0.0s\n\
+             \x20   started: 2026-12-01T10:00:00Z\n",
+            format_cost(0.0)
+        )
+    );
+}
