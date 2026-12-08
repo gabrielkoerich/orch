@@ -1,5 +1,6 @@
 //! Copy-on-write task worktrees cloned from a per-project template by the git-cow crate, see docs/content/docs/cow-worktrees.md
 
+use crate::cli::parse_github_slug;
 use crate::engine::git::worktree;
 use crate::sys::home;
 use std::path::{Path, PathBuf};
@@ -233,6 +234,22 @@ fn template_owner(repo: &Path, template: &Path) -> Owner {
     }
 }
 
+// Two clones of one repository share their origin, another repository with the same folder name
+// does not
+fn same_repository(a: &Path, b: &Path) -> bool {
+    let origin = |dir: &Path| {
+        let url = git_cow::git(dir, &["remote", "get-url", "origin"]).ok()?;
+        Some(match parse_github_slug(&url) {
+            Some((owner, name)) => format!("{owner}/{name}").to_lowercase(),
+            None => url
+                .trim_end_matches('/')
+                .trim_end_matches(".git")
+                .to_string(),
+        })
+    };
+    matches!((origin(a), origin(b)), (Some(x), Some(y)) if x == y)
+}
+
 // Only a template git-cow made has its lock beside it, anything else is left alone as git-cow does
 fn remove_pruned_template(template: &Path) -> io::Result<()> {
     let name = template.file_name().unwrap_or_default().to_string_lossy();
@@ -279,13 +296,15 @@ async fn remove_own_template(repo_root: &Path, project: &str, bare_too: bool) {
     if fs::symlink_metadata(&template).is_err() {
         return;
     }
-    if worktree::belongs_to_other_repo(&template, repo_root).await {
-        tracing::debug!(template = %template.display(), repo = %repo_root.display(), "template of another repository, leaving it");
-        return;
-    }
+    let other = worktree::belongs_to_other_repo(&template, repo_root).await;
+    let theirs = worktree::worktree_common_dir(&template).await;
     let repo = repo_root.to_path_buf();
     let res = task::spawn_blocking(move || {
         if !bare_too && is_bare(&repo) {
+            return Ok(None);
+        }
+        if other && theirs.is_some_and(|t| t.exists() && !same_repository(&repo, &t)) {
+            tracing::debug!(template = %template.display(), repo = %repo.display(), "template of another repository, leaving it");
             return Ok(None);
         }
         match template_owner(&repo, &template) {
