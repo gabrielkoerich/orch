@@ -12,7 +12,7 @@ use crate::store;
 use crate::store::TaskStore;
 use crate::sys::cmd::CommandErrorContext;
 use crate::sys::home;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::fs;
 use tokio::process::Command;
@@ -43,30 +43,138 @@ pub fn project_name(project_dir: &Path) -> String {
         .to_string()
 }
 
-/// Base worktrees directory for a project.
-pub fn project_worktrees_dir(project_dir: &Path) -> PathBuf {
+/// Folder name of a project under `~/.orch/worktrees/` and `state/templates/`: `<owner>.<repo>`
+/// for a repo slug, so two projects whose folders share a name never share a folder (#4349).
+/// A GitHub owner has no dot, so the first dot splits the key. Without a slug, the folder name
+pub fn project_key(repo: &str, project_dir: &Path) -> String {
+    match repo.trim_end_matches(".git").split_once('/') {
+        Some((owner, name)) if !owner.is_empty() && !name.is_empty() && !name.contains('/') => {
+            format!("{owner}.{name}")
+        }
+        _ => project_name(project_dir),
+    }
+}
+
+/// Base worktrees directory for a project's new worktrees
+pub fn project_worktrees_dir(repo: &str, project_dir: &Path) -> PathBuf {
+    home::worktrees_dir()
+        .unwrap_or_default()
+        .join(project_key(repo, project_dir))
+}
+
+/// The folder older orch versions used, keyed by the project folder name alone. Other projects
+/// with the same folder name share it, so check each worktree there with `belongs_to_other_repo`
+pub fn legacy_worktrees_dir(project_dir: &Path) -> PathBuf {
     home::worktrees_dir()
         .unwrap_or_default()
         .join(project_name(project_dir))
 }
 
-/// List all worktree directories for a project.
-pub async fn list_project_worktrees(project_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    let base = project_worktrees_dir(project_dir);
-    let mut worktrees = Vec::new();
-
-    if fs::metadata(&base).await.is_err() {
-        return Ok(worktrees);
-    }
-
-    let mut entries = fs::read_dir(&base).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        if entry.metadata().await.is_ok_and(|m| m.is_dir()) {
-            worktrees.push(entry.path());
+/// The worktree folders of a project, in its own folder and in the legacy folder. A folder in the
+/// legacy folder that points at another repository is left out
+pub async fn list_project_worktrees(
+    repo: &str,
+    project_dir: &Path,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let own = project_worktrees_dir(repo, project_dir);
+    let legacy = legacy_worktrees_dir(project_dir);
+    let mut worktrees = list_dirs(&own).await?;
+    if legacy != own {
+        for wt in list_dirs(&legacy).await? {
+            if belongs_to_other_repo(&wt, project_dir).await {
+                tracing::debug!(worktree = %wt.display(), repo, "worktree of another repository in the shared folder, skipping");
+                continue;
+            }
+            worktrees.push(wt);
         }
     }
-
     Ok(worktrees)
+}
+
+async fn list_dirs(base: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    if fs::metadata(base).await.is_err() {
+        return Ok(dirs);
+    }
+    let mut entries = fs::read_dir(base).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if entry.metadata().await.is_ok_and(|m| m.is_dir()) {
+            dirs.push(entry.path());
+        }
+    }
+    Ok(dirs)
+}
+
+/// The git common dir a worktree folder points at, read from its `.git` file without running git,
+/// so a worktree whose gitdir is gone still names its repository. None for a `.git` directory or
+/// a folder with no `.git`
+pub async fn worktree_common_dir(wt: &Path) -> Option<PathBuf> {
+    let git = wt.join(".git");
+    if !fs::symlink_metadata(&git).await.ok()?.is_file() {
+        return None;
+    }
+    let content = fs::read_to_string(&git).await.ok()?;
+    let gitdir = content.lines().next()?.strip_prefix("gitdir:")?.trim();
+    let gitdir = wt.join(gitdir);
+    let common = if let Ok(rel) = fs::read_to_string(gitdir.join("commondir")).await {
+        gitdir.join(rel.trim())
+    } else {
+        // Without the gitdir, its path is `<common>/worktrees/<name>`
+        let parent = gitdir.parent()?;
+        if parent.file_name()? != "worktrees" {
+            return None;
+        }
+        parent.parent()?.to_path_buf()
+    };
+    Some(canonical(&common).await)
+}
+
+/// The git common dir of a repository, its `.git` directory or the bare clone
+pub async fn repo_common_dir(repo_root: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output_with_context()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if dir.is_empty() {
+        return None;
+    }
+    Some(canonical(Path::new(&dir)).await)
+}
+
+/// Whether `wt` is a worktree of a repository other than `repo_root`. False when either side is
+/// unknown, so a folder with a broken `.git` file stays cleanup's to remove
+pub async fn belongs_to_other_repo(wt: &Path, repo_root: &Path) -> bool {
+    let Some(theirs) = worktree_common_dir(wt).await else {
+        return false;
+    };
+    repo_common_dir(repo_root)
+        .await
+        .is_some_and(|ours| ours != theirs)
+}
+
+// A path that does not exist yet keeps its lexical normalisation, so `a/b/../..` still compares
+async fn canonical(path: &Path) -> PathBuf {
+    if let Ok(p) = fs::canonicalize(path).await {
+        return p;
+    }
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Extract a task ID from a worktree directory name.
@@ -426,8 +534,9 @@ pub async fn setup_worktree(
     let main_dir = resolve_main_repo(project_dir).await;
     let default_branch = detect_default_branch(&main_dir).await;
 
-    let worktrees_base = project_worktrees_dir(&main_dir);
+    let worktrees_base = project_worktrees_dir(repo, &main_dir);
     fs::create_dir_all(&worktrees_base).await?;
+    let legacy_base = legacy_worktrees_dir(&main_dir);
 
     // Check if we have a saved branch/worktree in store
     let task_record = store::opt_store_get_task(store, repo, task_id).await;
@@ -454,7 +563,9 @@ pub async fn setup_worktree(
     }
 
     let (branch_name_str, worktree_dir) = if force_fresh {
-        if let Some(existing_dir) = find_existing_worktree(&worktrees_base, task_id).await {
+        if let Some(existing_dir) =
+            find_project_worktree(&main_dir, &worktrees_base, &legacy_base, task_id).await
+        {
             discard_worktree(&main_dir, &existing_dir).await;
         }
         if let Some(saved) = saved_worktree.as_ref().filter(|path| !path.is_empty()) {
@@ -477,10 +588,10 @@ pub async fn setup_worktree(
                     if exists {
                         PathBuf::from(wt)
                     } else {
-                        worktrees_base.join(saved)
+                        branch_dir(&main_dir, &worktrees_base, &legacy_base, saved).await
                     }
                 }
-                _ => worktrees_base.join(saved),
+                _ => branch_dir(&main_dir, &worktrees_base, &legacy_base, saved).await,
             };
             (saved.clone(), wt)
         } else if let Some((parent_branch, parent_wt)) =
@@ -500,7 +611,8 @@ pub async fn setup_worktree(
         {
             (parent_branch, parent_wt)
         } else {
-            let existing = find_existing_worktree(&worktrees_base, task_id).await;
+            let existing =
+                find_project_worktree(&main_dir, &worktrees_base, &legacy_base, task_id).await;
             if let Some(existing_dir) = existing {
                 let bn = existing_dir
                     .file_name()
@@ -627,7 +739,7 @@ pub async fn setup_worktree(
         .await;
         let cloned = super::cow::create_worktree(
             &main_dir,
-            &project_name(&main_dir),
+            &project_key(repo, &main_dir),
             &worktree_dir,
             &branch_name_str,
             &template_start,
@@ -818,6 +930,40 @@ async fn discard_worktree(main_dir: &Path, worktree_dir: &Path) {
         .await;
 }
 
+// The folder of `branch`, in the legacy folder when an older orch made it there for this project
+async fn branch_dir(main_dir: &Path, base: &Path, legacy: &Path, branch: &str) -> PathBuf {
+    let own = base.join(branch);
+    let old = legacy.join(branch);
+    if fs::metadata(&own).await.is_err()
+        && fs::metadata(&old).await.is_ok()
+        && !belongs_to_other_repo(&old, main_dir).await
+    {
+        return old;
+    }
+    own
+}
+
+// A task's worktree in the project's folder, then in the legacy folder when it is this project's
+async fn find_project_worktree(
+    main_dir: &Path,
+    base: &Path,
+    legacy: &Path,
+    task_id: &str,
+) -> Option<PathBuf> {
+    if let Some(wt) = find_existing_worktree(base, task_id).await {
+        return Some(wt);
+    }
+    if legacy == base || fs::metadata(legacy).await.is_err() {
+        return None;
+    }
+    let wt = find_existing_worktree(legacy, task_id).await?;
+    if belongs_to_other_repo(&wt, main_dir).await {
+        tracing::debug!(task_id, worktree = %wt.display(), "worktree of another repository in the shared folder, skipping");
+        return None;
+    }
+    Some(wt)
+}
+
 async fn find_existing_worktree(worktrees_base: &Path, task_id: &str) -> Option<PathBuf> {
     let (prefix_new, legacy_prefixes) = if let Some(num) = task_id.strip_prefix("internal:") {
         (
@@ -897,6 +1043,65 @@ mod tests {
         assert!(keep_conflicted_rebase(0, Some(12)));
         assert!(keep_conflicted_rebase(2, Some(12)));
         assert!(!keep_conflicted_rebase(0, None));
+    }
+
+    #[test]
+    fn project_key_names_the_owner_and_the_repo() {
+        let dir = Path::new("/x/app");
+        assert_eq!(project_key("owner-a/app", dir), "owner-a.app");
+        assert_eq!(project_key("owner-b/app.git", dir), "owner-b.app");
+        assert_ne!(
+            project_key("owner-a/app", dir),
+            project_key("owner-b/app", dir)
+        );
+        assert_eq!(project_key("", Path::new("/x/app.git")), "app");
+        assert_eq!(project_key("a/b/c", dir), "app");
+    }
+
+    fn repo_with_worktree(name: &str, wt: &Path) -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-b", "main"]);
+        git(
+            repo.path(),
+            &[
+                "-c",
+                "user.email=t@t.com",
+                "-c",
+                "user.name=T",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        git(
+            repo.path(),
+            &["worktree", "add", "-b", name, wt.to_str().unwrap()],
+        );
+        repo
+    }
+
+    #[tokio::test]
+    async fn belongs_to_other_repo_tells_the_owner_of_a_worktree() {
+        let shared = tempfile::tempdir().unwrap();
+        let wt_a = shared.path().join("internal-1-a");
+        let wt_b = shared.path().join("internal-2-b");
+        let repo_a = repo_with_worktree("internal-1-a", &wt_a);
+        let repo_b = repo_with_worktree("internal-2-b", &wt_b);
+
+        assert!(!belongs_to_other_repo(&wt_a, repo_a.path()).await);
+        assert!(belongs_to_other_repo(&wt_b, repo_a.path()).await);
+        assert!(belongs_to_other_repo(&wt_a, repo_b.path()).await);
+
+        // With its gitdir gone, the `.git` file still names the repository
+        std_fs::remove_dir_all(repo_b.path().join(".git/worktrees/internal-2-b")).unwrap();
+        assert!(belongs_to_other_repo(&wt_b, repo_a.path()).await);
+        assert!(!belongs_to_other_repo(&wt_b, repo_b.path()).await);
+
+        // A folder with no `.git` has no known owner
+        let plain = shared.path().join("plain");
+        std_fs::create_dir_all(&plain).unwrap();
+        assert!(!belongs_to_other_repo(&plain, repo_a.path()).await);
     }
 
     /// Helper: run a git command in `dir`, panicking on failure.
@@ -1745,7 +1950,7 @@ mod tests {
                 let wd = wt_dir.clone();
                 tokio::spawn(async move {
                     if i % 2 == 0 {
-                        list_project_worktrees(&wb).await.ok();
+                        list_project_worktrees("", &wb).await.ok();
                     } else {
                         validate_worktree_gitdir(&wd).await;
                     }

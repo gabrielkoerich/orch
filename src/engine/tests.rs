@@ -697,3 +697,118 @@ async fn startup_reset_keeps_branch_when_rescue_cannot_push() {
         "rescue failure keeps the worktree on disk"
     );
 }
+
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+// A clone of a new origin at `dir`, with one commit on main
+fn project_with_origin(dir: &Path) {
+    let origin = dir.with_extension("origin.git");
+    fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "--bare", "-b", "main"]);
+    let parent = dir.parent().unwrap();
+    fs::create_dir_all(parent).unwrap();
+    git(
+        parent,
+        &["clone", origin.to_str().unwrap(), dir.to_str().unwrap()],
+    );
+    git(dir, &["config", "user.email", "t@t.com"]);
+    git(dir, &["config", "user.name", "T"]);
+    fs::write(dir.join("f.txt"), "base\n").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "base"]);
+    git(dir, &["push", "origin", "HEAD:main"]);
+    git(dir, &["remote", "set-head", "origin", "main"]);
+}
+
+fn engine_for(repo: &str, project_dir: &Path, store: &Arc<TaskStore>) -> ProjectEngine {
+    let backend: Arc<dyn ExternalBackend> = Arc::new(NoopBackend);
+    ProjectEngine {
+        repo: repo.to_string(),
+        project_dir: project_dir.to_path_buf(),
+        hosted: true,
+        backend: Arc::clone(&backend),
+        task_manager: Arc::new(TaskManager::with_store(
+            backend,
+            Arc::clone(store),
+            repo.to_string(),
+        )),
+        runner: Arc::new(runner::TaskRunner::new(repo.to_string()).with_store(Arc::clone(store))),
+        store: Arc::clone(store),
+    }
+}
+
+/// Two projects whose folders are both named `app` share the legacy worktrees folder. Startup
+/// reconciliation of one must leave the other's worktrees and branches alone (#4349)
+#[tokio::test]
+#[serial_test::serial(orch_home)]
+async fn startup_leaves_the_worktrees_of_a_project_with_the_same_folder_name() {
+    let orch_home = tempfile::tempdir().unwrap();
+    let prev_orch_home = env::var("ORCH_HOME").ok();
+    // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+    unsafe { env::set_var("ORCH_HOME", orch_home.path()) };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (a_dir, b_dir) = (tmp.path().join("a/app"), tmp.path().join("b/app"));
+    project_with_origin(&a_dir);
+    project_with_origin(&b_dir);
+
+    let shared = orch_home.path().join("worktrees/app");
+    fs::create_dir_all(&shared).unwrap();
+    let mut b_worktrees = Vec::new();
+    for name in ["internal-123-fix-x", "gh-issue-7-fix-y"] {
+        let wt = shared.join(name);
+        git(
+            &b_dir,
+            &["worktree", "add", "-b", name, wt.to_str().unwrap()],
+        );
+        fs::write(wt.join("work.txt"), "uncommitted\n").unwrap();
+        b_worktrees.push((wt, name, git_out(&b_dir, &["rev-parse", name])));
+    }
+
+    // B's tasks live in the store under B's repo, A has an unrelated issue 7
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let a_issue = store
+        .upsert_external(&UpsertExternal {
+            repo: "owner-a/app",
+            ext_id: "7",
+            title: "Unrelated",
+            body: "",
+            author: "",
+            url: "",
+            labels: &[],
+            origin: "github",
+        })
+        .await
+        .unwrap();
+    store
+        .update_status(a_issue, TaskStatus::Done)
+        .await
+        .unwrap();
+
+    let engine_a = engine_for("owner-a/app", &a_dir, &store);
+    reconcile_startup_worktrees(slice::from_ref(&engine_a))
+        .await
+        .unwrap();
+
+    for (wt, branch, tip) in &b_worktrees {
+        assert!(wt.join("work.txt").exists(), "{branch}: B's worktree stays");
+        assert_eq!(
+            git_out(wt, &["status", "--porcelain"]),
+            "?? work.txt",
+            "{branch}: no rescue commit took B's change"
+        );
+        assert_eq!(
+            &git_out(&b_dir, &["rev-parse", branch]),
+            tip,
+            "{branch}: B's branch gets no commit"
+        );
+    }
+    restore_orch_home(prev_orch_home);
+}

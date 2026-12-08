@@ -107,9 +107,15 @@ pub(crate) async fn reconcile_startup_worktrees(
         let repo_root = worktree::resolve_main_repo(&engine.project_dir).await;
         let repo_root_path = PathBuf::from(&repo_root);
         let default_branch = worktree::detect_default_branch(&repo_root_path).await;
-        let worktrees = list_project_worktrees(&repo_root_path).await?;
-        cow::remove_checkout_template(&repo_root_path, &worktree::project_name(&repo_root_path))
-            .await;
+        let worktrees = list_project_worktrees(&engine.repo, &repo_root_path).await?;
+        let key = worktree::project_key(&engine.repo, &repo_root_path);
+        cow::remove_legacy_template(
+            &repo_root_path,
+            &worktree::project_name(&repo_root_path),
+            &key,
+        )
+        .await;
+        cow::remove_checkout_template(&repo_root_path, &key).await;
 
         // Fetch refs once for all worktrees in this project, so rebase below
         // operates on up-to-date origin/* refs without N sequential fetches.
@@ -131,6 +137,12 @@ pub(crate) async fn reconcile_startup_worktrees(
             let Some(name) = worktree_dir.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+
+            // Another project with the same folder name shares the legacy worktrees folder (#4349)
+            if worktree::belongs_to_other_repo(&worktree_dir, &repo_root_path).await {
+                tracing::debug!(repo = %engine.repo, worktree = %worktree_dir.display(), "worktree of another repository, leaving it");
+                continue;
+            }
 
             // Validate gitdir link before doing anything else — a broken .git file
             // means git commands on this worktree will fail with "not a git repository".

@@ -1343,3 +1343,27 @@ async fn delete_branches_keeps_a_local_branch_with_unpushed_commits() {
         "unpushed commits must not be deleted"
     );
 }
+
+/// Removing a worktree through a repository it does not belong to leaves it, its uncommitted
+/// change and its branch as they are (#4349)
+#[tokio::test]
+async fn removal_through_another_repository_keeps_the_worktree() {
+    let (_tmp_a, clone_a) = origin_and_clone_with_feat();
+    let (tmp_b, clone_b) = origin_and_clone_with_feat();
+    let wt = tmp_b.path().join("worktrees/app/feat");
+    git_ok(&clone_b, &["worktree", "add", wt.to_str().unwrap(), "feat"]);
+    std_fs::write(wt.join("live.txt"), "agent at work").unwrap();
+    let tip = git_ok(&clone_b, &["rev-parse", "feat"]);
+
+    assert!(!remove_worktree_and_branch("1", &wt, Some("feat"), &clone_a, false).await);
+    assert!(!remove_worktree_and_branch_unchecked("1", &wt, Some("feat"), &clone_a, false).await);
+    remove_worktree_in_place("1", &wt, &clone_a).await;
+
+    assert!(wt.join("live.txt").exists(), "B's worktree stays");
+    assert_eq!(
+        git_ok(&clone_b, &["rev-parse", "feat"]),
+        tip,
+        "no rescue commit"
+    );
+    assert!(local_has(&clone_b, "feat"));
+}
