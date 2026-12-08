@@ -28,7 +28,6 @@ use super::router::Router;
 use crate::backends::{ExternalBackend, ExternalTask, Status};
 use crate::config;
 use crate::cooldown;
-use crate::cooldown::CreditExhaustionReason;
 use crate::engine::attribution_footer;
 use crate::engine::git::git_ops;
 pub(crate) use crate::engine::review::approval::has_recorded_approval;
@@ -942,18 +941,10 @@ async fn record_review_agent_failure(
                 agent = %review_agent,
                 "review agent hit error — adding to cooldown"
             );
-            if let Some(reason) = cooldown::detect_credit_exhaustion(message) {
-                if reason == CreditExhaustionReason::BillingCycleExhausted {
-                    if let Some(model) = review_model {
-                        // Quota is model-scoped: don't penalize the whole agent.
-                        cooldown::record_persistent_model_failure(review_agent, model).await;
-                    } else {
-                        cooldown::record_credit_exhaustion(review_agent, reason).await;
-                    }
-                } else {
-                    cooldown::record_credit_exhaustion(review_agent, reason).await;
-                }
-            } else {
+            if cooldown::record_credit_exhaustion_from_message(review_agent, review_model, message)
+                .await
+                .is_none()
+            {
                 runner::response::record_agent_failure_with_message(review_agent, &err.to_string())
                     .await;
             }
