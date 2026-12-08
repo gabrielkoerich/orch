@@ -379,25 +379,13 @@ pub async fn handle_error(
             // concurrent tasks start another run against the same unavailable model.
             let mut billing_cycle_model_scoped = false;
 
-            if apply_vendor_reset_date(agent_name, model_name, message).await {
-                let reason = cooldown::detect_credit_exhaustion(message);
+            if let CreditCooldown::Recorded(reason) =
+                record_credit_cooldown(agent_name, model_name, message).await
+            {
                 credit_recorded = reason.is_some();
-                billing_cycle_model_scoped =
-                    reason == Some(CreditExhaustionReason::BillingCycleExhausted);
-            } else if let Some(reason) = cooldown::detect_credit_exhaustion(message) {
-                credit_recorded = true;
-                // Billing cycle exhaustion scoped to a known model gets model-level
-                // persistent cooldown only — agent-wide cooldown would block unrelated models.
-                if reason == CreditExhaustionReason::BillingCycleExhausted {
-                    if let Some(model) = model_name {
-                        cooldown::record_persistent_model_failure(agent_name, model).await;
-                        billing_cycle_model_scoped = true;
-                    } else {
-                        cooldown::record_credit_exhaustion(agent_name, reason).await;
-                    }
-                } else {
-                    cooldown::record_credit_exhaustion(agent_name, reason).await;
-                }
+                billing_cycle_model_scoped = reason
+                    == Some(CreditExhaustionReason::BillingCycleExhausted)
+                    && model_name.is_some();
             } else {
                 cooldown::record_agent_failure_with_message(agent_name, message).await;
                 if let Some(model) = model_name {
