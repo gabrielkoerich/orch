@@ -222,14 +222,14 @@ The runner passes routing results to the agent via `ORCH_AGENT` (selected agent)
   projects/              # bare clones added via `orch project add`
     owner/repo.git       #   each has .orch.yml inside
   worktrees/             # agent worktrees (all projects)
-    repo/branch/         #   created by the runner, one per task
+    owner.repo/branch/   #   created by the runner, one per task
   state/                 # runtime state (logs, prompts, per-task artifacts)
     control/{pid}/       #   control session temp files (per-process isolation)
 ```
 
 - **User-managed projects** (e.g. `~/Projects/foo`): user clones, runs `orch init`. Project dir stays where the user put it.
 - **Orch-managed projects** (`orch project add owner/repo`): bare clone at `~/.orch/projects/<owner>/<repo>.git`.
-- **Worktrees**: always at `~/.orch/worktrees/<project>/<branch>/` regardless of project type.
+- **Worktrees**: always at `~/.orch/worktrees/<owner>.<repo>/<branch>/` regardless of project type. The folder is keyed by the repo slug, so two projects whose folders share a name never share a worktrees folder. Older orch versions used the project folder name (`~/.orch/worktrees/<project>/`), and tasks made then keep that path. Startup and cleanup leave a worktree there alone when its `.git` file points at another repository (#4349).
 - `ORCH_WORKTREES` env var overrides the worktrees base directory.
 
 ## Required checks before every commit

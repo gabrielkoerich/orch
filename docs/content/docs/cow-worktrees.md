@@ -10,12 +10,12 @@ group = "Concepts"
 
 ## What it is
 
-A new task worktree gets its files from a copy-on-write clone. Clones share disk blocks with their source until one side writes. The worktree stays at `~/.orch/worktrees/<project>/<branch>/` and is a normal linked git worktree. The source depends on the project:
+A new task worktree gets its files from a copy-on-write clone. Clones share disk blocks with their source until one side writes. The worktree stays at `~/.orch/worktrees/<owner>.<repo>/<branch>/` and is a normal linked git worktree. The source depends on the project:
 
 | Project | Source of the clone | Template |
 |---------|---------------------|----------|
 | Has a checkout on the machine (`orch init`, `orch project add <path>`) | The checkout itself | None |
-| Bare clone (`orch project add owner/repo`) | A template checkout at `~/.orch/state/templates/<project>` | One per project |
+| Bare clone (`orch project add owner/repo`) | A template checkout at `~/.orch/state/templates/<owner>.<repo>` | One per project |
 
 Implementation: the [git-cow](https://github.com/gabrielkoerich/git-cow) crate does the cloning. `src/engine/git/cow.rs` wraps it with orch's template folder, start point, `ORCH_COW_WORKTREES` switch and the rule on hidden paths, called from `setup_worktree()`.
 
@@ -32,6 +32,8 @@ Implementation: the [git-cow](https://github.com/gabrielkoerich/git-cow) crate d
 5. A directory git reports as ignored only because each file in it is ignored is cloned whole, hidden entries included. orch removes the hidden entries of such a directory. A directory an ignore rule names, such as `target/` or `node_modules/`, is build output and stays whole, so `target/debug/.fingerprint` and `node_modules/.bin` stay.
 
 No template is made or read. On the first start after an upgrade, startup removes the template an older orch left for each project with a checkout (`git_cow::remove_template`) and logs its path.
+
+Older orch versions keyed the worktrees folder and the template by the project folder name, so two projects whose folders share a name shared both. Startup removes a project's template under the old name, for a bare clone too, which makes a new one under `<owner>.<repo>` on the next task. A template or worktree whose `.git` file points at another repository is never removed through this project (#4349).
 
 ### A bare clone
 
@@ -73,6 +75,7 @@ When git-cow keeps the worktree, and in the other places orch drops a worktree (
 | Warm a bare clone's template from merged tasks only | Output from failed tasks can be broken |
 | Remove a merged worktree with git-cow's cleanup | `git branch -D` after an ancestry check cannot see a squash merge, so the local branch of every squash-merged task stayed |
 | Rename a dropped worktree into a trash folder, one delete thread | Deleting in the sync that finds it runs several large deletes at once. A limit of one removal per sync leaves finished worktrees waiting for many syncs |
+| Key worktree and template folders by `<owner>.<repo>`, one level deep | The folder name alone, which two projects can share, so startup of one deleted the other's live worktrees (#4349). `<owner>/<repo>` adds a level that `orch service prune`, `doctor` and the log path filter read as `<project>/<branch>`. A GitHub owner has no dot, so the first dot splits the key. Cost: a bare clone builds its template once more after the upgrade |
 | One clone per task, per-worktree build dirs | A shared build dir (e.g. `CARGO_TARGET_DIR`) names a tool, serialises builds on its lock and lets branches overwrite each other |
 
 ## Costs
@@ -127,4 +130,4 @@ On Linux, `cp -a --reflink=always <template>/<entry> <dir>` copies the entry int
 
 ## Operating
 
-Set `ORCH_COW_WORKTREES=0` to disable the clone path. To reset a bare clone's template, delete `~/.orch/state/templates/<project>`. The next task recreates it. To make the tasks of a project with a checkout build fast, build in the checkout.
+Set `ORCH_COW_WORKTREES=0` to disable the clone path. To reset a bare clone's template, delete `~/.orch/state/templates/<owner>.<repo>`. The next task recreates it. To make the tasks of a project with a checkout build fast, build in the checkout.

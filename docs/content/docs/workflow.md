@@ -87,12 +87,12 @@ The engine supports bidirectional channels (Telegram, Discord, Slack, GitHub, tm
 
 The engine creates worktrees before launching agents. Agents do NOT create worktrees themselves.
 
-**Worktree path:** `~/.orch/worktrees/<project>/<branch>/`
+**Worktree path:** `~/.orch/worktrees/<owner>.<repo>/<branch>/`
 
 **Steps:**
 1. `gh issue develop <issue> --base main --name <branch>` — registers branch with GitHub
 2. `git branch <branch> main` — creates branch from main
-3. `git worktree add ~/.orch/worktrees/<project>/<branch> <branch>` — creates worktree
+3. `git worktree add ~/.orch/worktrees/<owner>.<repo>/<branch> <branch>` — creates worktree
 4. Agent runs inside the worktree directory (`PROJECT_DIR` is set to worktree)
 
 **After agent finishes:**

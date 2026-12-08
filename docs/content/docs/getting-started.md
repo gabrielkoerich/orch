@@ -52,7 +52,7 @@ orch plan PLAN.md
 
 `--repo OWNER/REPO` skips the question. From a git checkout, origin is the default.
 
-`orch task add` always targets the current project (resolved from CWD). To create tasks for another project, `cd` into it first. Bare clones live at `~/.orch/projects/<owner>/<repo>.git`. Agents always work in worktrees — never in the main clone. Worktrees are under `~/.orch/worktrees/<project>/<branch>/`.
+`orch task add` always targets the current project (resolved from CWD). To create tasks for another project, `cd` into it first. Bare clones live at `~/.orch/projects/<owner>/<repo>.git`. Agents always work in worktrees — never in the main clone. Worktrees are under `~/.orch/worktrees/<owner>.<repo>/<branch>/`.
 
 ## GitHub Authentication
 
