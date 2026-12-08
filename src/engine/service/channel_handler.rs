@@ -450,108 +450,26 @@ pub(super) async fn handle_channel_message(
             let cmd_str = raw.trim().to_string();
             let channel = msg.channel.clone();
             let thread_id = msg.thread_id.clone();
-
-            if cmd_str == "/status" || cmd_str.starts_with("/status ") {
-                // /status — project-aware: show tasks for resolved project or all
-                let reply = handle_status_command(engine_refs, resolved_repo).await;
-                send_channel_reply(
-                    channels,
-                    &channel,
-                    &thread_id,
-                    reply,
-                    msg_topic_id.as_deref(),
-                )
-                .await;
-            } else if cmd_str == "/stats" || cmd_str.starts_with("/stats ") {
-                let reply = handle_stats_command(engine_refs, resolved_repo, is_general).await;
-                send_channel_reply(
-                    channels,
-                    &channel,
-                    &thread_id,
-                    reply,
-                    msg_topic_id.as_deref(),
-                )
-                .await;
-            } else if cmd_str.starts_with("/subscribe") {
-                let reply = handle_subscribe_command(
-                    &cmd_str,
-                    &channel,
-                    &thread_id,
-                    msg_topic_id.as_deref(),
-                    engine_refs,
-                    channel_router,
-                )
-                .await;
-                send_channel_reply(
-                    channels,
-                    &channel,
-                    &thread_id,
-                    reply,
-                    msg_topic_id.as_deref(),
-                )
-                .await;
-            } else if cmd_str.starts_with("/unsubscribe") {
-                let reply = handle_unsubscribe_command(
-                    &cmd_str,
-                    &channel,
-                    &thread_id,
-                    engine_refs,
-                    channel_router,
-                )
-                .await;
-                send_channel_reply(
-                    channels,
-                    &channel,
-                    &thread_id,
-                    reply,
-                    msg_topic_id.as_deref(),
-                )
-                .await;
-            } else if cmd_str.starts_with("/stream") {
-                let reply = handle_stream_command(
-                    &cmd_str,
-                    &channel,
-                    &thread_id,
-                    msg_topic_id.as_deref(),
-                    transport,
-                    engine_refs,
-                )
-                .await;
-                send_channel_reply(
-                    channels,
-                    &channel,
-                    &thread_id,
-                    reply,
-                    msg_topic_id.as_deref(),
-                )
-                .await;
-            } else if let Some(cmd) = parse_command(&cmd_str) {
-                let reply = format!(
-                    "Command `{cmd}` requires a task context. \
-                     Send it in a thread that is bound to a running task."
-                );
-                send_channel_reply(
-                    channels,
-                    &channel,
-                    &thread_id,
-                    reply,
-                    msg_topic_id.as_deref(),
-                )
-                .await;
-            } else {
-                let reply = "Available commands: /status, /stats, /subscribe, /unsubscribe, \
-                             /stream, /retry, /close, /block, /unblock, /review — \
-                             send task-specific commands in a task thread."
-                    .to_string();
-                send_channel_reply(
-                    channels,
-                    &channel,
-                    &thread_id,
-                    reply,
-                    msg_topic_id.as_deref(),
-                )
-                .await;
-            }
+            let reply = global_command_reply(
+                &cmd_str,
+                &channel,
+                &thread_id,
+                msg_topic_id.as_deref(),
+                resolved_repo,
+                is_general,
+                transport,
+                engine_refs,
+                channel_router,
+            )
+            .await;
+            send_channel_reply(
+                channels,
+                &channel,
+                &thread_id,
+                reply,
+                msg_topic_id.as_deref(),
+            )
+            .await;
         }
 
         MessageRoute::ControlSession => {
@@ -714,6 +632,62 @@ pub(super) async fn handle_channel_message(
             )
             .await;
         }
+    }
+}
+
+/// Pick the reply to a global command sent outside a task thread.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each command handler needs a different subset of the channel context"
+)]
+async fn global_command_reply(
+    cmd_str: &str,
+    channel: &str,
+    thread_id: &str,
+    topic_id: Option<&str>,
+    resolved_repo: Option<&str>,
+    is_general: bool,
+    transport: &Arc<Transport>,
+    engine_refs: &[EngineRef],
+    channel_router: &Arc<ChannelRouter>,
+) -> String {
+    if cmd_str == "/status" || cmd_str.starts_with("/status ") {
+        // /status — project-aware: show tasks for resolved project or all
+        handle_status_command(engine_refs, resolved_repo).await
+    } else if cmd_str == "/stats" || cmd_str.starts_with("/stats ") {
+        handle_stats_command(engine_refs, resolved_repo, is_general).await
+    } else if cmd_str.starts_with("/subscribe") {
+        handle_subscribe_command(
+            cmd_str,
+            channel,
+            thread_id,
+            topic_id,
+            engine_refs,
+            channel_router,
+        )
+        .await
+    } else if cmd_str.starts_with("/unsubscribe") {
+        handle_unsubscribe_command(cmd_str, channel, thread_id, engine_refs, channel_router).await
+    } else if cmd_str.starts_with("/stream") {
+        handle_stream_command(
+            cmd_str,
+            channel,
+            thread_id,
+            topic_id,
+            transport,
+            engine_refs,
+        )
+        .await
+    } else if let Some(cmd) = parse_command(cmd_str) {
+        format!(
+            "Command `{cmd}` requires a task context. \
+             Send it in a thread that is bound to a running task."
+        )
+    } else {
+        "Available commands: /status, /stats, /subscribe, /unsubscribe, \
+         /stream, /retry, /close, /block, /unblock, /review — \
+         send task-specific commands in a task thread."
+            .to_string()
     }
 }
 
@@ -959,6 +933,7 @@ pub(super) async fn handle_stream_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channels::routing::GlobalChannelConfig;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -1180,5 +1155,88 @@ mod tests {
             !actual_session.contains(':'),
             "tmux session names cannot contain a colon"
         );
+    }
+
+    async fn global_reply(cmd: &str) -> String {
+        let transport = Arc::new(Transport::new());
+        let router = Arc::new(ChannelRouter::new(&GlobalChannelConfig::default(), &[]));
+        global_command_reply(
+            cmd,
+            "telegram",
+            "1",
+            None,
+            None,
+            true,
+            &transport,
+            &[],
+            &router,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn status_with_no_engines_lists_no_tasks() {
+        assert_eq!(
+            global_reply("/status").await,
+            "**Active tasks:**\nNo tasks currently in progress."
+        );
+    }
+
+    #[tokio::test]
+    async fn subscribe_without_project_shows_usage() {
+        assert_eq!(
+            global_reply("/subscribe").await,
+            "Usage: `/subscribe <project>`\nAvailable projects: "
+        );
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_without_project_shows_usage() {
+        assert_eq!(
+            global_reply("/unsubscribe").await,
+            "Usage: `/unsubscribe <project>`"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_unknown_project() {
+        assert_eq!(global_reply("/unsubscribe x").await, "Unknown project `x`.");
+    }
+
+    #[tokio::test]
+    async fn stream_without_task_shows_usage() {
+        assert_eq!(global_reply("/stream").await, "Usage: `/stream <task_id>`");
+    }
+
+    #[tokio::test]
+    async fn stream_of_task_not_running() {
+        assert_eq!(
+            global_reply("/stream 42").await,
+            "Task `42` is not currently running or has no active session."
+        );
+    }
+
+    #[tokio::test]
+    async fn task_command_needs_task_context() {
+        assert_eq!(
+            global_reply("/retry").await,
+            "Command `/retry` requires a task context. \
+             Send it in a thread that is bound to a running task."
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_command_lists_commands() {
+        assert_eq!(
+            global_reply("/nope").await,
+            "Available commands: /status, /stats, /subscribe, /unsubscribe, \
+             /stream, /retry, /close, /block, /unblock, /review — \
+             send task-specific commands in a task thread."
+        );
+    }
+
+    #[tokio::test]
+    async fn status_prefix_without_space_is_not_status() {
+        assert_eq!(global_reply("/statusx").await, global_reply("/nope").await);
     }
 }
