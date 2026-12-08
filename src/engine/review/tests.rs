@@ -2148,3 +2148,77 @@ async fn with_an_app_the_review_is_submitted_on_the_reviewed_sha() {
     .await
     .expect("comment posted");
 }
+
+const REVIEW_BILLING_CYCLE_MESSAGE: &str =
+    "API Error: 403 You've reached your usage limit for this billing cycle.";
+
+async fn review_credit_store() -> Arc<TaskStore> {
+    cooldown::reset_global_state().await;
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    cooldown::init_cooldown_store(Arc::clone(&store)).await;
+    store
+}
+
+#[serial_test::serial(cooldown_state)]
+#[tokio::test]
+async fn review_rate_limit_billing_cycle_with_known_model_cools_only_the_model() {
+    let store = review_credit_store().await;
+    let agent = "review-4360-model";
+    let model = "model-a";
+    let err = agents::AgentError::RateLimit {
+        message: REVIEW_BILLING_CYCLE_MESSAGE.to_string(),
+    };
+
+    record_review_agent_failure("test-4360-r1", agent, Some(model), &err).await;
+
+    assert!(cooldown::is_model_in_cooldown(agent, model));
+    assert!(!cooldown::is_agent_in_cooldown(agent));
+    let credit = store
+        .kv_get(&format!("credit_failure_count:{agent}"))
+        .await
+        .unwrap();
+    assert!(credit.is_none(), "credit_failure_count set: {credit:?}");
+}
+
+#[serial_test::serial(cooldown_state)]
+#[tokio::test]
+async fn review_rate_limit_billing_cycle_without_model_cools_the_agent() {
+    let store = review_credit_store().await;
+    let agent = "review-4360-agent";
+    let err = agents::AgentError::RateLimit {
+        message: REVIEW_BILLING_CYCLE_MESSAGE.to_string(),
+    };
+
+    record_review_agent_failure("test-4360-r2", agent, None, &err).await;
+
+    assert!(cooldown::is_agent_in_cooldown(agent));
+    let credit = store
+        .kv_get(&format!("credit_failure_count:{agent}"))
+        .await
+        .unwrap();
+    assert_eq!(credit.as_deref(), Some("1"));
+}
+
+#[serial_test::serial(cooldown_state)]
+#[tokio::test]
+async fn review_out_of_credits_cools_the_agent_with_the_credit_counter() {
+    let store = review_credit_store().await;
+    let agent = "review-4360-credits";
+    let err = agents::AgentError::RateLimit {
+        message: "out of credits, please recharge your balance".to_string(),
+    };
+
+    record_review_agent_failure("test-4360-r3", agent, Some("model-a"), &err).await;
+
+    assert!(cooldown::is_agent_in_cooldown(agent));
+    let credit = store
+        .kv_get(&format!("credit_failure_count:{agent}"))
+        .await
+        .unwrap();
+    assert_eq!(credit.as_deref(), Some("1"));
+    let generic = store
+        .kv_get(&format!("failure_count:{agent}"))
+        .await
+        .unwrap();
+    assert!(generic.is_none(), "failure_count set: {generic:?}");
+}

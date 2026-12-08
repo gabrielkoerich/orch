@@ -1413,3 +1413,122 @@ async fn model_unavailable_does_not_reuse_same_agent_when_agent_cooled() {
         );
     }
 }
+
+const BILLING_CYCLE_MESSAGE: &str =
+    "API Error: 403 You've reached your usage limit for this billing cycle.";
+
+async fn handle_credit_error(
+    task_id: &str,
+    err: &AgentError,
+    agent: &str,
+    model: Option<&str>,
+    store: &Arc<TaskStore>,
+) -> ErrorHandleResult {
+    let runner = MockRunner { free: vec![] };
+    handle_error(
+        task_id,
+        err,
+        agent,
+        &runner,
+        model,
+        Some("medium"),
+        1,
+        &Some(Arc::clone(store)),
+        "owner/repo",
+    )
+    .await
+    .unwrap()
+}
+
+async fn credit_test_store() -> Arc<TaskStore> {
+    cooldown::reset_global_state().await;
+    let store = Arc::new(TaskStore::open_memory().await.expect("in-memory store"));
+    cooldown::init_cooldown_store(Arc::clone(&store)).await;
+    store
+}
+
+#[serial(cooldown_state)]
+#[tokio::test]
+async fn auth_billing_cycle_with_known_model_cools_only_the_model() {
+    let store = credit_test_store().await;
+    let agent = "test-agent-4360-auth-model";
+    let model = "model-a";
+    let err = AgentError::Auth {
+        message: BILLING_CYCLE_MESSAGE.to_string(),
+    };
+
+    handle_credit_error("test-4360-a", &err, agent, Some(model), &store).await;
+
+    assert!(cooldown::is_model_in_cooldown(agent, model));
+    assert!(!cooldown::is_agent_in_cooldown(agent));
+    assert!(!cooldown::is_model_in_cooldown(agent, "model-b"));
+    let generic = store
+        .kv_get(&format!("failure_count:{agent}"))
+        .await
+        .unwrap();
+    assert!(generic.is_none(), "failure_count bumped: {generic:?}");
+    let credit = store
+        .kv_get(&format!("credit_failure_count:{agent}"))
+        .await
+        .unwrap();
+    assert!(credit.is_none(), "credit_failure_count set: {credit:?}");
+}
+
+#[serial(cooldown_state)]
+#[tokio::test]
+async fn auth_billing_cycle_without_model_cools_the_agent() {
+    let store = credit_test_store().await;
+    let agent = "test-agent-4360-auth-agent";
+    let err = AgentError::Auth {
+        message: BILLING_CYCLE_MESSAGE.to_string(),
+    };
+
+    handle_credit_error("test-4360-b", &err, agent, None, &store).await;
+
+    assert!(cooldown::is_agent_in_cooldown(agent));
+    let credit = store
+        .kv_get(&format!("credit_failure_count:{agent}"))
+        .await
+        .unwrap();
+    assert_eq!(credit.as_deref(), Some("1"));
+    let generic = store
+        .kv_get(&format!("failure_count:{agent}"))
+        .await
+        .unwrap();
+    assert!(generic.is_none(), "failure_count bumped: {generic:?}");
+}
+
+#[serial(cooldown_state)]
+#[tokio::test]
+async fn agent_failed_billing_cycle_with_known_model_cools_only_the_model() {
+    let store = credit_test_store().await;
+    let agent = "test-agent-4360-failed-model";
+    let model = "model-a";
+    let err = AgentError::AgentFailed {
+        message: BILLING_CYCLE_MESSAGE.to_string(),
+    };
+
+    handle_credit_error("test-4360-c", &err, agent, Some(model), &store).await;
+
+    assert!(cooldown::is_model_in_cooldown(agent, model));
+    // Only the 120s failover cooldown, not the agent-wide billing cycle one
+    let agent_until = cooldown::cooldown_until(agent).unwrap_or(0);
+    assert!(agent_until - chrono::Utc::now().timestamp() <= 120);
+    let generic = store
+        .kv_get(&format!("failure_count:{agent}"))
+        .await
+        .unwrap();
+    assert!(generic.is_none(), "failure_count bumped: {generic:?}");
+    let until = cooldown::cooldown_until(&format!("{agent}:{model}"))
+        .expect("model cooldown should be active");
+    let remaining = until - chrono::Utc::now().timestamp();
+    assert!(
+        remaining >= cooldown::PERSISTENT_MODEL_BACKOFF_BASE_SECS - 30,
+        "expected the persistent model cooldown, got {remaining}s"
+    );
+    let credit = store
+        .kv_get(&format!("credit_failure_count:{agent}"))
+        .await
+        .unwrap();
+    assert!(credit.is_none(), "credit_failure_count set: {credit:?}");
+}

@@ -697,22 +697,20 @@ pub async fn record_credit_exhaustion(agent_name: &str, reason: CreditExhaustion
     );
 }
 
-// Returns false when the message is no credit exhaustion. Model-scoped billing cycle cools the model only
+// Returns the detected reason, or None. Model-scoped billing cycle cools the model only
 pub async fn record_credit_exhaustion_from_message(
     agent_name: &str,
     model: Option<&str>,
     message: &str,
-) -> bool {
-    let Some(reason) = detect_credit_exhaustion(message) else {
-        return false;
-    };
+) -> Option<CreditExhaustionReason> {
+    let reason = detect_credit_exhaustion(message)?;
     match (reason, model) {
         (CreditExhaustionReason::BillingCycleExhausted, Some(model)) => {
             record_persistent_model_failure(agent_name, model).await;
         }
         _ => record_credit_exhaustion(agent_name, reason).await,
     }
-    true
+    Some(reason)
 }
 
 /// Record that a specific agent+model combo has failed.
