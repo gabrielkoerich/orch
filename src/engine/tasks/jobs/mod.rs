@@ -582,152 +582,47 @@ pub async fn tick(
         }
 
         // Check if previous task is still active
-        let mut should_clear_task_id = false;
-        let mut should_skip = false;
-        let mut blocked = false;
-        let mut blocked_store_id = None;
-
         if let Some(ref task_id) = state.active_task_id
             && task_id.is_empty()
         {
             state.active_task_id = None;
         }
 
-        if let Some(ref task_id) = state.active_task_id {
-            let task_id_clone = task_id.clone();
-            let is_active = if job.external {
-                // Check external (GitHub) task
-                match backend.get_task(&ExternalId(task_id_clone.clone())).await {
-                    Ok(task) => {
-                        let status = task.labels.iter().find(|l| l.starts_with("status:"));
-                        match status.map(String::as_str) {
-                            Some(
-                                "status:in_progress"
-                                | "status:routed"
-                                | "status:new"
-                                | "status:needs_review"
-                                | "status:in_review"
-                                | "status:approved"
-                                | "status:waiting",
-                            )
-                            | None => true, // no status label is treated as active
-                            Some("status:blocked") => {
-                                blocked = true;
-                                false
-                            }
-                            Some(_) => false, // Done
-                        }
+        if let Some(task_id) = state.active_task_id.clone() {
+            match active_task(job, &task_id, backend, store, repo).await {
+                ActiveTask::Running => {
+                    tracing::debug!(
+                        job_id = job.id,
+                        task_id,
+                        external = job.external,
+                        "skipping: previous task still active"
+                    );
+                    continue;
+                }
+                ActiveTask::Unreadable => continue,
+                ActiveTask::Gone { error_status } => {
+                    if error_status {
+                        state.last_task_status = Some("error".to_string());
                     }
-                    Err(e) => {
-                        if is_not_found_error(&e) {
-                            tracing::warn!(
-                                job_id = job.id,
-                                task_id = task_id_clone,
-                                "active task not found (404), clearing active_task_id"
-                            );
-                            should_clear_task_id = true;
-                            state.last_task_status = Some("error".to_string());
-                        } else {
-                            tracing::warn!(
-                                job_id = job.id,
-                                task_id = task_id_clone,
-                                ?e,
-                                "transient error fetching active task, skipping tick (active_task_id preserved)"
-                            );
-                            should_skip = true;
+                    state.active_task_id = None;
+                }
+                ActiveTask::Blocked { store_id } => {
+                    if job.r#type == "task"
+                        && let Some(s) = store
+                    {
+                        let target = BlockedTask {
+                            task_id: &task_id,
+                            store_id,
+                        };
+                        match retry_blocked_task(job, &mut state, backend, s, repo, &target, now)
+                            .await
+                        {
+                            BlockedRetry::Retried | BlockedRetry::Skip => continue,
+                            BlockedRetry::CreateNew => {}
                         }
-                        false
                     }
                 }
-            } else {
-                // Check internal task via store
-                if let Some(s) = store {
-                    match s.resolve_task_id(repo, &task_id_clone).await {
-                        Ok(Some(store_id)) => match s.get(store_id).await {
-                            Ok(task) => match task.status {
-                                TaskStatus::New
-                                | TaskStatus::Routed
-                                | TaskStatus::InProgress
-                                | TaskStatus::NeedsReview
-                                | TaskStatus::InReview
-                                | TaskStatus::Approved
-                                | TaskStatus::Waiting => true,
-                                TaskStatus::Blocked => {
-                                    blocked = true;
-                                    blocked_store_id = Some(store_id);
-                                    false
-                                }
-                                TaskStatus::Done => false,
-                            },
-                            Err(e) => {
-                                tracing::warn!(
-                                    job_id = job.id,
-                                    task_id = task_id_clone,
-                                    ?e,
-                                    "transient error fetching internal task, skipping tick (active_task_id preserved)"
-                                );
-                                should_skip = true;
-                                false
-                            }
-                        },
-                        Ok(None) => {
-                            tracing::warn!(
-                                job_id = job.id,
-                                task_id = task_id_clone,
-                                "internal task not found in store, clearing active_task_id"
-                            );
-                            should_clear_task_id = true;
-                            false
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                job_id = job.id,
-                                task_id = task_id_clone,
-                                ?e,
-                                "store error resolving internal task, skipping tick (active_task_id preserved)"
-                            );
-                            should_skip = true;
-                            false
-                        }
-                    }
-                } else {
-                    should_clear_task_id = true;
-                    false
-                }
-            };
-
-            if is_active {
-                tracing::debug!(
-                    job_id = job.id,
-                    task_id = task_id_clone,
-                    external = job.external,
-                    "skipping: previous task still active"
-                );
-                should_skip = true;
-            }
-        }
-
-        // Apply deferred mutations
-        if should_clear_task_id {
-            state.active_task_id = None;
-        }
-
-        if should_skip {
-            continue;
-        }
-
-        if blocked
-            && job.r#type == "task"
-            && let Some(s) = store
-            && let Some(task_id) = state.active_task_id.clone()
-        {
-            let target = BlockedTask {
-                task_id: &task_id,
-                store_id: blocked_store_id,
-            };
-            match retry_blocked_task(job, &mut state, backend, s, repo, &target, now).await {
-                BlockedRetry::Retried | BlockedRetry::Skip => continue,
-                BlockedRetry::CreateNew => {}
+                ActiveTask::Finished => {}
             }
         }
 
@@ -818,6 +713,123 @@ pub async fn tick(
     }
 
     Ok(())
+}
+
+/// What a due job finds when it looks up its active task
+#[derive(Debug, PartialEq, Eq)]
+enum ActiveTask {
+    /// Still running, skip this tick
+    Running,
+    /// Blocked, hand it to `retry_blocked_task`
+    Blocked { store_id: Option<i64> },
+    /// Done, create a new task
+    Finished,
+    /// Deleted, clear `active_task_id`. An external 404 also sets `last_task_status` to "error"
+    Gone { error_status: bool },
+    /// Transient or store error, skip this tick and keep `active_task_id`
+    Unreadable,
+}
+
+/// Look up the job's active task on the backend for an external job, in the store otherwise
+async fn active_task(
+    job: &Job,
+    task_id: &str,
+    backend: &Arc<dyn ExternalBackend>,
+    store: Option<&Arc<TaskStore>>,
+    repo: &str,
+) -> ActiveTask {
+    if job.external {
+        // Check external (GitHub) task
+        match backend.get_task(&ExternalId(task_id.to_string())).await {
+            Ok(task) => {
+                let status = task.labels.iter().find(|l| l.starts_with("status:"));
+                match status.map(String::as_str) {
+                    Some(
+                        "status:in_progress"
+                        | "status:routed"
+                        | "status:new"
+                        | "status:needs_review"
+                        | "status:in_review"
+                        | "status:approved"
+                        | "status:waiting",
+                    )
+                    | None => ActiveTask::Running, // no status label is treated as active
+                    Some("status:blocked") => ActiveTask::Blocked { store_id: None },
+                    Some(_) => ActiveTask::Finished, // Done
+                }
+            }
+            Err(e) => {
+                if is_not_found_error(&e) {
+                    tracing::warn!(
+                        job_id = job.id,
+                        task_id,
+                        "active task not found (404), clearing active_task_id"
+                    );
+                    ActiveTask::Gone { error_status: true }
+                } else {
+                    tracing::warn!(
+                        job_id = job.id,
+                        task_id,
+                        ?e,
+                        "transient error fetching active task, skipping tick (active_task_id preserved)"
+                    );
+                    ActiveTask::Unreadable
+                }
+            }
+        }
+    } else {
+        // Check internal task via store
+        let Some(s) = store else {
+            return ActiveTask::Gone {
+                error_status: false,
+            };
+        };
+        match s.resolve_task_id(repo, task_id).await {
+            Ok(Some(store_id)) => match s.get(store_id).await {
+                Ok(task) => match task.status {
+                    TaskStatus::New
+                    | TaskStatus::Routed
+                    | TaskStatus::InProgress
+                    | TaskStatus::NeedsReview
+                    | TaskStatus::InReview
+                    | TaskStatus::Approved
+                    | TaskStatus::Waiting => ActiveTask::Running,
+                    TaskStatus::Blocked => ActiveTask::Blocked {
+                        store_id: Some(store_id),
+                    },
+                    TaskStatus::Done => ActiveTask::Finished,
+                },
+                Err(e) => {
+                    tracing::warn!(
+                        job_id = job.id,
+                        task_id,
+                        ?e,
+                        "transient error fetching internal task, skipping tick (active_task_id preserved)"
+                    );
+                    ActiveTask::Unreadable
+                }
+            },
+            Ok(None) => {
+                tracing::warn!(
+                    job_id = job.id,
+                    task_id,
+                    "internal task not found in store, clearing active_task_id"
+                );
+                ActiveTask::Gone {
+                    error_status: false,
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    job_id = job.id,
+                    task_id,
+                    ?e,
+                    "store error resolving internal task, skipping tick (active_task_id preserved)"
+                );
+                ActiveTask::Unreadable
+            }
+        }
+    }
 }
 
 /// What a due job does with its blocked task
