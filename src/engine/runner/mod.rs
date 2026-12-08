@@ -1357,7 +1357,8 @@ impl TaskRunner {
         }))
     }
 
-    /// Record task execution metrics to the database.
+    /// Record task execution metrics to the database. `outcome` comes from
+    /// `classify_run_outcome`, the same value `task_runs.outcome` gets for this run
     #[expect(
         clippy::too_many_arguments,
         reason = "a metric row needs the agent, model, route, timing and outcome together"
@@ -1370,20 +1371,11 @@ impl TaskRunner {
         route_result: Option<&RouteResult>,
         started_at: &chrono::DateTime<Utc>,
         attempts: u32,
-        final_status: &str,
-        error_type: Option<&str>,
+        outcome: &str,
     ) {
         let completed_at = Utc::now();
         #[expect(clippy::cast_precision_loss, reason = "a run duration in seconds")]
         let duration_seconds = (completed_at - *started_at).num_milliseconds() as f64 / 1000.0;
-
-        // Classify outcome based on the final status and optional error_type/last_error
-        let outcome = match final_status {
-            "done" | "in_progress" | "in_review" => "success",
-            "new" => "rerouted",
-            "needs_review" => classify_run_error_type(error_type.unwrap_or("")),
-            _ => "unknown",
-        };
 
         let complexity = route_result.map(|r| r.complexity.clone());
         let files_changed = diff::count_changed_files(&PathBuf::from(
@@ -1715,12 +1707,7 @@ impl TaskRunner {
                 route_result,
                 &started_at,
                 attempts,
-                &status,
-                if last_error.is_empty() {
-                    None
-                } else {
-                    Some(&last_error)
-                },
+                &run_audit.outcome,
             )
             .await;
         }

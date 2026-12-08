@@ -2017,3 +2017,81 @@ async fn a_preparation_timeout_before_spawn_leaves_sessions_alone() {
     assert!(tmux.session_exists(&session).await);
     tmux.kill_session(&session).await.unwrap();
 }
+
+async fn metric_outcome_after_run(
+    status: &str,
+    parse_result: Result<agents::ParsedResponse, agents::AgentError>,
+) -> (String, String, Option<String>) {
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let task_id = store
+        .create(&NewTask {
+            repo: "owner/repo".to_string(),
+            origin: "internal".to_string(),
+            title: "Test".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .to_string();
+    let runner = TaskRunner::new("owner/repo".to_string()).with_store(Arc::clone(&store));
+    let started_at = Utc::now();
+    let audit = runner
+        .build_run_audit(RunAuditInput {
+            task_id: &task_id,
+            status,
+            parse_result: &parse_result,
+            raw_stdout: "",
+            raw_stderr: "",
+            started_at: &started_at,
+            error_override: None,
+            elapsed_secs: Some(1),
+            push_failed: false,
+        })
+        .await;
+    runner
+        .record_metrics(
+            &task_id,
+            "claude",
+            None,
+            None,
+            &started_at,
+            0,
+            &audit.outcome,
+        )
+        .await;
+    let (outcome, error_type): (String, Option<String>) =
+        sqlx::query_as("SELECT outcome, error_type FROM task_metrics WHERE task_id = ?")
+            .bind(&task_id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    (audit.outcome, outcome, error_type)
+}
+
+#[tokio::test]
+async fn record_metrics_stores_a_timeout_that_sent_the_task_back_to_new() {
+    let parse_result = Err(agents::AgentError::Timeout {
+        elapsed: Duration::from_secs(1808),
+    });
+    let (run_outcome, outcome, error_type) = metric_outcome_after_run("new", parse_result).await;
+    assert_eq!(run_outcome, "timeout");
+    assert_eq!(outcome, "timeout");
+    assert_eq!(error_type.as_deref(), Some("timeout"));
+}
+
+#[tokio::test]
+async fn record_metrics_stores_a_blocked_run_as_blocked() {
+    let (run_outcome, outcome, error_type) =
+        metric_outcome_after_run("blocked", Ok(ok_parse_result("blocked"))).await;
+    assert_eq!(run_outcome, "blocked");
+    assert_eq!(outcome, "blocked");
+    assert_eq!(error_type.as_deref(), Some("blocked"));
+}
+
+#[tokio::test]
+async fn record_metrics_stores_a_successful_run_without_error_type() {
+    let (_, outcome, error_type) =
+        metric_outcome_after_run("done", Ok(ok_parse_result("done"))).await;
+    assert_eq!(outcome, "success");
+    assert_eq!(error_type, None);
+}
