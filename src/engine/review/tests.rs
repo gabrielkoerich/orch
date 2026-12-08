@@ -1,3 +1,6 @@
+use super::parse::RescueSource;
+use super::parse::UndecidedReview;
+use super::parse::classify_undecided_review;
 use super::parse::review_decision_from_response;
 use super::pr::count_ahead_commits;
 use super::publish::build_pr_review_comment;
@@ -720,17 +723,16 @@ fn review_fallback_scan_ignores_rate_limit_word_buried_in_long_report() {
         "{padding}\n+| codex | gpt-5.4 | failed | 1 |\n+| codex | gpt-5.5 | failed / aborted / (empty) | 1 each |\n+| kimi | opus | rate_limit | 1 |\n{padding}"
     );
 
-    let scan_head = agents::patterns::safe_head(
+    let undecided = classify_undecided_review(
+        "claude",
         &text_for_review,
-        agents::patterns::RATE_LIMIT_SCAN_HEAD_BYTES,
-    );
-    let scan_tail = agents::patterns::safe_tail(
         &text_for_review,
-        agents::patterns::RATE_LIMIT_SCAN_TAIL_BYTES,
+        None,
+        false,
+        true,
     );
 
-    assert!(agents::patterns::detect_rate_limit(scan_head).is_none());
-    assert!(agents::patterns::detect_rate_limit(scan_tail).is_none());
+    assert!(!matches!(undecided, UndecidedReview::AgentFailure { .. }));
 }
 
 #[test]
@@ -738,12 +740,165 @@ fn review_fallback_scan_still_detects_real_rate_limit_at_tail() {
     let padding = "x".repeat(10_000);
     let text_for_review = format!("{padding}\nError: rate limit exceeded, please try again later");
 
-    let scan_tail = agents::patterns::safe_tail(
+    let undecided = classify_undecided_review(
+        "claude",
         &text_for_review,
-        agents::patterns::RATE_LIMIT_SCAN_TAIL_BYTES,
+        &text_for_review,
+        None,
+        false,
+        true,
     );
 
-    assert!(agents::patterns::detect_rate_limit(scan_tail).is_some());
+    assert!(matches!(
+        undecided,
+        UndecidedReview::AgentFailure {
+            err: agents::AgentError::RateLimit { .. },
+            ..
+        }
+    ));
+}
+
+// ── classify_undecided_review, one test per outcome ─────────────────────
+
+#[test]
+fn classify_undecided_review_rescues_keyword_decision() {
+    let text = "Everything looks good. LGTM, approve.";
+    let Some(expected) = runner::response::infer_review_response(text) else {
+        panic!("the keyword fallback must read this text");
+    };
+
+    let undecided = classify_undecided_review("claude", text, text, None, false, true);
+
+    let UndecidedReview::Rescued {
+        response,
+        text: rescued,
+        source,
+    } = undecided
+    else {
+        panic!("expected Rescued");
+    };
+    assert_eq!(source, RescueSource::KeywordFallback);
+    assert_eq!(response.decision, expected.decision);
+    assert_eq!(rescued, text);
+}
+
+#[test]
+fn classify_undecided_review_rescues_assistant_json_without_envelope() {
+    let raw = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"{\"decision\":\"approve\",\"notes\":\"LGTM\",\"issues\":[]}"}]}}"#;
+
+    let undecided = classify_undecided_review("kimi", raw, "working on it", None, false, false);
+
+    let UndecidedReview::Rescued {
+        response,
+        text,
+        source,
+    } = undecided
+    else {
+        panic!("expected Rescued");
+    };
+    assert_eq!(source, RescueSource::AssistantJson);
+    assert_eq!(response.decision, "approve");
+    assert!(text.contains("\"decision\":\"approve\""), "{text}");
+}
+
+#[test]
+fn classify_undecided_review_infers_assistant_decision_in_completed_session() {
+    let assistant = "Everything looks good. LGTM, approve.";
+    assert!(runner::response::infer_review_response(assistant).is_some());
+    let raw = format!(
+        r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{assistant}"}}]}}}}"#
+    );
+
+    let undecided = classify_undecided_review("claude", &raw, "working on it", None, true, true);
+
+    let UndecidedReview::Rescued { text, source, .. } = undecided else {
+        panic!("expected Rescued");
+    };
+    assert_eq!(source, RescueSource::AssistantInferred);
+    assert_eq!(text, assistant);
+}
+
+#[test]
+fn classify_undecided_review_skips_assistant_rescue_with_unfinished_envelope() {
+    let raw = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"{\"decision\":\"approve\",\"notes\":\"LGTM\",\"issues\":[]}"}]}}"#;
+    let text = "I have finished looking at the code.";
+
+    let undecided = classify_undecided_review("kimi", raw, text, None, false, true);
+
+    assert!(matches!(undecided, UndecidedReview::ParseError));
+}
+
+#[test]
+fn classify_undecided_review_rate_limit_at_tail() {
+    let text = "Reviewing the diff\nError: rate limit exceeded, please try again later";
+
+    let undecided = classify_undecided_review("claude", text, text, None, false, true);
+
+    let UndecidedReview::AgentFailure { err, stored_error } = undecided else {
+        panic!("expected AgentFailure");
+    };
+    assert!(matches!(err, agents::AgentError::RateLimit { .. }));
+    assert!(
+        stored_error.starts_with("claude rate limit:"),
+        "{stored_error}"
+    );
+}
+
+#[test]
+fn classify_undecided_review_completed_session_skips_rate_limit_scan() {
+    let text = "Looked at the change. Usage was 429";
+    assert!(agents::patterns::detect_rate_limit(text).is_some());
+
+    let undecided = classify_undecided_review("claude", text, text, None, true, true);
+
+    assert!(matches!(undecided, UndecidedReview::ParseError));
+}
+
+#[test]
+fn classify_undecided_review_auth_error_at_tail() {
+    let text = "Reviewing the diff\nError: invalid api key provided";
+
+    let undecided = classify_undecided_review("claude", text, text, None, false, true);
+
+    let UndecidedReview::AgentFailure { err, stored_error } = undecided else {
+        panic!("expected AgentFailure");
+    };
+    assert!(matches!(err, agents::AgentError::Auth { .. }));
+    assert!(stored_error.starts_with("auth error:"), "{stored_error}");
+}
+
+#[test]
+fn classify_undecided_review_truncated_by_length() {
+    let raw = concat!(
+        r#"{"type":"step_start","timestamp":1000,"part":{"type":"step-start"}}"#,
+        "\n",
+        r#"{"type":"step_finish","timestamp":1002,"part":{"type":"step-finish","reason":"length","tokens":{"input":5485,"output":0,"reasoning":31241}}}"#,
+    );
+    let agent_result = agents::find_agent_result("opencode", raw).expect("opencode result");
+    assert!(agent_result.truncated_by_length);
+
+    let undecided =
+        classify_undecided_review("opencode", raw, raw, Some(&agent_result), false, false);
+
+    assert!(matches!(undecided, UndecidedReview::Truncated));
+}
+
+#[test]
+fn classify_undecided_review_mid_thought_is_incomplete() {
+    let raw = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"src/lib.rs"}}]}}"#;
+
+    let undecided = classify_undecided_review("kimi", raw, raw, None, false, false);
+
+    assert!(matches!(undecided, UndecidedReview::Incomplete));
+}
+
+#[test]
+fn classify_undecided_review_plain_prose_is_parse_error() {
+    let text = "analyzing the diff";
+
+    let undecided = classify_undecided_review("claude", text, text, None, false, true);
+
+    assert!(matches!(undecided, UndecidedReview::ParseError));
 }
 
 #[tokio::test]
