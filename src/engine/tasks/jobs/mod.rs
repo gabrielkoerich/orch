@@ -564,31 +564,17 @@ pub async fn tick(
         }
 
         // Check if schedule matches
-        let is_due = match &state.last_run {
-            Some(last) => match crate_cron::check(&job.schedule, Some(last)) {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::error!(
-                        job_id = job.id,
-                        schedule = job.schedule,
-                        ?e,
-                        "invalid cron expression, skipping"
-                    );
-                    continue;
-                }
-            },
-            None => match crate_cron::check(&job.schedule, None) {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::error!(
-                        job_id = job.id,
-                        schedule = job.schedule,
-                        ?e,
-                        "invalid cron expression, skipping"
-                    );
-                    continue;
-                }
-            },
+        let is_due = match crate_cron::check(&job.schedule, state.last_run.as_deref()) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!(
+                    job_id = job.id,
+                    schedule = job.schedule,
+                    ?e,
+                    "invalid cron expression, skipping"
+                );
+                continue;
+            }
         };
 
         if !is_due {
@@ -596,152 +582,47 @@ pub async fn tick(
         }
 
         // Check if previous task is still active
-        let mut should_clear_task_id = false;
-        let mut should_skip = false;
-        let mut blocked = false;
-        let mut blocked_store_id = None;
-
         if let Some(ref task_id) = state.active_task_id
             && task_id.is_empty()
         {
             state.active_task_id = None;
         }
 
-        if let Some(ref task_id) = state.active_task_id {
-            let task_id_clone = task_id.clone();
-            let is_active = if job.external {
-                // Check external (GitHub) task
-                match backend.get_task(&ExternalId(task_id_clone.clone())).await {
-                    Ok(task) => {
-                        let status = task.labels.iter().find(|l| l.starts_with("status:"));
-                        match status.map(String::as_str) {
-                            Some(
-                                "status:in_progress"
-                                | "status:routed"
-                                | "status:new"
-                                | "status:needs_review"
-                                | "status:in_review"
-                                | "status:approved"
-                                | "status:waiting",
-                            )
-                            | None => true, // no status label is treated as active
-                            Some("status:blocked") => {
-                                blocked = true;
-                                false
-                            }
-                            Some(_) => false, // Done
-                        }
+        if let Some(task_id) = state.active_task_id.clone() {
+            match active_task(job, &task_id, backend, store, repo).await {
+                ActiveTask::Running => {
+                    tracing::debug!(
+                        job_id = job.id,
+                        task_id,
+                        external = job.external,
+                        "skipping: previous task still active"
+                    );
+                    continue;
+                }
+                ActiveTask::Unreadable => continue,
+                ActiveTask::Gone { error_status } => {
+                    if error_status {
+                        state.last_task_status = Some("error".to_string());
                     }
-                    Err(e) => {
-                        if is_not_found_error(&e) {
-                            tracing::warn!(
-                                job_id = job.id,
-                                task_id = task_id_clone,
-                                "active task not found (404), clearing active_task_id"
-                            );
-                            should_clear_task_id = true;
-                            state.last_task_status = Some("error".to_string());
-                        } else {
-                            tracing::warn!(
-                                job_id = job.id,
-                                task_id = task_id_clone,
-                                ?e,
-                                "transient error fetching active task, skipping tick (active_task_id preserved)"
-                            );
-                            should_skip = true;
+                    state.active_task_id = None;
+                }
+                ActiveTask::Blocked { store_id } => {
+                    if job.r#type == "task"
+                        && let Some(s) = store
+                    {
+                        let target = BlockedTask {
+                            task_id: &task_id,
+                            store_id,
+                        };
+                        match retry_blocked_task(job, &mut state, backend, s, repo, &target, now)
+                            .await
+                        {
+                            BlockedRetry::Retried | BlockedRetry::Skip => continue,
+                            BlockedRetry::CreateNew => {}
                         }
-                        false
                     }
                 }
-            } else {
-                // Check internal task via store
-                if let Some(s) = store {
-                    match s.resolve_task_id(repo, &task_id_clone).await {
-                        Ok(Some(store_id)) => match s.get(store_id).await {
-                            Ok(task) => match task.status {
-                                TaskStatus::New
-                                | TaskStatus::Routed
-                                | TaskStatus::InProgress
-                                | TaskStatus::NeedsReview
-                                | TaskStatus::InReview
-                                | TaskStatus::Approved
-                                | TaskStatus::Waiting => true,
-                                TaskStatus::Blocked => {
-                                    blocked = true;
-                                    blocked_store_id = Some(store_id);
-                                    false
-                                }
-                                TaskStatus::Done => false,
-                            },
-                            Err(e) => {
-                                tracing::warn!(
-                                    job_id = job.id,
-                                    task_id = task_id_clone,
-                                    ?e,
-                                    "transient error fetching internal task, skipping tick (active_task_id preserved)"
-                                );
-                                should_skip = true;
-                                false
-                            }
-                        },
-                        Ok(None) => {
-                            tracing::warn!(
-                                job_id = job.id,
-                                task_id = task_id_clone,
-                                "internal task not found in store, clearing active_task_id"
-                            );
-                            should_clear_task_id = true;
-                            false
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                job_id = job.id,
-                                task_id = task_id_clone,
-                                ?e,
-                                "store error resolving internal task, skipping tick (active_task_id preserved)"
-                            );
-                            should_skip = true;
-                            false
-                        }
-                    }
-                } else {
-                    should_clear_task_id = true;
-                    false
-                }
-            };
-
-            if is_active {
-                tracing::debug!(
-                    job_id = job.id,
-                    task_id = task_id_clone,
-                    external = job.external,
-                    "skipping: previous task still active"
-                );
-                should_skip = true;
-            }
-        }
-
-        // Apply deferred mutations
-        if should_clear_task_id {
-            state.active_task_id = None;
-        }
-
-        if should_skip {
-            continue;
-        }
-
-        if blocked
-            && job.r#type == "task"
-            && let Some(s) = store
-            && let Some(task_id) = state.active_task_id.clone()
-        {
-            let target = BlockedTask {
-                task_id: &task_id,
-                store_id: blocked_store_id,
-            };
-            match retry_blocked_task(job, &mut state, backend, s, repo, &target, now).await {
-                BlockedRetry::Retried | BlockedRetry::Skip => continue,
-                BlockedRetry::CreateNew => {}
+                ActiveTask::Finished => {}
             }
         }
 
@@ -832,6 +713,123 @@ pub async fn tick(
     }
 
     Ok(())
+}
+
+/// What a due job finds when it looks up its active task
+#[derive(Debug, PartialEq, Eq)]
+enum ActiveTask {
+    /// Still running, skip this tick
+    Running,
+    /// Blocked, hand it to `retry_blocked_task`
+    Blocked { store_id: Option<i64> },
+    /// Done, create a new task
+    Finished,
+    /// Deleted, clear `active_task_id`. An external 404 also sets `last_task_status` to "error"
+    Gone { error_status: bool },
+    /// Transient or store error, skip this tick and keep `active_task_id`
+    Unreadable,
+}
+
+/// Look up the job's active task on the backend for an external job, in the store otherwise
+async fn active_task(
+    job: &Job,
+    task_id: &str,
+    backend: &Arc<dyn ExternalBackend>,
+    store: Option<&Arc<TaskStore>>,
+    repo: &str,
+) -> ActiveTask {
+    if job.external {
+        // Check external (GitHub) task
+        match backend.get_task(&ExternalId(task_id.to_string())).await {
+            Ok(task) => {
+                let status = task.labels.iter().find(|l| l.starts_with("status:"));
+                match status.map(String::as_str) {
+                    Some(
+                        "status:in_progress"
+                        | "status:routed"
+                        | "status:new"
+                        | "status:needs_review"
+                        | "status:in_review"
+                        | "status:approved"
+                        | "status:waiting",
+                    )
+                    | None => ActiveTask::Running, // no status label is treated as active
+                    Some("status:blocked") => ActiveTask::Blocked { store_id: None },
+                    Some(_) => ActiveTask::Finished, // Done
+                }
+            }
+            Err(e) => {
+                if is_not_found_error(&e) {
+                    tracing::warn!(
+                        job_id = job.id,
+                        task_id,
+                        "active task not found (404), clearing active_task_id"
+                    );
+                    ActiveTask::Gone { error_status: true }
+                } else {
+                    tracing::warn!(
+                        job_id = job.id,
+                        task_id,
+                        ?e,
+                        "transient error fetching active task, skipping tick (active_task_id preserved)"
+                    );
+                    ActiveTask::Unreadable
+                }
+            }
+        }
+    } else {
+        // Check internal task via store
+        let Some(s) = store else {
+            return ActiveTask::Gone {
+                error_status: false,
+            };
+        };
+        match s.resolve_task_id(repo, task_id).await {
+            Ok(Some(store_id)) => match s.get(store_id).await {
+                Ok(task) => match task.status {
+                    TaskStatus::New
+                    | TaskStatus::Routed
+                    | TaskStatus::InProgress
+                    | TaskStatus::NeedsReview
+                    | TaskStatus::InReview
+                    | TaskStatus::Approved
+                    | TaskStatus::Waiting => ActiveTask::Running,
+                    TaskStatus::Blocked => ActiveTask::Blocked {
+                        store_id: Some(store_id),
+                    },
+                    TaskStatus::Done => ActiveTask::Finished,
+                },
+                Err(e) => {
+                    tracing::warn!(
+                        job_id = job.id,
+                        task_id,
+                        ?e,
+                        "transient error fetching internal task, skipping tick (active_task_id preserved)"
+                    );
+                    ActiveTask::Unreadable
+                }
+            },
+            Ok(None) => {
+                tracing::warn!(
+                    job_id = job.id,
+                    task_id,
+                    "internal task not found in store, clearing active_task_id"
+                );
+                ActiveTask::Gone {
+                    error_status: false,
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    job_id = job.id,
+                    task_id,
+                    ?e,
+                    "store error resolving internal task, skipping tick (active_task_id preserved)"
+                );
+                ActiveTask::Unreadable
+            }
+        }
+    }
 }
 
 /// What a due job does with its blocked task
@@ -2033,6 +2031,7 @@ jobs:
     #[derive(Default)]
     struct RecordingBackend {
         labels: Vec<String>,
+        get_error: Option<String>,
         pull: Option<PullRequestCompletion>,
         moves: Mutex<Vec<(String, Status)>>,
         creates: Mutex<u32>,
@@ -2041,6 +2040,9 @@ jobs:
     #[async_trait]
     impl TaskReader for RecordingBackend {
         async fn get_task(&self, id: &ExternalId) -> anyhow::Result<ExternalTask> {
+            if let Some(e) = &self.get_error {
+                anyhow::bail!("{e}");
+            }
             let mut task = NoopBackend.get_task(id).await?;
             task.labels.clone_from(&self.labels);
             Ok(task)
@@ -2436,6 +2438,286 @@ jobs:
             job_state(&store, repo).await.active_task_id,
             Some(format!("internal:{}", created.id))
         );
+    }
+
+    const NOT_FOUND: &str = "GitHub API GET https://api.github.com/repos/o/r/issues/42 failed (404 Not Found): Not Found";
+
+    const SERVER_ERROR: &str = "GitHub API GET https://api.github.com/repos/o/r/issues/42 failed (500 Internal Server Error): boom";
+
+    /// An external job with no task template, so running it leaves `last_task_status` alone
+    const EXTERNAL_EMPTY_JOB: &str = r#"
+jobs:
+  - id: weekly
+    schedule: "* * * * *"
+    external: true
+"#;
+
+    /// Records `active_task_id` for the job and ticks once with `backend`
+    async fn tick_external(
+        config: &str,
+        active_task_id: &str,
+        backend: RecordingBackend,
+    ) -> (JobState, Arc<RecordingBackend>) {
+        let tmp = tempdir().unwrap();
+        let cfg = write_config(tmp.path(), config);
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let repo = "owner/repo";
+        let mut state = JobState::new(repo, "weekly");
+        state.active_task_id = Some(active_task_id.to_string());
+        store.upsert_job_state(&state).await.unwrap();
+        let recording = Arc::new(backend);
+        let dyn_backend: Arc<dyn ExternalBackend> = Arc::clone(&recording) as _;
+
+        tick(&cfg, &dyn_backend, Some(&store), repo, None)
+            .await
+            .unwrap();
+
+        (job_state(&store, repo).await, recording)
+    }
+
+    #[tokio::test]
+    async fn due_job_skips_while_its_internal_task_is_active() {
+        for status in [TaskStatus::InProgress, TaskStatus::Waiting] {
+            let tmp = tempdir().unwrap();
+            let cfg = write_config(tmp.path(), TASK_JOB);
+            let store = Arc::new(TaskStore::open_memory().await.unwrap());
+            let repo = "owner/repo";
+            let id = job_task(&store, repo, status).await;
+
+            tick_with_store(&cfg, &store, repo).await;
+
+            assert_eq!(store.list_all_internal(repo).await.unwrap().len(), 1);
+            assert_eq!(store.get(id).await.unwrap().status, status);
+            let state = job_state(&store, repo).await;
+            assert_eq!(state.active_task_id, Some(format!("internal:{id}")));
+            assert_eq!(state.last_run, None, "{status:?} must not run the job");
+        }
+    }
+
+    #[tokio::test]
+    async fn due_job_creates_a_task_when_its_internal_task_is_missing() {
+        let tmp = tempdir().unwrap();
+        let cfg = write_config(tmp.path(), TASK_JOB);
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let repo = "owner/repo";
+        let mut state = JobState::new(repo, "weekly");
+        state.active_task_id = Some("internal:999".to_string());
+        store.upsert_job_state(&state).await.unwrap();
+
+        tick_with_store(&cfg, &store, repo).await;
+
+        let tasks = store.list_all_internal(repo).await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        let state = job_state(&store, repo).await;
+        assert_eq!(
+            state.active_task_id,
+            Some(format!("internal:{}", tasks[0].id))
+        );
+        assert!(state.last_run.is_some());
+    }
+
+    #[tokio::test]
+    async fn due_job_clears_an_external_task_that_returns_404() {
+        let backend = RecordingBackend {
+            get_error: Some(NOT_FOUND.to_string()),
+            ..RecordingBackend::default()
+        };
+        let (state, _) = tick_external(EXTERNAL_EMPTY_JOB, "42", backend).await;
+
+        assert_eq!(state.active_task_id, None);
+        assert_eq!(state.last_task_status.as_deref(), Some("error"));
+        assert!(state.last_run.is_some());
+    }
+
+    #[tokio::test]
+    async fn due_job_creates_a_task_after_its_external_task_returns_404() {
+        let backend = RecordingBackend {
+            get_error: Some(NOT_FOUND.to_string()),
+            ..RecordingBackend::default()
+        };
+        let (state, recording) = tick_external(EXTERNAL_TASK_JOB, "42", backend).await;
+
+        assert_eq!(*recording.creates.lock().unwrap(), 1);
+        assert_eq!(state.active_task_id.as_deref(), Some("99"));
+        assert_eq!(state.last_task_status.as_deref(), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn due_job_keeps_its_external_task_on_a_transient_error() {
+        let backend = RecordingBackend {
+            get_error: Some(SERVER_ERROR.to_string()),
+            ..RecordingBackend::default()
+        };
+        let (state, recording) = tick_external(EXTERNAL_TASK_JOB, "42", backend).await;
+
+        assert_eq!(*recording.creates.lock().unwrap(), 0);
+        assert_eq!(state.active_task_id.as_deref(), Some("42"));
+        assert_eq!(state.last_run, None);
+        assert_eq!(state.last_task_status, None);
+    }
+
+    #[tokio::test]
+    async fn due_job_treats_an_external_task_without_a_status_label_as_active() {
+        let (state, recording) =
+            tick_external(EXTERNAL_TASK_JOB, "42", RecordingBackend::default()).await;
+
+        assert_eq!(*recording.creates.lock().unwrap(), 0);
+        assert!(recording.moves.lock().unwrap().is_empty());
+        assert_eq!(state.active_task_id.as_deref(), Some("42"));
+        assert_eq!(state.last_run, None);
+    }
+
+    #[tokio::test]
+    async fn due_job_treats_an_empty_active_task_id_as_none() {
+        // A lookup would fail and skip the tick, so a created task shows none ran
+        let backend = RecordingBackend {
+            get_error: Some(SERVER_ERROR.to_string()),
+            ..RecordingBackend::default()
+        };
+        let (state, recording) = tick_external(EXTERNAL_TASK_JOB, "", backend).await;
+
+        assert_eq!(*recording.creates.lock().unwrap(), 1);
+        assert_eq!(state.active_task_id.as_deref(), Some("99"));
+        assert!(state.last_run.is_some());
+    }
+
+    fn weekly_job(external: bool) -> Job {
+        Job {
+            id: "weekly".to_string(),
+            r#type: "task".to_string(),
+            schedule: "* * * * *".to_string(),
+            task: None,
+            command: None,
+            dir: None,
+            enabled: true,
+            external,
+            notify: false,
+            notify_target: None,
+            sandbox: None,
+            prompt_file: None,
+        }
+    }
+
+    async fn external_active_task(backend: RecordingBackend) -> ActiveTask {
+        let backend: Arc<dyn ExternalBackend> = Arc::new(backend);
+        active_task(&weekly_job(true), "42", &backend, None, "owner/repo").await
+    }
+
+    async fn internal_active_task(status: TaskStatus) -> (i64, ActiveTask) {
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let id = job_task(&store, "owner/repo", status).await;
+        let backend: Arc<dyn ExternalBackend> = Arc::new(NoopBackend);
+        let found = active_task(
+            &weekly_job(false),
+            &format!("internal:{id}"),
+            &backend,
+            Some(&store),
+            "owner/repo",
+        )
+        .await;
+        (id, found)
+    }
+
+    #[tokio::test]
+    async fn active_task_reads_external_status_labels() {
+        let labelled = |label: &str| RecordingBackend {
+            labels: vec!["other".to_string(), label.to_string()],
+            ..RecordingBackend::default()
+        };
+        for label in ["status:in_progress", "status:waiting", "status:approved"] {
+            assert_eq!(
+                external_active_task(labelled(label)).await,
+                ActiveTask::Running
+            );
+        }
+        assert_eq!(
+            external_active_task(RecordingBackend::default()).await,
+            ActiveTask::Running
+        );
+        assert_eq!(
+            external_active_task(labelled("status:blocked")).await,
+            ActiveTask::Blocked { store_id: None }
+        );
+        assert_eq!(
+            external_active_task(labelled("status:done")).await,
+            ActiveTask::Finished
+        );
+    }
+
+    #[tokio::test]
+    async fn active_task_tells_an_external_404_from_a_transient_error() {
+        let failing = |e: &str| RecordingBackend {
+            get_error: Some(e.to_string()),
+            ..RecordingBackend::default()
+        };
+        assert_eq!(
+            external_active_task(failing(NOT_FOUND)).await,
+            ActiveTask::Gone { error_status: true }
+        );
+        assert_eq!(
+            external_active_task(failing(SERVER_ERROR)).await,
+            ActiveTask::Unreadable
+        );
+    }
+
+    #[tokio::test]
+    async fn active_task_reads_the_internal_task_status() {
+        for status in [
+            TaskStatus::New,
+            TaskStatus::Routed,
+            TaskStatus::InProgress,
+            TaskStatus::NeedsReview,
+            TaskStatus::InReview,
+            TaskStatus::Approved,
+            TaskStatus::Waiting,
+        ] {
+            assert_eq!(
+                internal_active_task(status).await.1,
+                ActiveTask::Running,
+                "{status:?}"
+            );
+        }
+        let (id, found) = internal_active_task(TaskStatus::Blocked).await;
+        assert_eq!(found, ActiveTask::Blocked { store_id: Some(id) });
+        assert_eq!(
+            internal_active_task(TaskStatus::Done).await.1,
+            ActiveTask::Finished
+        );
+    }
+
+    #[tokio::test]
+    async fn active_task_clears_an_internal_task_it_cannot_find() {
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let backend: Arc<dyn ExternalBackend> = Arc::new(NoopBackend);
+        let job = weekly_job(false);
+        let gone = ActiveTask::Gone {
+            error_status: false,
+        };
+
+        let missing = active_task(&job, "internal:999", &backend, Some(&store), "owner/repo").await;
+        assert_eq!(missing, gone);
+        let no_store = active_task(&job, "internal:1", &backend, None, "owner/repo").await;
+        assert_eq!(no_store, gone);
+    }
+
+    #[tokio::test]
+    async fn active_task_is_unreadable_when_the_store_fails() {
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        sqlx::query("DROP TABLE tasks")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let backend: Arc<dyn ExternalBackend> = Arc::new(NoopBackend);
+
+        let found = active_task(
+            &weekly_job(false),
+            "internal:1",
+            &backend,
+            Some(&store),
+            "owner/repo",
+        )
+        .await;
+        assert_eq!(found, ActiveTask::Unreadable);
     }
 
     #[test]
