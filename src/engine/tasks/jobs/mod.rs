@@ -2581,6 +2581,145 @@ jobs:
         assert!(state.last_run.is_some());
     }
 
+    fn weekly_job(external: bool) -> Job {
+        Job {
+            id: "weekly".to_string(),
+            r#type: "task".to_string(),
+            schedule: "* * * * *".to_string(),
+            task: None,
+            command: None,
+            dir: None,
+            enabled: true,
+            external,
+            notify: false,
+            notify_target: None,
+            sandbox: None,
+            prompt_file: None,
+        }
+    }
+
+    async fn external_active_task(backend: RecordingBackend) -> ActiveTask {
+        let backend: Arc<dyn ExternalBackend> = Arc::new(backend);
+        active_task(&weekly_job(true), "42", &backend, None, "owner/repo").await
+    }
+
+    async fn internal_active_task(status: TaskStatus) -> (i64, ActiveTask) {
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let id = job_task(&store, "owner/repo", status).await;
+        let backend: Arc<dyn ExternalBackend> = Arc::new(NoopBackend);
+        let found = active_task(
+            &weekly_job(false),
+            &format!("internal:{id}"),
+            &backend,
+            Some(&store),
+            "owner/repo",
+        )
+        .await;
+        (id, found)
+    }
+
+    #[tokio::test]
+    async fn active_task_reads_external_status_labels() {
+        let labelled = |label: &str| RecordingBackend {
+            labels: vec!["other".to_string(), label.to_string()],
+            ..RecordingBackend::default()
+        };
+        for label in ["status:in_progress", "status:waiting", "status:approved"] {
+            assert_eq!(
+                external_active_task(labelled(label)).await,
+                ActiveTask::Running
+            );
+        }
+        assert_eq!(
+            external_active_task(RecordingBackend::default()).await,
+            ActiveTask::Running
+        );
+        assert_eq!(
+            external_active_task(labelled("status:blocked")).await,
+            ActiveTask::Blocked { store_id: None }
+        );
+        assert_eq!(
+            external_active_task(labelled("status:done")).await,
+            ActiveTask::Finished
+        );
+    }
+
+    #[tokio::test]
+    async fn active_task_tells_an_external_404_from_a_transient_error() {
+        let failing = |e: &str| RecordingBackend {
+            get_error: Some(e.to_string()),
+            ..RecordingBackend::default()
+        };
+        assert_eq!(
+            external_active_task(failing(NOT_FOUND)).await,
+            ActiveTask::Gone { error_status: true }
+        );
+        assert_eq!(
+            external_active_task(failing(SERVER_ERROR)).await,
+            ActiveTask::Unreadable
+        );
+    }
+
+    #[tokio::test]
+    async fn active_task_reads_the_internal_task_status() {
+        for status in [
+            TaskStatus::New,
+            TaskStatus::Routed,
+            TaskStatus::InProgress,
+            TaskStatus::NeedsReview,
+            TaskStatus::InReview,
+            TaskStatus::Approved,
+            TaskStatus::Waiting,
+        ] {
+            assert_eq!(
+                internal_active_task(status).await.1,
+                ActiveTask::Running,
+                "{status:?}"
+            );
+        }
+        let (id, found) = internal_active_task(TaskStatus::Blocked).await;
+        assert_eq!(found, ActiveTask::Blocked { store_id: Some(id) });
+        assert_eq!(
+            internal_active_task(TaskStatus::Done).await.1,
+            ActiveTask::Finished
+        );
+    }
+
+    #[tokio::test]
+    async fn active_task_clears_an_internal_task_it_cannot_find() {
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        let backend: Arc<dyn ExternalBackend> = Arc::new(NoopBackend);
+        let job = weekly_job(false);
+        let gone = ActiveTask::Gone {
+            error_status: false,
+        };
+
+        let missing = active_task(&job, "internal:999", &backend, Some(&store), "owner/repo").await;
+        assert_eq!(missing, gone);
+        let no_store = active_task(&job, "internal:1", &backend, None, "owner/repo").await;
+        assert_eq!(no_store, gone);
+    }
+
+    #[tokio::test]
+    async fn active_task_is_unreadable_when_the_store_fails() {
+        let store = Arc::new(TaskStore::open_memory().await.unwrap());
+        sqlx::query("DROP TABLE tasks")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let backend: Arc<dyn ExternalBackend> = Arc::new(NoopBackend);
+
+        let found = active_task(
+            &weekly_job(false),
+            "internal:1",
+            &backend,
+            Some(&store),
+            "owner/repo",
+        )
+        .await;
+        assert_eq!(found, ActiveTask::Unreadable);
+    }
+
     #[test]
     fn not_found_error_ignores_a_404_inside_the_issue_number() {
         let transient = anyhow::anyhow!(
