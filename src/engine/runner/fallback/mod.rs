@@ -236,6 +236,28 @@ async fn apply_vendor_reset_date(
     }
 }
 
+/// What `record_credit_cooldown` wrote for an error message.
+enum CreditCooldown {
+    /// Nothing, the caller applies its own cooldown
+    Unrecorded,
+    /// A vendor reset date or a credit exhaustion cooldown, with the detected credit reason
+    Recorded(Option<CreditExhaustionReason>),
+}
+
+async fn record_credit_cooldown(
+    agent_name: &str,
+    model_name: Option<&str>,
+    message: &str,
+) -> CreditCooldown {
+    if apply_vendor_reset_date(agent_name, model_name, message).await {
+        return CreditCooldown::Recorded(cooldown::detect_credit_exhaustion(message));
+    }
+    match cooldown::record_credit_exhaustion_from_message(agent_name, model_name, message).await {
+        Some(reason) => CreditCooldown::Recorded(Some(reason)),
+        None => CreditCooldown::Unrecorded,
+    }
+}
+
 /// Handle an agent error: classify it, attempt recovery strategies, and update store.
 ///
 /// Returns `Ok(ErrorHandleResult::EarlyReturn)` when the task was rerouted and
@@ -292,28 +314,13 @@ pub async fn handle_error(
             // specific model's plan quota was exhausted (issue #3382).
             let mut billing_cycle_model_scoped = false;
 
-            if apply_vendor_reset_date(agent_name, model_name, message).await {
-                let reason = cooldown::detect_credit_exhaustion(message);
+            if let CreditCooldown::Recorded(reason) =
+                record_credit_cooldown(agent_name, model_name, message).await
+            {
                 credit_recorded = reason.is_some();
-                billing_cycle_model_scoped =
-                    reason == Some(CreditExhaustionReason::BillingCycleExhausted);
-            } else if let Some(reason) = cooldown::detect_credit_exhaustion(message) {
-                credit_recorded = true;
-                // For billing cycle exhaustion where we know the specific model, apply
-                // model-level persistent cooldown only. The quota is scoped to that
-                // provider sub-model (e.g. github-copilot/gpt-5-mini), not the entire
-                // agent account, so an agent-wide cooldown would incorrectly block
-                // unrelated models on the same agent.
-                if reason == CreditExhaustionReason::BillingCycleExhausted {
-                    if let Some(model) = model_name {
-                        cooldown::record_persistent_model_failure(agent_name, model).await;
-                        billing_cycle_model_scoped = true;
-                    } else {
-                        cooldown::record_credit_exhaustion(agent_name, reason).await;
-                    }
-                } else {
-                    cooldown::record_credit_exhaustion(agent_name, reason).await;
-                }
+                billing_cycle_model_scoped = reason
+                    == Some(CreditExhaustionReason::BillingCycleExhausted)
+                    && model_name.is_some();
             } else if let (Some(model), Some(window_secs)) =
                 (model_name, cooldown::parse_relative_usage_window(message))
             {
