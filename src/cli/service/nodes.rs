@@ -200,10 +200,7 @@ fn hosting(entries: &[Entry], running: &[Task], me: Option<&str>, now: DateTime<
     let mut by_node: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for task in running {
         if let Some(node) = task.owner_node.as_deref() {
-            let id = task
-                .external_id
-                .clone()
-                .unwrap_or_else(|| format!("internal:{}", task.id));
+            let id = task.key();
             by_node.entry(node).or_default().insert(format!(
                 "{}#{id} {}",
                 task.repo,

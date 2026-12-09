@@ -333,7 +333,7 @@ async fn run_checks(
                         if pr.merged.unwrap_or(false) {
                             findings.push(Finding {
                                 severity: Severity::Error,
-                                task_id: task_label(task),
+                                task_id: task.key(),
                                 message: format!(
                                     "PR #{} is merged but task status is '{}'",
                                     pr_num,
@@ -354,7 +354,7 @@ async fn run_checks(
                         {
                             findings.push(Finding {
                                 severity: Severity::Warning,
-                                task_id: task_label(task),
+                                task_id: task.key(),
                                 message: format!(
                                     "branch '{}' has open PR #{} not linked in store",
                                     task.branch, n
@@ -494,7 +494,7 @@ async fn check_done_no_merged_pr(
     findings: &mut Vec<Finding>,
     repo: &str,
 ) {
-    let task_label = task_label(task);
+    let task_label = task.key();
     let store_id = task.id;
 
     match task.pr_number.and_then(|n| u64::try_from(n).ok()) {
@@ -665,7 +665,7 @@ async fn check_dirty_worktree(task: &Task, findings: &mut Vec<Finding>) {
     {
         findings.push(Finding {
                 severity: Severity::Error,
-                task_id: task_label(task),
+                task_id: task.key(),
                 message: format!(
                     "done but worktree has uncommitted changes: {} — done is terminal, file a new task to land them",
                     task.worktree
@@ -699,7 +699,7 @@ async fn check_unpushed_commits(task: &Task, findings: &mut Vec<Finding>) {
         let count = out.stdout.iter().filter(|&&b| b == b'\n').count();
         findings.push(Finding {
                 severity: Severity::Error,
-                task_id: task_label(task),
+                task_id: task.key(),
                 message: format!(
                     "done but {} unpushed commit(s) in worktree: {} — done is terminal, file a new task to land them",
                     count, task.worktree
@@ -736,7 +736,7 @@ fn check_issue_status_mismatch(
     if issue_closed && !task_done && !task_blocked && !pr_merged {
         findings.push(Finding {
             severity: Severity::Error,
-            task_id: task_label(task),
+            task_id: task.key(),
             message: format!(
                 "GitHub issue is closed but SQLite status is '{}'",
                 task.status.as_str()
@@ -746,7 +746,7 @@ fn check_issue_status_mismatch(
     } else if !issue_closed && task_done {
         findings.push(Finding {
             severity: Severity::Warning,
-            task_id: task_label(task),
+            task_id: task.key(),
             message: "SQLite status is 'done' but GitHub issue is still open".to_string(),
             fix: FixAction::CloseIssue { store_id: task.id },
         });
@@ -784,7 +784,7 @@ fn check_label_mismatch(
         };
         findings.push(Finding {
             severity: Severity::Warning,
-            task_id: task_label(task),
+            task_id: task.key(),
             message: format!(
                 "label mismatch: SQLite='{}' but GitHub labels=[{}]",
                 task.status.as_str(),
@@ -808,15 +808,12 @@ async fn check_stale_in_progress(
         return;
     }
 
-    let task_id_str = match &task.external_id {
-        Some(id) => id.clone(),
-        None => format!("internal:{}", task.id),
-    };
+    let task_id_str = task.key();
     let session = tmux.session_name(repo, &task_id_str);
     if !tmux.session_exists(&session).await {
         findings.push(Finding {
             severity: Severity::Error,
-            task_id: task_label(task),
+            task_id: task.key(),
             message: format!("status is 'in_progress' but no tmux session '{session}' found"),
             fix: FixAction::ResetToRouted { store_id: task.id },
         });
@@ -885,14 +882,14 @@ async fn check_orphaned_worktrees_in(
                             // Don't auto-clean — there's work to save
                             findings.push(Finding {
                                 severity: Severity::Warning,
-                                task_id: task_label(task),
+                                task_id: task.key(),
                                 message: format!("done but worktree has unsaved work: {wt_path}"),
                                 fix: FixAction::None,
                             });
                         } else {
                             findings.push(Finding {
                                 severity: Severity::Warning,
-                                task_id: task_label(task),
+                                task_id: task.key(),
                                 message: format!("done but worktree not cleaned up: {wt_path}"),
                                 fix: FixAction::CleanWorktree { store_id: task.id },
                             });
@@ -929,7 +926,7 @@ fn check_pr_merged_not_done(
     {
         findings.push(Finding {
             severity: Severity::Error,
-            task_id: task_label(task),
+            task_id: task.key(),
             message: format!(
                 "PR #{} is merged but task status is '{}'",
                 pr_num,
@@ -953,16 +950,13 @@ async fn check_dead_review_session(
         return;
     }
 
-    let task_id_str = match &task.external_id {
-        Some(id) => id.clone(),
-        None => format!("internal:{}", task.id),
-    };
+    let task_id_str = task.key();
     let review_task_id = format!("{task_id_str}-review");
     let session = tmux.session_name(repo, &review_task_id);
     if !tmux.session_exists(&session).await {
         findings.push(Finding {
             severity: Severity::Error,
-            task_id: task_label(task),
+            task_id: task.key(),
             message: format!("status is 'in_review' but no review session '{session}' found"),
             fix: FixAction::ResetDeadReview { store_id: task.id },
         });
@@ -1334,13 +1328,6 @@ async fn apply_fixes(
     Ok(())
 }
 
-fn task_label(task: &Task) -> String {
-    match &task.external_id {
-        Some(id) => id.clone(),
-        None => format!("internal:{}", task.id),
-    }
-}
-
 fn task_status_to_backend_status(status: TaskStatus) -> Status {
     match status {
         TaskStatus::New => Status::New,
@@ -1642,7 +1629,7 @@ mod done_is_terminal_tests {
         let issue_states = HashMap::from([("58".to_string(), ("closed".to_string(), Vec::new()))]);
         let mut findings = vec![Finding {
             severity: Severity::Error,
-            task_id: task_label(&task),
+            task_id: task.key(),
             message: "PR is merged".to_string(),
             fix: FixAction::MarkDoneFromMergedPr { store_id },
         }];
@@ -1669,7 +1656,7 @@ mod done_is_terminal_tests {
 
         let findings = vec![Finding {
             severity: Severity::Error,
-            task_id: task_label(&task),
+            task_id: task.key(),
             message: "closed issue".to_string(),
             fix: FixAction::ReopenIssue { store_id },
         }];
@@ -1767,7 +1754,7 @@ mod done_is_terminal_tests {
         let findings = vec![
             Finding {
                 severity: Severity::Error,
-                task_id: task_label(&running),
+                task_id: running.key(),
                 message: "no session".to_string(),
                 fix: FixAction::ResetToRouted {
                     store_id: running.id,
@@ -1775,7 +1762,7 @@ mod done_is_terminal_tests {
             },
             Finding {
                 severity: Severity::Error,
-                task_id: task_label(&reviewing),
+                task_id: reviewing.key(),
                 message: "no review session".to_string(),
                 fix: FixAction::ResetDeadReview {
                     store_id: reviewing.id,

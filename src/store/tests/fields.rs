@@ -1280,3 +1280,36 @@ async fn batch_mark_cleaned_empty_is_noop() {
     let store = TaskStore::open_memory().await.unwrap();
     store.batch_mark_cleaned(&[]).await.unwrap();
 }
+
+#[tokio::test]
+async fn key_prefers_external_id() {
+    let store = TaskStore::open_memory().await.unwrap();
+    let id = store
+        .create(&NewTask {
+            external_id: Some("123".to_string()),
+            repo: "owner/repo".to_string(),
+            origin: "external".to_string(),
+            title: "External".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(store.get(id).await.unwrap().key(), "123");
+}
+
+#[tokio::test]
+async fn key_falls_back_to_internal() {
+    let store = TaskStore::open_memory().await.unwrap();
+    let id = store
+        .create(&NewTask {
+            repo: "owner/repo".to_string(),
+            origin: "internal".to_string(),
+            title: "Internal".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(store.get(id).await.unwrap().key(), format!("internal:{id}"));
+}

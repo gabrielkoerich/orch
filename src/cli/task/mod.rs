@@ -1047,10 +1047,7 @@ pub async fn unblock(id: &str) -> anyhow::Result<()> {
             .map(|task| {
                 let s = Arc::clone(&s);
                 let repo = repo.clone();
-                let ext_id = task
-                    .external_id
-                    .clone()
-                    .unwrap_or_else(|| format!("internal:{}", task.id));
+                let ext_id = task.key();
                 let task_id = task.id;
                 async move {
                     let moved = unblock_task(&s, None, &repo, &ext_id, Some(task_id)).await?;
@@ -1500,10 +1497,7 @@ pub async fn deps(id: &str) -> anyhow::Result<()> {
     let store = cli::init_store().await?;
     let task_id = reference::resolve_store_id(&store, id).await?;
     let task = store.get(task_id).await?;
-    let shown = task
-        .external_id
-        .clone()
-        .unwrap_or_else(|| format!("internal:{}", task.id));
+    let shown = task.key();
     println!("{shown} {} [{}]", task.title, task.status.as_str());
     println!("Waiting on:");
     let dependencies = store.list_dependencies(task_id).await?;
@@ -1535,10 +1529,7 @@ pub async fn deps(id: &str) -> anyhow::Result<()> {
     }
     for dep in dependents {
         let waiter = store.get(dep.task_id).await?;
-        let label = waiter
-            .external_id
-            .clone()
-            .unwrap_or_else(|| format!("internal:{}", waiter.id));
+        let label = waiter.key();
         println!("  {label}  {}  {}", waiter.status.as_str(), waiter.title);
     }
     Ok(())

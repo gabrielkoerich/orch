@@ -968,10 +968,7 @@ pub(crate) async fn dispatch_routed_tasks_global(
         {
             tracing::warn!(repo = %repo, count = tasks.len(), "global sweep: repo has no project directory, blocking its routed tasks");
             for task in &tasks {
-                let ext = task
-                    .external_id
-                    .clone()
-                    .unwrap_or_else(|| format!("internal:{}", task.id));
+                let ext = task.key();
                 block_task_without_project(&task_manager, store, &repo, &ext).await;
             }
             continue;

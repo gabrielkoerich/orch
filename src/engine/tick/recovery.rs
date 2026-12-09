@@ -1188,10 +1188,7 @@ pub(crate) async fn recover_untracked_repo_stuck_tasks(
         .iter()
         .filter(|t| !active_repos.contains(&t.repo))
     {
-        let external_id = task
-            .external_id
-            .clone()
-            .unwrap_or_else(|| format!("internal:{}", task.id));
+        let external_id = task.key();
         let Some(timing) = stuck
             .reclaim(&task.repo, &external_id, &task.updated_at)
             .await

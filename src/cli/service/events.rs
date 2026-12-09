@@ -155,7 +155,7 @@ async fn resync_from_store(
         {
             continue;
         }
-        let key = task_key(t);
+        let key = t.key();
         if let Some(tf) = task_filter
             && key != tf
             && t.external_id.as_deref() != Some(tf)
@@ -199,13 +199,13 @@ async fn stream_from_store(
 
     println!("Watching store for status changes (polling every 3s)...\n");
 
-    // Snapshot of last known statuses: task_key -> (status, agent, pr_number)
+    // Snapshot of last known statuses: task key -> (status, agent, pr_number)
     let mut last_status: HashMap<String, (String, Option<String>, Option<i32>)> = HashMap::new();
 
     // Seed initial state
     let tasks = store.list_all_active_global().await.unwrap_or_default();
     for t in &tasks {
-        let key = task_key(t);
+        let key = t.key();
         last_status.insert(
             key,
             (t.status.as_str().to_string(), t.agent.clone(), t.pr_number),
@@ -221,7 +221,7 @@ async fn stream_from_store(
         };
 
         for t in &tasks {
-            let key = task_key(t);
+            let key = t.key();
 
             // Apply filters
             if let Some(ref rf) = repo_filter
@@ -265,7 +265,7 @@ async fn stream_from_store(
         }
 
         // Check for tasks that were removed (completed + cleaned up)
-        let active_keys: HashSet<String> = tasks.iter().map(task_key).collect();
+        let active_keys: HashSet<String> = tasks.iter().map(Task::key).collect();
         let disappeared: Vec<String> = last_status
             .keys()
             .filter(|k| !active_keys.contains(*k))
@@ -280,13 +280,6 @@ async fn stream_from_store(
             }
         }
     }
-}
-
-/// Derive a display key for a task: prefer external_id, fall back to internal id.
-fn task_key(t: &Task) -> String {
-    t.external_id
-        .clone()
-        .unwrap_or_else(|| format!("internal:{}", t.id))
 }
 
 #[cfg(test)]
@@ -365,7 +358,7 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        assert_eq!(task_key(&t), "123");
+        assert_eq!(t.key(), "123");
     }
 
     #[test]
@@ -433,6 +426,6 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        assert_eq!(task_key(&t), "internal:7");
+        assert_eq!(t.key(), "internal:7");
     }
 }

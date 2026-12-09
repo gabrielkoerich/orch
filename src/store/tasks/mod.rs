@@ -315,6 +315,13 @@ impl Task {
     pub fn reported_cost_usd(&self) -> Option<f64> {
         (self.total_cost_usd > 0.0).then_some(self.total_cost_usd)
     }
+
+    /// The external id, or `internal:<id>` for a task with none
+    pub fn key(&self) -> String {
+        self.external_id
+            .clone()
+            .unwrap_or_else(|| format!("internal:{}", self.id))
+    }
 }
 
 /// Parameters for creating a new task.
