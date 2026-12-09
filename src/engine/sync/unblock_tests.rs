@@ -1313,3 +1313,230 @@ async fn global_rebroadcast_sweep_skips_reset_without_routable_review_agent() {
     assert_eq!(task.status, TaskStatus::Blocked);
     assert_eq!(task.block_reason.as_deref(), Some(REBROADCAST_BLOCK_REASON));
 }
+
+/// One finished run: attempt, run type, outcome and error
+type RunSpec<'a> = (i32, &'a str, &'a str, &'a str);
+
+async fn blocked_task_with_runs(
+    store: &Arc<TaskStore>,
+    ext_id: &str,
+    fields: &[(&str, serde_json::Value)],
+    runs: &[RunSpec<'_>],
+) -> i64 {
+    let id = store
+        .upsert_external(&crate::store::UpsertExternal {
+            repo: "owner/repo",
+            ext_id,
+            title: "Blocked task",
+            body: "",
+            author: "",
+            url: "",
+            labels: &[],
+            origin: "github",
+        })
+        .await
+        .unwrap();
+    store.update_status(id, TaskStatus::Blocked).await.unwrap();
+    if !fields.is_empty() {
+        store.set_fields(id, fields).await.unwrap();
+    }
+    for &(attempt, run_type, outcome, error) in runs {
+        let run_id = store
+            .start_run(&crate::store::StartRun {
+                task_id: id,
+                attempt,
+                run_type,
+                agent: "claude",
+                model: "opus",
+                command: "claude",
+                prompt: "fix the bug",
+            })
+            .await
+            .unwrap();
+        store
+            .complete_run(&crate::store::CompleteRun {
+                run_id,
+                exit_code: Some(1),
+                stdout: "",
+                stderr: "",
+                parsed: "",
+                outcome,
+                error,
+                tokens: RunTokenUsage::default(),
+            })
+            .await
+            .unwrap();
+    }
+    id
+}
+
+async fn run_auto_unblock(store: &Arc<TaskStore>) {
+    let backend: Arc<dyn ExternalBackend> = IngestMockBackend::with_tasks(vec![]);
+    let task_manager = Arc::new(TaskManager::with_store(
+        backend,
+        Arc::clone(store),
+        "owner/repo".to_string(),
+    ));
+    auto_unblock_blocked_tasks(
+        "owner/repo",
+        &task_manager,
+        store,
+        &Arc::new(DashMap::new()),
+        &Arc::new(DashSet::new()),
+    )
+    .await
+    .unwrap();
+}
+
+#[serial(cooldown_state)]
+#[tokio::test]
+async fn auto_unblock_sends_review_failure_to_needs_review_and_clears_review_counters() {
+    cooldown::reset_global_state().await;
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let id = blocked_task_with_runs(
+        &store,
+        "4369a",
+        &[
+            ("review_agent_failures", serde_json::json!(2)),
+            ("review_invocations", serde_json::json!(4)),
+            ("review_resets", serde_json::json!(1)),
+        ],
+        &[(1, "review", "rate_limit", "rate limit exceeded")],
+    )
+    .await;
+
+    run_auto_unblock(&store).await;
+
+    let task = store.get(id).await.unwrap();
+    assert_eq!(task.status, TaskStatus::NeedsReview);
+    assert_eq!(task.review_agent_failures, 0);
+    assert_eq!(task.review_invocations, 0);
+    assert_eq!(task.review_resets, 0);
+    assert_eq!(task.auto_unblock_count, 1);
+    let activity = store.get_activity(id, None).await.unwrap();
+    let row = activity
+        .iter()
+        .find(|a| a.event_type == "auto_unblock")
+        .expect("auto_unblock activity row");
+    assert_eq!(row.from_status.as_deref(), Some("blocked"));
+    assert_eq!(row.to_status.as_deref(), Some("needs_review"));
+}
+
+#[serial(cooldown_state)]
+#[tokio::test]
+async fn auto_unblock_counts_only_the_newest_three_failures() {
+    cooldown::reset_global_state().await;
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let id = blocked_task_with_runs(
+        &store,
+        "4369b",
+        &[],
+        &[
+            (1, "agent", "error", "exceeded max attempts (11/10)"),
+            (2, "agent", "rate_limit", "rate limit exceeded"),
+            (3, "agent", "rate_limit", "rate limit exceeded"),
+            (4, "agent", "rate_limit", "rate limit exceeded"),
+        ],
+    )
+    .await;
+
+    run_auto_unblock(&store).await;
+
+    let task = store.get(id).await.unwrap();
+    assert_eq!(task.status, TaskStatus::New);
+    assert_eq!(task.auto_unblock_count, 1);
+}
+
+#[serial(cooldown_state)]
+#[tokio::test]
+async fn auto_unblock_leaves_task_blocked_after_three_unblocks_for_the_same_reason() {
+    cooldown::reset_global_state().await;
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let id = blocked_task_with_runs(
+        &store,
+        "4369c",
+        &[
+            ("auto_unblock_count", serde_json::json!(3)),
+            ("auto_unblock_last_reason", serde_json::json!("RateLimit")),
+            (
+                "auto_unblock_last_at",
+                serde_json::json!("2020-01-01T00:00:00Z"),
+            ),
+        ],
+        &[(1, "agent", "rate_limit", "rate limit exceeded")],
+    )
+    .await;
+
+    run_auto_unblock(&store).await;
+
+    let task = store.get(id).await.unwrap();
+    assert_eq!(task.status, TaskStatus::Blocked);
+    assert_eq!(task.auto_unblock_count, 3);
+}
+
+#[serial(cooldown_state)]
+#[tokio::test]
+async fn auto_unblock_unblocks_after_three_unblocks_when_the_reason_changed() {
+    cooldown::reset_global_state().await;
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let id = blocked_task_with_runs(
+        &store,
+        "4369d",
+        &[
+            ("auto_unblock_count", serde_json::json!(3)),
+            ("auto_unblock_last_reason", serde_json::json!("Timeout")),
+            (
+                "auto_unblock_last_at",
+                serde_json::json!(chrono::Utc::now().to_rfc3339()),
+            ),
+        ],
+        &[(1, "agent", "rate_limit", "rate limit exceeded")],
+    )
+    .await;
+
+    run_auto_unblock(&store).await;
+
+    let task = store.get(id).await.unwrap();
+    assert_eq!(task.status, TaskStatus::New);
+    assert_eq!(task.auto_unblock_count, 1);
+    assert_eq!(task.auto_unblock_last_reason, "RateLimit");
+}
+
+#[serial(cooldown_state)]
+#[tokio::test]
+async fn auto_unblock_activity_count_matches_the_stored_count() {
+    cooldown::reset_global_state().await;
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let id = blocked_task_with_runs(
+        &store,
+        "4369e",
+        &[
+            ("auto_unblock_count", serde_json::json!(1)),
+            ("auto_unblock_last_reason", serde_json::json!("RateLimit")),
+            (
+                "auto_unblock_last_at",
+                serde_json::json!("2020-01-01T00:00:00Z"),
+            ),
+        ],
+        &[(1, "agent", "rate_limit", "rate limit exceeded")],
+    )
+    .await;
+
+    run_auto_unblock(&store).await;
+
+    let task = store.get(id).await.unwrap();
+    assert_eq!(task.status, TaskStatus::New);
+    assert_eq!(task.auto_unblock_count, 2);
+    let activity = store.get_activity(id, None).await.unwrap();
+    let row = activity
+        .iter()
+        .find(|a| a.event_type == "auto_unblock")
+        .expect("auto_unblock activity row");
+    assert_eq!(row.to_status.as_deref(), Some("new"));
+    assert_eq!(
+        row.details["count"],
+        serde_json::json!(task.auto_unblock_count)
+    );
+    assert_eq!(row.details["reason"], serde_json::json!("RateLimit"));
+    assert_eq!(row.details["failures"], serde_json::json!(["RateLimit"]));
+}
