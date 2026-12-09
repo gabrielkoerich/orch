@@ -561,10 +561,7 @@ pub async fn inspect(id: &str) -> anyhow::Result<()> {
     }
 
     // ── Live session ─────────────────────────────────────────────────────────
-    let task_key = task
-        .external_id
-        .clone()
-        .unwrap_or_else(|| format!("internal:{}", task.id));
+    let task_key = task.key();
     let tmux = TmuxManager::new();
     let session = tmux.session_name(&task.repo, &task_key);
     if tmux.session_exists(&session).await {
