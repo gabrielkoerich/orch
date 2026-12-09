@@ -14,6 +14,7 @@ use crate::cooldown;
 use crate::cooldown::CreditExhaustionReason;
 use crate::engine;
 use crate::engine::agents;
+use crate::engine::router::RouterConfig;
 use crate::sys::cmd_cache;
 
 /// Summarizes a rate limit error by extracting key information from Claude's API retry JSON.
@@ -258,6 +259,13 @@ async fn record_credit_cooldown(
     }
 }
 
+/// The models the config lists for `agent` in the task's tier, the only ones a model failover may pick
+pub fn config_failover_models(agent: &str, complexity: Option<&str>) -> Vec<String> {
+    RouterConfig::from_config()
+        .model_pool_for_complexity(agent, complexity.unwrap_or("medium"))
+        .unwrap_or_default()
+}
+
 /// Handle an agent error: classify it, attempt recovery strategies, and update store.
 ///
 /// Returns `Ok(ErrorHandleResult::EarlyReturn)` when the task was rerouted and
@@ -272,6 +280,7 @@ pub async fn handle_error(
     agent_err: &agents::AgentError,
     agent_name: &str,
     agent_runner: &dyn agents::AgentRunner,
+    failover_models: &[String],
     model_name: Option<&str>,
     complexity: Option<&str>,
     new_attempts: u32,
@@ -423,12 +432,11 @@ pub async fn handle_error(
             // Try next model before switching agent, unless the agent is cooled
             // (an agent-wide cooldown must not be defeated by model substitution)
             let agent_cooled = cooldown::is_agent_in_cooldown(agent_name);
-            let models = agent_runner.available_models();
             let current_model = model_name.unwrap_or("");
             let next_model = if agent_cooled {
                 None
             } else {
-                models.iter().find(|m| {
+                failover_models.iter().find(|m| {
                     m.as_str() != current_model
                         && m.as_str() != model
                         && !response::is_model_in_cooldown(agent_name, m)

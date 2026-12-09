@@ -953,11 +953,6 @@ pub trait AgentRunner: Send + Sync {
         err
     }
 
-    /// Models available for this agent (for intra-agent failover).
-    fn available_models(&self) -> Vec<String> {
-        vec![]
-    }
-
     /// Free/fallback models for last-resort failover.
     fn free_models(&self) -> Vec<String> {
         vec![]

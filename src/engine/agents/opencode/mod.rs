@@ -635,14 +635,6 @@ impl AgentRunner for OpenCodeRunner {
         discover_free_opencode_models()
     }
 
-    fn available_models(&self) -> Vec<String> {
-        // Known default models; could be extended with `opencode models` discovery
-        vec![
-            "anthropic/claude-sonnet-4-20250514".to_string(),
-            "openai/gpt-4.1".to_string(),
-        ]
-    }
-
     fn router_command(&self, prompt: &str, model: Option<&str>) -> anyhow::Result<Command> {
         // Routing only needs text output — no tools fire.
         // `--dangerously-skip-permissions` prevents the user's global

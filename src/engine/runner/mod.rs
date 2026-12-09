@@ -1270,11 +1270,21 @@ impl TaskRunner {
                 (status, push_failed, None)
             }
             Err(ref agent_err) => {
+                let failover_models =
+                    if matches!(agent_err, agents::AgentError::ModelUnavailable { .. }) {
+                        fallback::config_failover_models(
+                            &init.agent_name,
+                            init.complexity.as_deref(),
+                        )
+                    } else {
+                        Vec::new()
+                    };
                 match fallback::handle_error(
                     task_id,
                     agent_err,
                     &init.agent_name,
                     &*agent_runner,
+                    &failover_models,
                     init.model_name.as_deref(),
                     init.complexity.as_deref(),
                     init.new_attempts,

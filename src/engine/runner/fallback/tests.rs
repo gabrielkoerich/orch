@@ -12,69 +12,6 @@ struct MockRunner {
     free: Vec<String>,
 }
 
-struct MockRunnerWithModels {
-    models: Vec<String>,
-}
-
-impl AgentRunner for MockRunnerWithModels {
-    fn stream_events(&self, _event: &serde_json::Value) -> Vec<StreamEvent> {
-        vec![]
-    }
-
-    fn name(&self) -> &'static str {
-        "opencode"
-    }
-
-    fn build_command(
-        &self,
-        _model: Option<&str>,
-        _timeout_cmd: &str,
-        _sys_file: &str,
-        _msg_file: &str,
-        _permissions: &PermissionRules,
-    ) -> String {
-        String::new()
-    }
-
-    fn parse_response(&self, _raw: &str) -> Result<ParsedResponse, AgentError> {
-        Ok(ParsedResponse {
-            response: AgentResponse {
-                status: "done".to_string(),
-                summary: String::new(),
-                accomplished: vec![],
-                remaining: vec![],
-                files: vec![],
-                error: None,
-                input_tokens: None,
-                output_tokens: None,
-                learnings: vec![],
-                delegations: vec![],
-                screenshots: vec![],
-                screenshot_note: None,
-            },
-            input_tokens: None,
-            output_tokens: None,
-            cost_usd: None,
-            duration_ms: None,
-        })
-    }
-
-    fn classify_error(&self, _exit_code: i32, _stdout: &str, _stderr: &str) -> AgentError {
-        AgentError::Unknown {
-            exit_code: 0,
-            message: String::new(),
-        }
-    }
-
-    fn available_models(&self) -> Vec<String> {
-        self.models.clone()
-    }
-
-    fn router_command(&self, _prompt: &str, _model: Option<&str>) -> anyhow::Result<Command> {
-        anyhow::bail!("not implemented")
-    }
-}
-
 impl AgentRunner for MockRunner {
     fn stream_events(&self, _event: &serde_json::Value) -> Vec<StreamEvent> {
         vec![]
@@ -162,6 +99,7 @@ async fn rate_limit_sets_agent_cooldown_immediately() {
         &err,
         agent,
         &runner,
+        &[],
         Some("sonnet"),
         Some("medium"),
         1,
@@ -211,6 +149,7 @@ async fn rate_limit_sets_both_agent_and_model_cooldowns() {
         &err,
         agent,
         &runner,
+        &[],
         Some(model),
         Some("simple"),
         1,
@@ -252,6 +191,7 @@ async fn rate_limit_cooldown_is_model_specific() {
         &err,
         agent,
         &runner,
+        &[],
         Some(cooled_model),
         Some("simple"),
         1,
@@ -302,6 +242,7 @@ async fn credit_exhaustion_does_not_bump_generic_failure_count() {
         &err,
         agent,
         &runner,
+        &[],
         None,
         Some("simple"),
         1,
@@ -352,6 +293,7 @@ async fn two_timeouts_leave_model_routable() {
             &err,
             agent,
             &runner,
+            &[],
             Some(model),
             Some("simple"),
             i,
@@ -399,6 +341,7 @@ async fn interrupted_run_does_not_write_rate_limit() {
         &err,
         agent,
         &runner,
+        &[],
         Some(model),
         Some("medium"),
         1,
@@ -450,6 +393,7 @@ async fn rate_limit_with_relative_window_sets_window_length_model_cooldown() {
         &err,
         agent,
         &runner,
+        &[],
         Some(model),
         Some("medium"),
         1,
@@ -493,6 +437,7 @@ async fn provider_returned_error_sets_short_model_cooldown() {
         &err,
         agent,
         &runner,
+        &[],
         Some(model),
         Some("simple"),
         1,
@@ -531,6 +476,7 @@ async fn model_unavailable_sets_persistent_model_cooldown_for_codex_style() {
         &err,
         agent,
         &runner,
+        &[],
         Some(model),
         Some("simple"),
         1,
@@ -563,6 +509,7 @@ async fn vendor_reset_remaining(agent: &str, model: &str, message: &str) -> i64 
         &err,
         agent,
         &runner,
+        &[],
         Some(model),
         Some("simple"),
         1,
@@ -630,6 +577,7 @@ async fn agent_failed_insufficient_balance_sets_credit_cooldown() {
         &err,
         agent,
         &runner,
+        &[],
         Some("sonnet"),
         Some("medium"),
         1,
@@ -674,6 +622,7 @@ async fn silent_exit0_retries_free_model_for_simple_complexity() {
         &err,
         "opencode",
         &runner,
+        &[],
         Some("opencode/gpt-5.4-mini"),
         Some("simple"),
         1,
@@ -707,6 +656,7 @@ async fn silent_exit0_retries_free_model_when_complexity_unknown() {
         &err,
         "opencode",
         &runner,
+        &[],
         Some("opencode/gpt-5.4-mini"),
         None,
         1,
@@ -740,6 +690,7 @@ async fn silent_exit0_retries_free_model_for_medium_complexity() {
         &err,
         "opencode",
         &runner,
+        &[],
         Some("opencode/copilot-gpt-5.4-mini"),
         Some("medium"),
         1,
@@ -773,6 +724,7 @@ async fn silent_exit0_retries_free_model_for_complex_complexity() {
         &err,
         "opencode",
         &runner,
+        &[],
         Some("opencode/copilot-gpt-5.4-mini"),
         Some("complex"),
         1,
@@ -804,6 +756,7 @@ async fn context_overflow_escalates_to_needs_review_immediately() {
         &err,
         "claude",
         &runner,
+        &[],
         Some("sonnet"),
         Some("medium"),
         1,
@@ -839,6 +792,7 @@ async fn free_model_reroute_succeeds_without_store() {
         &err,
         "opencode",
         &runner,
+        &[],
         Some("opencode/gpt-5.4-mini"),
         Some("simple"),
         1,
@@ -869,6 +823,7 @@ async fn silent_exit0_falls_through_when_no_free_models() {
         &err,
         "opencode",
         &runner,
+        &[],
         Some("opencode/gpt-5.4-mini"),
         Some("simple"),
         1,
@@ -912,6 +867,7 @@ async fn invalid_response_sets_model_cooldown() {
         &err,
         agent,
         &runner,
+        &[],
         Some(model),
         Some("simple"),
         1,
@@ -951,6 +907,7 @@ async fn billing_cycle_exhausted_with_known_model_sets_only_model_cooldown() {
         &err,
         agent,
         &runner,
+        &[],
         Some(model),
         Some("medium"),
         1,
@@ -1166,6 +1123,7 @@ async fn model_not_found_applies_persistent_cooldown() {
         &err,
         agent,
         &runner,
+        &[],
         Some(model),
         Some("complex"),
         1,
@@ -1215,6 +1173,7 @@ async fn model_not_supported_applies_persistent_cooldown() {
         &err,
         agent,
         &runner,
+        &[],
         Some(model),
         Some("medium"),
         1,
@@ -1261,6 +1220,7 @@ async fn model_not_available_in_country_applies_persistent_cooldown() {
             &err,
             agent,
             &runner,
+            &[],
             Some(model),
             Some("medium"),
             1,
@@ -1313,6 +1273,7 @@ async fn thinking_block_conflict_does_not_set_cooldown() {
         &err,
         agent,
         &runner,
+        &[],
         Some(model),
         Some("complex"),
         1,
@@ -1352,6 +1313,7 @@ async fn model_unavailable_transient_applies_short_cooldown() {
         &err,
         agent,
         &runner,
+        &[],
         Some(model),
         Some("medium"),
         1,
@@ -1381,9 +1343,8 @@ async fn model_unavailable_does_not_reuse_same_agent_when_agent_cooled() {
     let agent = "codex-3620";
     let failing_model = "gpt-5.4";
     let other_model = "gpt-5.5";
-    let runner = MockRunnerWithModels {
-        models: vec![failing_model.to_string(), other_model.to_string()],
-    };
+    let runner = MockRunner { free: vec![] };
+    let configured = [failing_model.to_string(), other_model.to_string()];
 
     cooldown::set_agent_cooldown(agent, 3600).await;
 
@@ -1397,6 +1358,7 @@ async fn model_unavailable_does_not_reuse_same_agent_when_agent_cooled() {
         &err,
         agent,
         &runner,
+        &configured,
         Some(failing_model),
         Some("medium"),
         1,
@@ -1430,6 +1392,7 @@ async fn handle_credit_error(
         err,
         agent,
         &runner,
+        &[],
         model,
         Some("medium"),
         1,
@@ -1531,4 +1494,89 @@ async fn agent_failed_billing_cycle_with_known_model_cools_only_the_model() {
         .await
         .unwrap();
     assert!(credit.is_none(), "credit_failure_count set: {credit:?}");
+}
+
+async fn model_unavailable_failover(
+    task: &str,
+    agent: &str,
+    configured: &[String],
+    cooled: &[&str],
+) -> (ErrorHandleResult, Option<String>) {
+    let store = credit_test_store().await;
+    for model in cooled {
+        cooldown::set_model_cooldown_until(agent, model, i64::MAX / 2).await;
+    }
+    let store_id = store
+        .create_internal("owner/repo", "t", "b", "test", "", None)
+        .await
+        .unwrap();
+    store
+        .set_fields(
+            store_id,
+            &[
+                ("agent", serde_json::json!(agent)),
+                ("model", serde_json::json!("gone-model")),
+            ],
+        )
+        .await
+        .unwrap();
+    let task_id = format!("internal:{store_id}");
+    let err = AgentError::ModelUnavailable {
+        model: "gone-model".to_string(),
+        message: "model not found".to_string(),
+    };
+    let store_opt = Some(Arc::clone(&store));
+    let result = handle_error(
+        &task_id,
+        &err,
+        agent,
+        &MockRunner { free: vec![] },
+        configured,
+        Some("gone-model"),
+        Some("medium"),
+        1,
+        &store_opt,
+        task,
+    )
+    .await
+    .unwrap();
+    let model = store.get(store_id).await.unwrap().model;
+    (result, model)
+}
+
+#[serial(cooldown_state)]
+#[tokio::test]
+async fn model_unavailable_failover_picks_only_a_configured_model() {
+    let agent = "agent-4374-configured";
+    let configured = [
+        "gone-model".to_string(),
+        "cooled-model".to_string(),
+        "next-model".to_string(),
+    ];
+    let (result, model) =
+        model_unavailable_failover("owner/repo", agent, &configured, &["cooled-model"]).await;
+
+    assert!(
+        matches!(result, ErrorHandleResult::EarlyReturn { ref status } if status == "routed"),
+        "expected a same-agent retry, got {result:?}"
+    );
+    assert_eq!(model.as_deref(), Some("next-model"));
+}
+
+#[serial(cooldown_state)]
+#[tokio::test]
+async fn model_unavailable_failover_without_a_configured_alternative_sets_no_model() {
+    let agent = "agent-4374-unconfigured";
+    let (result, model) =
+        model_unavailable_failover("owner/repo", agent, &["gone-model".to_string()], &[]).await;
+
+    assert!(
+        !matches!(result, ErrorHandleResult::EarlyReturn { ref status } if status == "routed"),
+        "no configured alternative must not retry the same agent, got {result:?}"
+    );
+    // The agent failover clears the model so the router picks one, no name is made up here
+    assert!(
+        matches!(model.as_deref(), None | Some("" | "gone-model")),
+        "the model was set to {model:?}"
+    );
 }
