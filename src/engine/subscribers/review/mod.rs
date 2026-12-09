@@ -589,6 +589,7 @@ pub(crate) async fn run_review(
         return;
     }
 
+    let mut permit = Some(permit);
     match outcome {
         ReviewOutcome::Reset => {
             // Kill any stale tmux review session before resetting — the
@@ -601,13 +602,7 @@ pub(crate) async fn run_review(
             tmux_c.kill_session(&stale_session).await.ok();
             // Backoff before re-queuing to prevent rapid spin
             // if the review agent keeps failing instantly.
-            time::sleep(Duration::from_secs(10)).await;
-            if let Err(e) = task_manager_c
-                .update_task_status(&ExternalId(tid.clone()), Status::NeedsReview)
-                .await
-            {
-                tracing::error!(task_id = %tid, err = %e, "update_task_status(NeedsReview) failed — task may be stuck in InReview");
-            }
+            requeue_after_backoff(&task_manager_c, &tid, Duration::from_secs(10)).await;
         }
         ReviewOutcome::Reroute => {
             // Merge conflict or similar — route back to the
@@ -674,13 +669,9 @@ pub(crate) async fn run_review(
                 wait_secs,
                 "deferring review retry due to agent rate limit cooldown"
             );
-            time::sleep(Duration::from_secs(wait_secs)).await;
-            if let Err(e) = task_manager_c
-                .update_task_status(&ExternalId(tid.clone()), Status::NeedsReview)
-                .await
-            {
-                tracing::error!(task_id = %tid, err = %e, "update_task_status(NeedsReview) failed after rate limit backoff — task may be stuck in InReview");
-            }
+            // The wait can last hours, so `orch cooldown clear` must find the slot free
+            drop(permit.take());
+            requeue_after_backoff(&task_manager_c, &tid, Duration::from_secs(wait_secs)).await;
         }
         ReviewOutcome::Block(reason) => {
             // Persist block_reason BEFORE transitioning to Blocked to avoid
@@ -705,6 +696,31 @@ pub(crate) async fn run_review(
 
     drop(permit);
     // _dispatch_guard dropped here — releases the per-task lock.
+}
+
+/// Wait, then move the task back to needs_review. A merge or a close during the wait moved it
+/// out of in_review, and that newer status stays (#4372)
+async fn requeue_after_backoff(task_manager: &TaskManager, tid: &str, wait: Duration) {
+    time::sleep(wait).await;
+    match task_manager
+        .update_task_status_if(
+            &ExternalId(tid.to_owned()),
+            Status::NeedsReview,
+            Status::InReview,
+        )
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => tracing::debug!(
+            task_id = tid,
+            "review retry dropped, the task left in_review during the backoff"
+        ),
+        Err(e) => tracing::error!(
+            task_id = %tid,
+            err = %e,
+            "update_task_status_if(NeedsReview) failed, task may be stuck in in_review"
+        ),
+    }
 }
 
 /**
