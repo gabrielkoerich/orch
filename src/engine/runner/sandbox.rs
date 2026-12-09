@@ -1298,8 +1298,8 @@ mod tests {
         let (gate, scan) = gated_scan(1, Duration::ZERO, Duration::from_secs(5));
         let home = Path::new("/home/u");
         let first = scan.dirs(home).await.unwrap();
-        // The first walk ends its thread after it stores the result
-        while scan.lock().running.is_some() {
+        // The first walk ends its thread, or the refresh it made stale already started
+        while scan.lock().running.is_some() && gate.runs.load(Ordering::SeqCst) < 2 {
             time::sleep(Duration::from_millis(5)).await;
         }
 
@@ -1308,6 +1308,9 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(a.unwrap(), first);
         assert_eq!(b.unwrap(), first);
+        while gate.runs.load(Ordering::SeqCst) < 2 && started.elapsed() < Duration::from_secs(5) {
+            time::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(
             gate.runs.load(Ordering::SeqCst),
             2,
@@ -1829,9 +1832,10 @@ mod tests {
 
     #[test]
     fn hooks_and_config_of_an_unknown_repository_are_read_only() {
-        let (_root, run) = fixture(false);
+        let (_root, mut run) = fixture(false);
         let git = run.home.join("code/deep/other/.git");
         fs::create_dir_all(&git).unwrap();
+        run.home_git = walk_home(&run.home, &|_| {});
         let p = policy(&run);
         assert!(p.read_only.contains(&git.join("hooks")));
         assert!(p.read_only.contains(&git.join("config")));
@@ -2028,7 +2032,12 @@ mod tests {
         assert!(claude_project_dir(&run.home, &run.work_dir).is_none());
         fs::create_dir_all(run.home.join(".claude/projects/-other")).unwrap();
         let p = policy(&run);
-        let name = run.work_dir.to_string_lossy().replace(['/', '.'], "-");
+        let name: String = run
+            .work_dir
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
         let dir = run.home.join(".claude/projects").join(name);
         assert!(dir.is_dir());
         assert!(p.writable.contains(&dir));
