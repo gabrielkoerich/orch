@@ -2,7 +2,8 @@ use super::tests::IngestMockBackend;
 use super::tests::router_with_healthy_review_agent;
 use super::tests::sweep_repos;
 use super::unblock::{
-    ci_failure_unblock_cooldown_elapsed, is_ci_failure_block, try_unblock_ci_failure_task,
+    AutoUnblockPlan, ci_failure_unblock_cooldown_elapsed, is_ci_failure_block, plan_auto_unblock,
+    try_unblock_ci_failure_task,
 };
 use super::*;
 use crate::engine::ci::{
@@ -1539,4 +1540,141 @@ async fn auto_unblock_activity_count_matches_the_stored_count() {
     );
     assert_eq!(row.details["reason"], serde_json::json!("RateLimit"));
     assert_eq!(row.details["failures"], serde_json::json!(["RateLimit"]));
+}
+
+fn failed_run(attempt: i32, run_type: &str, outcome: &str, error: &str) -> TaskRun {
+    TaskRun {
+        id: i64::from(attempt),
+        task_id: 1,
+        attempt,
+        run_type: run_type.to_string(),
+        agent: "claude".to_string(),
+        model: "opus".to_string(),
+        command: String::new(),
+        prompt: String::new(),
+        env_vars: String::new(),
+        exit_code: Some(1),
+        stdout: String::new(),
+        stderr: String::new(),
+        parsed_response: String::new(),
+        outcome: outcome.to_string(),
+        error: error.to_string(),
+        input_tokens: 0,
+        output_tokens: 0,
+        total_cost_usd: 0.0,
+        duration_secs: 0.0,
+        started_at: String::new(),
+        completed_at: None,
+    }
+}
+
+fn rate_limited(attempt: i32, run_type: &str) -> TaskRun {
+    failed_run(attempt, run_type, "rate_limit", "rate limit exceeded")
+}
+
+fn plan_task(count: i32, last_reason: &str, last_at: &str) -> Task {
+    let mut task = make_task(None);
+    task.auto_unblock_count = count;
+    task.auto_unblock_last_reason = last_reason.to_string();
+    task.auto_unblock_last_at = last_at.to_string();
+    task
+}
+
+#[test]
+fn plan_auto_unblock_is_none_without_runs() {
+    assert_eq!(plan_auto_unblock(&plan_task(0, "", ""), vec![]), None);
+}
+
+#[test]
+fn plan_auto_unblock_is_none_when_no_run_failed() {
+    let mut run = failed_run(1, "agent", "success", "");
+    run.exit_code = Some(0);
+    run.stdout = "done".to_string();
+    assert_eq!(plan_auto_unblock(&plan_task(0, "", ""), vec![run]), None);
+}
+
+#[test]
+fn plan_auto_unblock_ignores_runs_that_are_not_agent_or_review() {
+    let runs = vec![rate_limited(1, "route")];
+    assert_eq!(plan_auto_unblock(&plan_task(0, "", ""), runs), None);
+}
+
+#[test]
+fn plan_auto_unblock_is_none_when_a_newest_failure_is_not_recoverable() {
+    let runs = vec![
+        rate_limited(1, "agent"),
+        failed_run(2, "agent", "error", "exceeded max attempts (11/10)"),
+    ];
+    assert_eq!(plan_auto_unblock(&plan_task(0, "", ""), runs), None);
+}
+
+#[test]
+fn plan_auto_unblock_is_none_after_three_unblocks_for_the_same_reason() {
+    let task = plan_task(3, "RateLimit", "2020-01-01T00:00:00Z");
+    assert_eq!(
+        plan_auto_unblock(&task, vec![rate_limited(1, "agent")]),
+        None
+    );
+}
+
+#[test]
+fn plan_auto_unblock_is_none_inside_the_cooldown() {
+    let task = plan_task(1, "RateLimit", &chrono::Utc::now().to_rfc3339());
+    assert_eq!(
+        plan_auto_unblock(&task, vec![rate_limited(1, "agent")]),
+        None
+    );
+}
+
+#[test]
+fn plan_auto_unblock_sends_an_agent_failure_to_new() {
+    let task = plan_task(1, "RateLimit", "2020-01-01T00:00:00Z");
+    let plan = plan_auto_unblock(&task, vec![rate_limited(1, "agent")]).unwrap();
+    assert_eq!(
+        plan,
+        AutoUnblockPlan {
+            failures: vec![FailureCategory::RateLimit],
+            reason_key: "RateLimit",
+            new_count: 2,
+            review_failure: false,
+        }
+    );
+    assert_eq!(plan.status(), Status::New);
+}
+
+#[test]
+fn plan_auto_unblock_sends_a_review_failure_to_needs_review() {
+    let runs = vec![rate_limited(1, "agent"), rate_limited(1, "review")];
+    let plan = plan_auto_unblock(&plan_task(0, "", ""), runs).unwrap();
+    assert!(plan.review_failure);
+    assert_eq!(plan.new_count, 1);
+    assert_eq!(plan.status(), Status::NeedsReview);
+}
+
+#[test]
+fn plan_auto_unblock_takes_the_newest_three_failures_newest_first() {
+    let runs = vec![
+        failed_run(1, "agent", "error", "exceeded max attempts (11/10)"),
+        failed_run(2, "agent", "timeout", "task timed out"),
+        rate_limited(3, "agent"),
+        rate_limited(4, "agent"),
+    ];
+    let plan = plan_auto_unblock(&plan_task(0, "", ""), runs).unwrap();
+    assert_eq!(
+        plan.failures,
+        vec![
+            FailureCategory::RateLimit,
+            FailureCategory::RateLimit,
+            FailureCategory::Timeout,
+        ]
+    );
+    assert_eq!(plan.reason_key, "RateLimit");
+}
+
+#[test]
+fn plan_auto_unblock_restarts_the_count_when_the_reason_changed() {
+    let task = plan_task(3, "Timeout", &chrono::Utc::now().to_rfc3339());
+    let plan = plan_auto_unblock(&task, vec![rate_limited(1, "agent")]).unwrap();
+    assert_eq!(plan.reason_key, "RateLimit");
+    assert_eq!(plan.new_count, 1);
 }

@@ -27,15 +27,15 @@ use tokio::time;
 
 /// What auto-unblock does with one blocked task whose last runs failed in a recoverable way
 #[derive(Debug, PartialEq, Eq)]
-struct AutoUnblockPlan {
-    failures: Vec<FailureCategory>,
-    reason_key: &'static str,
-    new_count: i32,
-    review_failure: bool,
+pub(super) struct AutoUnblockPlan {
+    pub(super) failures: Vec<FailureCategory>,
+    pub(super) reason_key: &'static str,
+    pub(super) new_count: i32,
+    pub(super) review_failure: bool,
 }
 
 impl AutoUnblockPlan {
-    fn status(&self) -> Status {
+    pub(super) fn status(&self) -> Status {
         if self.review_failure {
             Status::NeedsReview
         } else {
@@ -797,7 +797,7 @@ pub(crate) async fn auto_recover_rebroadcast_blocked_tasks_global(
 
 /// Decides if a blocked task with no block reason goes back to the queue.
 /// `runs` are the task's runs oldest first, as `get_runs_batch` returns them
-fn plan_auto_unblock(task: &Task, runs: Vec<TaskRun>) -> Option<AutoUnblockPlan> {
+pub(super) fn plan_auto_unblock(task: &Task, runs: Vec<TaskRun>) -> Option<AutoUnblockPlan> {
     let relevant_runs: Vec<_> = runs
         .into_iter()
         .filter(|r| r.run_type == "agent" || r.run_type == "review")
