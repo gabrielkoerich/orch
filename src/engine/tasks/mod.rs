@@ -887,10 +887,7 @@ impl TaskManager {
 /// Convert a store::Task to an ExternalTask for backward compatibility with
 /// code that expects ExternalTask (engine dispatch, review, etc.).
 pub fn store_task_to_external(t: &store::Task) -> ExternalTask {
-    let ext_id = t
-        .external_id
-        .clone()
-        .unwrap_or_else(|| format!("internal:{}", t.id));
+    let ext_id = t.key();
     ExternalTask {
         id: ExternalId(ext_id),
         title: t.title.clone(),

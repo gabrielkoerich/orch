@@ -101,10 +101,7 @@ pub(super) async fn try_unblock_ci_failure_task(
     // Recovery was built for approved PRs. A pre-review CI block can share a
     // rewritten "during auto-merge" reason, so require a recorded approval.
     // Checked before the PR fetch, and stamped so the skip is not due on every tick
-    let task_id_str = task
-        .external_id
-        .clone()
-        .unwrap_or_else(|| format!("internal:{}", task.id));
+    let task_id_str = task.key();
     if !review::has_recorded_approval(store, repo, &task_id_str, pr_number).await {
         let first_skip = task.auto_unblock_last_at.trim().is_empty();
         if first_skip {
@@ -164,10 +161,7 @@ pub(super) async fn try_unblock_ci_failure_task(
             pr_number,
             "PR merged — unblocking CI failure blocked task"
         );
-        let ext_id = task
-            .external_id
-            .clone()
-            .unwrap_or_else(|| format!("internal:{}", task.id));
+        let ext_id = task.key();
         // Update the store directly by the already-resolved numeric id instead of going
         // through `task_manager.update_task_status`, which resolves by `self.repo` — this
         // sweep runs cross-repo, so `task.repo` may not match the caller's own repo scope.
@@ -286,10 +280,7 @@ pub(super) async fn try_unblock_ci_failure_task(
                     pr_number,
                     "CI-failure-blocked PR merged during recovery sweep"
                 );
-                let ext_id = task_clone
-                    .external_id
-                    .clone()
-                    .unwrap_or_else(|| format!("internal:{}", task_clone.id));
+                let ext_id = task_clone.key();
                 let fields = [
                     ("block_reason", serde_json::Value::Null),
                     ("auto_unblock_count", serde_json::json!(0)),
@@ -684,10 +675,7 @@ pub(crate) async fn auto_recover_rebroadcast_blocked_tasks_global(
     let any_routable = router.has_routable_review_agent();
 
     for task in candidates {
-        let ext_id = task
-            .external_id
-            .clone()
-            .unwrap_or_else(|| format!("internal:{}", task.id));
+        let ext_id = task.key();
 
         if let (Some(gh), Some(pr_number)) =
             (&gh, task.pr_number.and_then(|n| u64::try_from(n).ok()))
@@ -852,10 +840,7 @@ pub(super) async fn auto_unblock_blocked_tasks(
             continue;
         }
 
-        let task_id_str = task
-            .external_id
-            .clone()
-            .unwrap_or_else(|| format!("internal:{}", task.id));
+        let task_id_str = task.key();
         let dispatch_key = format!("{repo}/{task_id_str}");
         if dispatching.contains_key(&dispatch_key) {
             continue;
@@ -917,10 +902,7 @@ pub(super) async fn auto_unblock_blocked_tasks(
         let new_count = cooldown_count + 1;
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
-        let ext_id = task
-            .external_id
-            .clone()
-            .unwrap_or_else(|| format!("internal:{}", task.id));
+        let ext_id = task.key();
         let new_status = if has_review_failure {
             Status::NeedsReview
         } else {
