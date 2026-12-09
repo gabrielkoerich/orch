@@ -764,3 +764,42 @@ async fn route_back_on_red_ci_blocks_after_max_distinct_heads() {
         }
     }
 }
+
+/// A task merged while a review retry waits stays done (#4372)
+#[tokio::test]
+async fn requeue_after_backoff_keeps_a_task_merged_during_the_wait() {
+    let (store, task_manager, task, store_id) = needs_review_task("o/r", "requeue-done").await;
+    store
+        .update_status(store_id, TaskStatus::InReview)
+        .await
+        .unwrap();
+    let requeue = tokio::spawn({
+        let task_manager = Arc::clone(&task_manager);
+        let tid = task.id.0.clone();
+        async move { requeue_after_backoff(&task_manager, &tid, Duration::from_millis(500)).await }
+    });
+    store
+        .update_status(store_id, TaskStatus::Done)
+        .await
+        .unwrap();
+    assert!(
+        !requeue.is_finished(),
+        "the merge must land during the wait"
+    );
+    requeue.await.unwrap();
+    assert_eq!(store.get(store_id).await.unwrap().status, TaskStatus::Done);
+}
+
+#[tokio::test]
+async fn requeue_after_backoff_moves_an_in_review_task_to_needs_review() {
+    let (store, task_manager, task, store_id) = needs_review_task("o/r", "requeue-ok").await;
+    store
+        .update_status(store_id, TaskStatus::InReview)
+        .await
+        .unwrap();
+    requeue_after_backoff(&task_manager, &task.id.0, Duration::ZERO).await;
+    assert_eq!(
+        store.get(store_id).await.unwrap().status,
+        TaskStatus::NeedsReview
+    );
+}

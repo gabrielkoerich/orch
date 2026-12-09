@@ -655,6 +655,22 @@ async fn voters(n: u64) -> (BTreeMap<NodeId, String>, BTreeMap<NodeId, TcpListen
     (addrs, listeners)
 }
 
+/// Bind the port of a node that just stopped. Its server task can hold the socket for a moment
+/// after `stop` returns, so a single bind fails with AddrInUse now and then
+async fn rebind(addr: &str) -> TcpListener {
+    for _ in 0..100 {
+        match TcpListener::bind(addr).await {
+            Ok(listener) => return listener,
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("bind {addr}: {e}"),
+        }
+    }
+
+    panic!("{addr} stayed in use after its node stopped");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn three_voters_fail_over_and_catch_up() {
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -698,7 +714,7 @@ async fn three_voters_fail_over_and_catch_up() {
         "s3cret",
         true,
         // The stopped node released its port, so a restart binds it again
-        TcpListener::bind(&voters[&first]).await.unwrap(),
+        rebind(&voters[&first]).await,
     )
     .await;
     assert_eq!(wait_for_task(&back.store, b).await.title, "b");
@@ -1346,7 +1362,7 @@ async fn an_older_node_stops_at_a_newer_entry_and_catches_up_once_upgraded() {
         &voters,
         "s3cret",
         false,
-        TcpListener::bind(&voters[&2]).await.unwrap(),
+        rebind(&voters[&2]).await,
         OLD,
     )
     .await;
@@ -1361,7 +1377,7 @@ async fn an_older_node_stops_at_a_newer_entry_and_catches_up_once_upgraded() {
         &voters,
         "s3cret",
         false,
-        TcpListener::bind(&voters[&2]).await.unwrap(),
+        rebind(&voters[&2]).await,
         NEW,
     )
     .await;
@@ -1959,7 +1975,7 @@ async fn a_leader_that_restarts_as_a_witness_gives_up_the_lead() {
         "s3cret",
         false,
         // The stopped node released its port, so a restart binds it again
-        TcpListener::bind(&voters[&first]).await.unwrap(),
+        rebind(&voters[&first]).await,
     )
     .await;
     members.insert(first, again);
@@ -2016,7 +2032,7 @@ async fn a_leader_that_restarts_and_may_lead_keeps_the_lead() {
         &voters,
         "s3cret",
         true,
-        TcpListener::bind(&voters[&1]).await.unwrap(),
+        rebind(&voters[&1]).await,
     )
     .await;
 
