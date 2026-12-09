@@ -247,7 +247,7 @@ Both Telegram and Discord support the same command set. Commands sent in a proje
 | `/reroute [agent]` | Route the thread's task again, to `agent` when given. Refused for a done task |
 | `/close` | Mark the thread's task as done |
 | `/block [reason]` | Block the thread's task. Refused for a done task |
-| `/unblock` | Unblock the thread's task. Refused for a done task |
+| `/unblock` | Unblock the thread's task, same as `orch task unblock`. Only a `blocked` or `needs_review` task moves. Refused for a done task |
 | `/review` | Start a review cycle for the thread's task. Refused for a done task |
 | Any free-form text | Creates an internal task for the resolved project (or first project if unresolved) |
 

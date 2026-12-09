@@ -1,8 +1,8 @@
-//! Moving one task out of `blocked`, shared by `orch task unblock` and the job scheduler
+//! Moving one task out of `blocked`, shared by `orch task unblock`, the `/unblock` owner command and the job scheduler
 
 use crate::backends::{ExternalBackend, ExternalId, Status};
 use crate::engine::tasks::status_to_task_status;
-use crate::store::{self, TaskStatus, TaskStore};
+use crate::store::{TaskStatus, TaskStore};
 use std::sync::Arc;
 
 /// Where an unblocked task went
@@ -45,7 +45,7 @@ pub async fn update_status_store_first(
 /// Reset the task's counters and move it to `new`, or to `waiting` while a dependency is open.
 /// Only a task the store holds as blocked or needs_review moves. An internal task has no `backend`
 pub async fn unblock_task(
-    store: &Arc<TaskStore>,
+    store: &TaskStore,
     backend: Option<&Arc<dyn ExternalBackend>>,
     repo: &str,
     external_id: &str,
@@ -65,8 +65,11 @@ pub async fn unblock_task(
         return Ok(Unblocked::NotBlocked(status));
     }
 
-    let shared = Some(Arc::clone(store));
-    store::store_reset_counters(&shared, repo, external_id).await;
+    if let Some(store_id) = store_id
+        && let Err(e) = store.reset_counters(store_id).await
+    {
+        tracing::warn!(task_id = external_id, err = %e, "store reset_counters failed");
+    }
     if let Some(store_id) = store_id
         && store.status_after_unblock(store_id).await? == TaskStatus::Waiting
     {
