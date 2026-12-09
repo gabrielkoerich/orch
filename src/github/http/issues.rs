@@ -8,7 +8,7 @@ use super::{
 use crate::github::types::BlockedByFetch;
 use crate::github::types::BlockedByIssue;
 use crate::github::types::{GitHubComment, GitHubIssue};
-use crate::security::redact_posted_body;
+use crate::security::{redact, redact_posted_body};
 use anyhow::Context;
 use reqwest::{Response, StatusCode, header};
 use std::collections::HashMap;
@@ -58,10 +58,10 @@ impl GhHttp {
         body: &str,
         labels: &[String],
     ) -> anyhow::Result<GitHubIssue> {
-        let url = format!("{GITHUB_API}/repos/{repo}/issues");
+        let url = format!("{}/repos/{repo}/issues", self.api_root());
         let payload = serde_json::json!({
-            "title": title,
-            "body": body,
+            "title": redact(title),
+            "body": redact_posted_body(body),
             "labels": labels,
         });
         self.post_json(&url, &payload).await
@@ -78,10 +78,10 @@ impl GhHttp {
         body: &str,
         labels: &[String],
     ) -> anyhow::Result<GitHubIssue> {
-        let url = format!("{GITHUB_API}/repos/{repo}/issues/{number}");
+        let url = format!("{}/repos/{repo}/issues/{number}", self.api_root());
         let payload = serde_json::json!({
-            "title": title,
-            "body": body,
+            "title": redact(title),
+            "body": redact_posted_body(body),
             "labels": labels,
         });
         let text = self.patch_json_raw(&url, &payload).await?;
