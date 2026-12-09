@@ -8,6 +8,8 @@ use crate::backends::{ExternalBackend, ExternalId, Status};
 
 use crate::engine;
 use crate::engine::tasks::TaskManager;
+use crate::engine::tasks::unblock;
+use crate::engine::tasks::unblock::Unblocked;
 use crate::github::http::GhHttp;
 use crate::github::types::GitHubIssue;
 use crate::store::TaskStatus;
@@ -34,6 +36,14 @@ pub trait CommandStoreOps: Send + Sync {
 
     /// Current status of a task, or `None` when the store has no such task.
     async fn status(&self, repo: &str, task_id: &str) -> anyhow::Result<Option<TaskStatus>>;
+
+    /// Unblock the task the way `orch task unblock` does, see `unblock::unblock_task`
+    async fn unblock(
+        &self,
+        backend: &Arc<dyn ExternalBackend>,
+        repo: &str,
+        task_id: &str,
+    ) -> anyhow::Result<Unblocked>;
 }
 
 #[async_trait]
@@ -55,6 +65,15 @@ impl CommandStoreOps for TaskStore {
             return Ok(None);
         };
         Ok(Some(self.get(id).await?.status))
+    }
+
+    async fn unblock(
+        &self,
+        backend: &Arc<dyn ExternalBackend>,
+        repo: &str,
+        task_id: &str,
+    ) -> anyhow::Result<Unblocked> {
+        unblock::unblock_task(self, Some(backend), repo, task_id, None).await
     }
 }
 
@@ -320,11 +339,26 @@ pub async fn execute_command(
 
         OwnerCommand::Unblock => {
             refuse_if_done(store.as_ref(), repo, &task_id.0, command).await?;
-            write_block_reason(store.as_ref(), repo, &task_id.0, None).await?;
-            task_manager
-                .update_task_status(task_id, Status::New)
-                .await?;
-            Ok("`/unblock` — marked `status:new`, will re-dispatch".to_string())
+            let Some(store) = store else {
+                task_manager
+                    .update_task_status(task_id, Status::New)
+                    .await?;
+                return Ok("`/unblock` — marked `status:new`, will re-dispatch".to_string());
+            };
+            match store.unblock(backend, repo, &task_id.0).await? {
+                Unblocked::New => Ok(
+                    "`/unblock` — reset attempts, marked `status:new`, will re-dispatch"
+                        .to_string(),
+                ),
+                Unblocked::Waiting => Ok(
+                    "`/unblock` — reset attempts, task stays `status:waiting` on an open dependency"
+                        .to_string(),
+                ),
+                Unblocked::NotBlocked(status) => Ok(format!(
+                    "`/unblock` — task is `{}`, nothing to unblock",
+                    status.as_str()
+                )),
+            }
         }
 
         OwnerCommand::Review => {
@@ -612,6 +646,15 @@ mod tests {
         async fn status(&self, _repo: &str, _task_id: &str) -> anyhow::Result<Option<TaskStatus>> {
             Ok(None)
         }
+
+        async fn unblock(
+            &self,
+            _backend: &Arc<dyn ExternalBackend>,
+            _repo: &str,
+            _task_id: &str,
+        ) -> anyhow::Result<Unblocked> {
+            anyhow::bail!("simulated resolve_task_id DB failure")
+        }
     }
 
     async fn command_fixture(
@@ -760,6 +803,65 @@ mod tests {
 
         let task = store.get(store_id).await.unwrap();
         assert_eq!(task.status, TaskStatus::New);
+        assert!(task.block_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn unblock_leaves_an_approved_task_approved() {
+        let (_mock, backend, store, store_id, task_manager, gh, task_id) =
+            command_fixture("61", vec![]).await;
+        store
+            .update_status(store_id, TaskStatus::Approved)
+            .await
+            .unwrap();
+
+        let reply = run_command(
+            &backend,
+            &gh,
+            &store,
+            &task_manager,
+            &task_id,
+            OwnerCommand::Unblock,
+        )
+        .await
+        .unwrap();
+
+        assert!(reply.contains("nothing to unblock"), "got: {reply}");
+        assert_eq!(
+            store.get(store_id).await.unwrap().status,
+            TaskStatus::Approved
+        );
+    }
+
+    #[tokio::test]
+    async fn unblock_resets_review_cycles_of_a_task_blocked_at_the_limit() {
+        let (_mock, backend, store, store_id, task_manager, gh, task_id) =
+            command_fixture("62", vec![]).await;
+        store.increment(store_id, "review_cycles").await.unwrap();
+        store.increment(store_id, "review_cycles").await.unwrap();
+        store
+            .update_status(store_id, TaskStatus::Blocked)
+            .await
+            .unwrap();
+        store
+            .set_block_reason(store_id, Some("max review cycles exceeded"))
+            .await
+            .unwrap();
+
+        run_command(
+            &backend,
+            &gh,
+            &store,
+            &task_manager,
+            &task_id,
+            OwnerCommand::Unblock,
+        )
+        .await
+        .unwrap();
+
+        let task = store.get(store_id).await.unwrap();
+        assert_eq!(task.status, TaskStatus::New);
+        assert_eq!(task.review_cycles, 0);
         assert!(task.block_reason.is_none());
     }
 
