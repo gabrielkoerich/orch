@@ -923,8 +923,8 @@ pub(super) async fn auto_unblock_blocked_tasks(
             continue;
         }
 
-        let task_id_str = task.key();
-        let dispatch_key = format!("{repo}/{task_id_str}");
+        let task_key = task.key();
+        let dispatch_key = format!("{repo}/{task_key}");
         if dispatching.contains_key(&dispatch_key) {
             continue;
         }
@@ -935,18 +935,12 @@ pub(super) async fn auto_unblock_blocked_tasks(
         };
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
-        let ext_id = task.key();
         let new_status = plan.status();
-        let new_status_str = if plan.review_failure {
-            "needs_review"
-        } else {
-            "new"
-        };
 
         // First update the status; only increment the counter if this succeeds.
         // This prevents transient GitHub API errors from exhausting the retry quota.
         if let Err(e) = task_manager
-            .update_task_status(&ExternalId(ext_id), new_status)
+            .update_task_status(&ExternalId(task_key), new_status)
             .await
         {
             tracing::warn!(
@@ -986,12 +980,12 @@ pub(super) async fn auto_unblock_blocked_tasks(
                 task.id,
                 "auto_unblock",
                 Some("blocked"),
-                Some(new_status_str),
+                Some(new_status.as_str()),
                 None,
                 None,
                 Some(&serde_json::json!({
                     "reason": plan.reason_key,
-                    "count": if plan.reason_key == task.auto_unblock_last_reason { task.auto_unblock_count + 1 } else { 1 },
+                    "count": plan.new_count,
                     "failures": plan.failures.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>(),
                 })),
             )
