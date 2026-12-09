@@ -178,3 +178,107 @@ async fn update_pr_body_redacts_github_token() {
         .expect("update_pr_body must send a request body");
     assert_token_redacted(&raw);
 }
+
+fn issue_response() -> serde_json::Value {
+    serde_json::json!({
+        "number": 5,
+        "title": "t",
+        "body": "b",
+        "state": "open",
+        "labels": [],
+        "user": { "login": "u", "id": 1 },
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "html_url": "https://github.com/owner/repo/issues/5"
+    })
+}
+
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the env lock stays held across the awaits so tests do not race on GH_TOKEN"
+)]
+#[tokio::test]
+async fn create_issue_redacts_github_token() {
+    let _env_guard = token::ENV_LOCK.lock().unwrap();
+    let prev = env::var_os("GH_TOKEN");
+    // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+    unsafe { env::set_var("GH_TOKEN", "test_token") };
+
+    let server = MockServer::start().await;
+    let captured = Arc::new(Mutex::new(None::<String>));
+    let captured_in_handler = Arc::clone(&captured);
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/issues"))
+        .respond_with(move |req: &Request| {
+            *captured_in_handler.lock().unwrap() =
+                Some(String::from_utf8_lossy(&req.body).into_owned());
+            ResponseTemplate::new(201).set_body_json(issue_response())
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let gh = client_for(&server);
+    gh.create_issue("owner/repo", &leaky_body(), &leaky_body(), &[])
+        .await
+        .expect("create_issue should succeed");
+
+    match prev {
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        Some(v) => unsafe { env::set_var("GH_TOKEN", v) },
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        None => unsafe { env::remove_var("GH_TOKEN") },
+    }
+
+    let raw = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("create_issue must send a request body");
+    assert_token_redacted(&raw);
+}
+
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the env lock stays held across the awaits so tests do not race on GH_TOKEN"
+)]
+#[tokio::test]
+async fn update_issue_redacts_github_token() {
+    let _env_guard = token::ENV_LOCK.lock().unwrap();
+    let prev = env::var_os("GH_TOKEN");
+    // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+    unsafe { env::set_var("GH_TOKEN", "test_token") };
+
+    let server = MockServer::start().await;
+    let captured = Arc::new(Mutex::new(None::<String>));
+    let captured_in_handler = Arc::clone(&captured);
+    Mock::given(method("PATCH"))
+        .and(path("/repos/owner/repo/issues/5"))
+        .respond_with(move |req: &Request| {
+            *captured_in_handler.lock().unwrap() =
+                Some(String::from_utf8_lossy(&req.body).into_owned());
+            ResponseTemplate::new(200).set_body_json(issue_response())
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let gh = client_for(&server);
+    gh.update_issue("owner/repo", 5, &leaky_body(), &leaky_body(), &[])
+        .await
+        .expect("update_issue should succeed");
+
+    match prev {
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        Some(v) => unsafe { env::set_var("GH_TOKEN", v) },
+        // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+        None => unsafe { env::remove_var("GH_TOKEN") },
+    }
+
+    let raw = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("update_issue must send a request body");
+    assert_token_redacted(&raw);
+}
