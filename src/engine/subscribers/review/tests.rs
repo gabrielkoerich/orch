@@ -803,3 +803,28 @@ async fn requeue_after_backoff_moves_an_in_review_task_to_needs_review() {
         TaskStatus::NeedsReview
     );
 }
+
+// A review whose preparation timed out goes back to needs_review, counted nowhere (#4370)
+#[tokio::test]
+async fn classify_review_failure_preparation_timeout_resets_without_counting() {
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let repo = "owner/repo";
+    let store_id = store
+        .create_internal(repo, "Prep timeout", "", "review", "review-4370", None)
+        .await
+        .unwrap();
+    let task_id = format!("internal:{store_id}");
+    let reason = format!("{REVIEW_PREP_TIMEOUT} after 180s");
+
+    for _ in 0..=MAX_REVIEW_RESETS {
+        let outcome =
+            classify_review_failure(&store, repo, &task_id, &reason, "review agent").await;
+        assert!(matches!(outcome, ReviewOutcome::Reset));
+    }
+
+    let task = opt_store_get_task(&Some(Arc::clone(&store)), repo, &task_id)
+        .await
+        .unwrap();
+    assert_eq!(task.review_agent_failures, 0);
+    assert_eq!(task.review_resets, 0);
+}

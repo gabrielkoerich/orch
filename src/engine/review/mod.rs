@@ -54,6 +54,7 @@ use pr::{EnsurePrResult, ensure_pr_exists, recover_missing_review_worktree};
 use publish::{post_review_comment, post_review_started};
 use std::collections::HashSet;
 use std::fs;
+use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -700,6 +701,31 @@ async fn complete_review_run(
     }
 }
 
+/// Start of the failure a review returns when its session did not exist after [`runner::PREP_LIMIT`]
+pub(crate) const REVIEW_PREP_TIMEOUT: &str = "review preparation timed out";
+
+/**
+ * Runs the review's preparation and `tmux new-session` within `limit`. The sandbox policy, the
+ * prompt files and the runner script come before the session, and a hang there held the review's
+ * slot for hours (#4370). A timeout may land inside `new-session`, so the session goes too
+ **/
+async fn limit_review_spawn(
+    tmux: &TmuxManager,
+    inv: &runner::agent::AgentInvocation,
+    limit: Duration,
+    spawn: impl Future<Output = anyhow::Result<String>>,
+) -> anyhow::Result<String> {
+    if let Ok(spawned) = time::timeout(limit, spawn).await {
+        return spawned;
+    }
+
+    let session = tmux.session_name(&inv.repo, &inv.task_id);
+    if let Err(e) = tmux.kill_session(&session).await {
+        tracing::debug!(task_id = inv.task_id, %session, err = %e, "no session to end after the review preparation timed out");
+    }
+    anyhow::bail!("{REVIEW_PREP_TIMEOUT} after {}s", limit.as_secs())
+}
+
 async fn invoke_review_agent(
     task: &ExternalTask,
     tmux: &Arc<TmuxManager>,
@@ -707,6 +733,14 @@ async fn invoke_review_agent(
     repo: &str,
     store: &Arc<TaskStore>,
 ) -> ReviewPhase<ReviewRun> {
+    // The run starts with the session, so its duration is the review's and not orch's preparation
+    let spawned = limit_review_spawn(
+        tmux,
+        &ctx.invocation,
+        runner::PREP_LIMIT,
+        runner::agent::spawn_in_tmux(tmux, &ctx.invocation),
+    )
+    .await;
     let run_id = if let Some(sid) = ctx.store_id {
         match store
             .start_run(&StartRun {
@@ -734,8 +768,24 @@ async fn invoke_review_agent(
         None
     };
 
-    let session = match runner::agent::spawn_in_tmux(tmux, &ctx.invocation).await {
+    let session = match spawned {
         Ok(session) => session,
+        Err(e) if e.to_string().starts_with(REVIEW_PREP_TIMEOUT) => {
+            tracing::warn!(task_id = task.id.0, error = %e, "review preparation timed out, the review goes back to needs_review");
+            complete_review_run(
+                store,
+                run_id,
+                None,
+                "",
+                "",
+                "",
+                "aborted",
+                &e.to_string(),
+                RunTokenUsage::default(),
+            )
+            .await;
+            return ReviewPhase::EarlyReturn(ReviewDecision::Failed(e.to_string()));
+        }
         Err(e) => {
             tracing::error!(task_id = task.id.0, error = %e, "failed to spawn review agent");
             complete_review_run(
