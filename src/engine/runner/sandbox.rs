@@ -15,11 +15,13 @@ use std::fs::DirBuilder;
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 use tokio::fs as async_fs;
 use tokio::process::Command;
 use tokio::task;
+use tokio::time;
 
 /// Top-level dirs of the home that stay read-only: what loads or runs later as the operator, the
 /// agents' own settings and keys. Everything at the top of the home that is not a dir is read-only too
@@ -211,6 +213,7 @@ async fn build(inv: &Scope<'_>, temp: &Path) -> anyhow::Result<Vec<OsString>> {
         .unwrap_or_default();
 
     let extra = Extra::from_config(inv.main_project_dir, &home);
+    let home_git = HOME_SCAN.dirs(&home).await?;
     let run = Run {
         work_dir: inv.work_dir.to_path_buf(),
         git_dir,
@@ -224,6 +227,7 @@ async fn build(inv: &Scope<'_>, temp: &Path) -> anyhow::Result<Vec<OsString>> {
         extra,
         internal: inv.task_id.starts_with("internal:"),
         seatbelt: backend == Backend::Seatbelt,
+        home_git,
     };
     // The policy reads many dirs, so it stays off the async workers
     task::spawn_blocking(move || {
@@ -450,6 +454,8 @@ struct Run {
     extra: Extra,
     internal: bool,
     seatbelt: bool,
+    /// The hooks and config of the repositories in the home, from [`GitScan`]
+    home_git: Vec<PathBuf>,
 }
 
 impl Run {
@@ -521,7 +527,7 @@ fn policy(run: &Run) -> Policy {
         }
     }
 
-    p.read_only.extend(home_git_dirs(&run.home));
+    p.read_only.extend(run.home_git.iter().cloned());
 
     // /private/tmp stays writable, but the agent must not delete or replace these sockets.
     // bwrap hides those in a scratch dir, and binding one back would expose it
@@ -768,35 +774,215 @@ fn chat_policy(run: &ChatRun) -> Policy {
 /// How many levels below a writable home dir are searched for repositories
 const GIT_SCAN_DEPTH: usize = 4;
 
-/// How long a scan of the home for repositories is reused. It takes seconds and every run needs it
-/// twice in a row. Kept short, since a repository cloned after the scan is not in it
-const GIT_SCAN_TTL: Duration = Duration::from_secs(60);
+/// How long a scan of the home is used before a run starts a new one. A repository cloned after
+/// the scan is not in it
+const GIT_SCAN_FRESH: Duration = Duration::from_secs(60);
 
-static GIT_SCAN: Mutex<Option<(Instant, PathBuf, Vec<PathBuf>)>> = Mutex::new(None);
+/// The oldest scan a run uses while a newer one is still running
+const GIT_SCAN_MAX_AGE: Duration = Duration::from_secs(600);
 
-/// The hooks and config of every repository under the home's writable dirs, from a recent scan
-fn home_git_dirs(home: &Path) -> Vec<PathBuf> {
-    let mut last = GIT_SCAN.lock().unwrap_or_else(PoisonError::into_inner);
+/// How long a run waits for a scan when no usable one exists. A dir that blocks `read_dir`, such
+/// as a file provider or a network mount, otherwise holds every sandboxed run (#4370)
+const GIT_SCAN_WAIT: Duration = Duration::from_secs(60);
 
-    if let Some((at, of, found)) = last.as_ref()
-        && of == home
-        && at.elapsed() < GIT_SCAN_TTL
-    {
-        return found.clone();
+/// A scan running this long logs the dir it is reading
+const GIT_SCAN_SLOW: Duration = Duration::from_secs(30);
+
+const GIT_SCAN_POLL: Duration = Duration::from_millis(50);
+
+/// Walks one home and calls the second argument with each dir before it reads it
+type Walk = Arc<dyn Fn(&Path, &dyn Fn(&Path)) -> Vec<PathBuf> + Send + Sync>;
+
+struct Scanned {
+    at: Instant,
+    home: PathBuf,
+    found: Vec<PathBuf>,
+}
+
+struct Running {
+    home: PathBuf,
+    started: Instant,
+    reading: Option<PathBuf>,
+    warned: bool,
+}
+
+#[derive(Default)]
+struct ScanState {
+    last: Option<Scanned>,
+    running: Option<Running>,
+}
+
+/**
+ * The hooks and config of every repository under the home's writable dirs. One thread outside the
+ * tokio pool walks the home, and the lock is held only to read or replace the result, so a walk
+ * stuck in the kernel holds no run that has a recent scan and leaves no thread behind per retry
+ **/
+struct GitScan {
+    state: Arc<Mutex<ScanState>>,
+    walk: Walk,
+    fresh: Duration,
+    max_age: Duration,
+    wait: Duration,
+}
+
+static HOME_SCAN: LazyLock<GitScan> =
+    LazyLock::new(|| GitScan::new(Arc::new(walk_home), GIT_SCAN_FRESH, GIT_SCAN_WAIT));
+
+impl GitScan {
+    fn new(walk: Walk, fresh: Duration, wait: Duration) -> Self {
+        Self {
+            state: Arc::default(),
+            walk,
+            fresh,
+            max_age: GIT_SCAN_MAX_AGE,
+            wait,
+        }
     }
 
+    fn lock(&self) -> MutexGuard<'_, ScanState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The last scan of `home` when it is recent enough, else waits up to `wait` for a new one
+    async fn dirs(&self, home: &Path) -> anyhow::Result<Vec<PathBuf>> {
+        let deadline = Instant::now() + self.wait;
+
+        loop {
+            if let Some(found) = self.poll(home)? {
+                return Ok(found);
+            }
+
+            if Instant::now() >= deadline {
+                anyhow::bail!(self.stuck(home));
+            }
+
+            time::sleep(GIT_SCAN_POLL).await;
+        }
+    }
+
+    fn poll(&self, home: &Path) -> anyhow::Result<Option<Vec<PathBuf>>> {
+        let mut state = self.lock();
+        let usable = state
+            .last
+            .as_ref()
+            .filter(|s| s.home == home && s.at.elapsed() < self.max_age)
+            .map(|s| (s.at.elapsed() < self.fresh, s.found.clone()));
+
+        if let Some(running) = state.running.as_mut() {
+            warn_if_slow(running);
+        }
+
+        let fresh = usable.as_ref().is_some_and(|(fresh, _)| *fresh);
+
+        if !fresh && state.running.is_none() {
+            self.start(&mut state, home)?;
+        }
+
+        Ok(usable.map(|(_, found)| found))
+    }
+
+    fn start(&self, state: &mut ScanState, home: &Path) -> anyhow::Result<()> {
+        state.running = Some(Running {
+            home: home.to_path_buf(),
+            started: Instant::now(),
+            reading: None,
+            warned: false,
+        });
+        let shared = Arc::clone(&self.state);
+        let walk = Arc::clone(&self.walk);
+        let home = home.to_path_buf();
+        let spawned = thread::Builder::new()
+            .name("orch-git-scan".into())
+            .spawn(move || {
+                let done = EndScan(Arc::clone(&shared));
+                let mark = |dir: &Path| {
+                    let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(running) = state.running.as_mut() {
+                        running.reading = Some(dir.to_path_buf());
+                    }
+                };
+                let found = walk(&home, &mark);
+                let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(running) = state.running.as_ref()
+                    && running.started.elapsed() >= GIT_SCAN_SLOW
+                {
+                    tracing::info!(
+                        secs = running.started.elapsed().as_secs(),
+                        "the scan of the home for repositories finished"
+                    );
+                }
+                state.last = Some(Scanned {
+                    at: Instant::now(),
+                    home,
+                    found,
+                });
+                drop(state);
+                drop(done);
+            });
+
+        if let Err(e) = spawned {
+            state.running = None;
+            return Err(anyhow::Error::new(e).context("cannot start the scan of the home"));
+        }
+
+        Ok(())
+    }
+
+    fn stuck(&self, home: &Path) -> String {
+        let state = self.lock();
+        match state.running.as_ref() {
+            Some(running) => format!(
+                "the scan of {} for repositories has run {}s and is reading {}",
+                running.home.display(),
+                running.started.elapsed().as_secs(),
+                running
+                    .reading
+                    .as_deref()
+                    .map_or_else(|| "nothing yet".to_string(), |d| d.display().to_string()),
+            ),
+            None => format!("no scan of {} for repositories finished", home.display()),
+        }
+    }
+}
+
+/// Clears the running scan when its thread ends, a panic in the walk included
+struct EndScan(Arc<Mutex<ScanState>>);
+
+impl Drop for EndScan {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .running = None;
+    }
+}
+
+fn warn_if_slow(running: &mut Running) {
+    if running.warned || running.started.elapsed() < GIT_SCAN_SLOW {
+        return;
+    }
+
+    running.warned = true;
+    tracing::warn!(
+        secs = running.started.elapsed().as_secs(),
+        dir = ?running.reading,
+        "the scan of the home for repositories is slow"
+    );
+}
+
+fn walk_home(home: &Path, mark: &dyn Fn(&Path)) -> Vec<PathBuf> {
     let mut found = Vec::new();
 
     for dir in home_writable(home) {
-        find_git_dirs(&dir, GIT_SCAN_DEPTH, &mut found);
+        find_git_dirs(&dir, GIT_SCAN_DEPTH, mark, &mut found);
     }
 
-    *last = Some((Instant::now(), home.to_path_buf(), found.clone()));
     found
 }
 
 // Hooks and config of a repository orch does not know run as the operator on its next git command
-fn find_git_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn find_git_dirs(dir: &Path, depth: usize, mark: &dyn Fn(&Path), out: &mut Vec<PathBuf>) {
+    mark(dir);
     let git = dir.join(".git");
 
     if git.is_dir() {
@@ -811,7 +997,7 @@ fn find_git_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         let name = entry.file_name();
 
         if entry.file_type().is_ok_and(|t| t.is_dir()) && name != ".git" && name != "node_modules" {
-            find_git_dirs(&entry.path(), depth - 1, out);
+            find_git_dirs(&entry.path(), depth - 1, mark, out);
         }
     }
 }
@@ -1078,8 +1264,100 @@ mod tests {
     use std::os::unix::net::UnixListener;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::process::Command;
-    #[cfg(target_os = "macos")]
-    use std::thread;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// A walk that counts its runs and, from run `block_from` on, reads `/slow` until released
+    struct Gate {
+        runs: AtomicUsize,
+        released: AtomicBool,
+        block_from: usize,
+    }
+
+    fn gated_scan(block_from: usize, fresh: Duration, wait: Duration) -> (Arc<Gate>, GitScan) {
+        let gate = Arc::new(Gate {
+            runs: AtomicUsize::new(0),
+            released: AtomicBool::new(false),
+            block_from,
+        });
+        let g = Arc::clone(&gate);
+        let walk: Walk = Arc::new(move |home: &Path, mark: &dyn Fn(&Path)| {
+            let run = g.runs.fetch_add(1, Ordering::SeqCst);
+            if run >= g.block_from {
+                mark(Path::new("/slow"));
+                while !g.released.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            vec![home.join(format!("repo{run}/.git/hooks"))]
+        });
+        (gate, GitScan::new(walk, fresh, wait))
+    }
+
+    #[tokio::test]
+    async fn a_blocked_scan_does_not_hold_runs_that_have_a_recent_one() {
+        let (gate, scan) = gated_scan(1, Duration::ZERO, Duration::from_secs(5));
+        let home = Path::new("/home/u");
+        let first = scan.dirs(home).await.unwrap();
+        // The first walk ends its thread, or the refresh it made stale already started
+        while scan.lock().running.is_some() && gate.runs.load(Ordering::SeqCst) < 2 {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let started = Instant::now();
+        let (a, b) = tokio::join!(scan.dirs(home), scan.dirs(home));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(a.unwrap(), first);
+        assert_eq!(b.unwrap(), first);
+        while gate.runs.load(Ordering::SeqCst) < 2 && started.elapsed() < Duration::from_secs(5) {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            gate.runs.load(Ordering::SeqCst),
+            2,
+            "one refresh for both runs"
+        );
+        gate.released.store(true, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn with_no_scan_a_blocked_one_fails_in_time_and_names_its_dir() {
+        let (gate, scan) = gated_scan(0, GIT_SCAN_FRESH, Duration::from_millis(200));
+        let started = Instant::now();
+        let err = scan.dirs(Path::new("/home/u")).await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(err.to_string().contains("reading /slow"), "{err}");
+        gate.released.store(true, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn runs_that_time_out_on_a_blocked_scan_start_no_more_walks() {
+        let (gate, scan) = gated_scan(0, GIT_SCAN_FRESH, Duration::from_millis(20));
+        for _ in 0..10 {
+            assert!(scan.dirs(Path::new("/home/u")).await.is_err());
+        }
+        assert_eq!(gate.runs.load(Ordering::SeqCst), 1);
+        gate.released.store(true, Ordering::SeqCst);
+        while scan.lock().running.is_some() {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(scan.dirs(Path::new("/home/u")).await.is_ok());
+        assert_eq!(gate.runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_walk_finds_repositories_below_the_writable_home_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        fs::create_dir_all(home.join("code/app/.git")).unwrap();
+        fs::create_dir_all(home.join("code/app/node_modules/dep/.git")).unwrap();
+        let found = walk_home(&home, &|_| {});
+        assert!(found.contains(&home.join("code/app/.git/hooks")));
+        assert!(
+            !found
+                .iter()
+                .any(|p| p.starts_with(home.join("code/app/node_modules")))
+        );
+    }
 
     #[test]
     fn only_an_explicit_false_turns_the_sandbox_off() {
@@ -1280,6 +1558,7 @@ mod tests {
             extra: Extra::default(),
             internal,
             seatbelt: false,
+            home_git: walk_home(&home, &|_| {}),
         };
         (root, run)
     }
@@ -1553,9 +1832,10 @@ mod tests {
 
     #[test]
     fn hooks_and_config_of_an_unknown_repository_are_read_only() {
-        let (_root, run) = fixture(false);
+        let (_root, mut run) = fixture(false);
         let git = run.home.join("code/deep/other/.git");
         fs::create_dir_all(&git).unwrap();
+        run.home_git = walk_home(&run.home, &|_| {});
         let p = policy(&run);
         assert!(p.read_only.contains(&git.join("hooks")));
         assert!(p.read_only.contains(&git.join("config")));
@@ -1752,7 +2032,12 @@ mod tests {
         assert!(claude_project_dir(&run.home, &run.work_dir).is_none());
         fs::create_dir_all(run.home.join(".claude/projects/-other")).unwrap();
         let p = policy(&run);
-        let name = run.work_dir.to_string_lossy().replace(['/', '.'], "-");
+        let name: String = run
+            .work_dir
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
         let dir = run.home.join(".claude/projects").join(name);
         assert!(dir.is_dir());
         assert!(p.writable.contains(&dir));
@@ -2043,6 +2328,7 @@ mod tests {
             extra: Extra::default(),
             internal: false,
             seatbelt: true,
+            home_git: vec![],
         };
         let out = Sandbox::new(Backend::Seatbelt, policy(&run))
             .unwrap()

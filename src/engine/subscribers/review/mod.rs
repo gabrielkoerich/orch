@@ -16,7 +16,9 @@ use crate::engine::review;
 use crate::engine::review::auto_merge;
 use crate::engine::review::shipcheck;
 use crate::engine::review::shipcheck::Prerun;
-use crate::engine::review::{MAX_REVIEW_AGENT_FAILURES, ReviewDecision, review_and_merge};
+use crate::engine::review::{
+    MAX_REVIEW_AGENT_FAILURES, REVIEW_PREP_TIMEOUT, ReviewDecision, review_and_merge,
+};
 use crate::engine::router::Router;
 use crate::engine::runner::agent::Shipcheck;
 use crate::engine::runner::response_handler;
@@ -1172,6 +1174,25 @@ async fn classify_review_failure(
     // toward MAX_REVIEW_AGENT_FAILURES. The cooldown system steers the next
     // attempt to an available agent.
     let lower_reason = reason.to_lowercase();
+
+    // orch's own preparation hung, which says nothing about the agent or the PR
+    if reason.starts_with(REVIEW_PREP_TIMEOUT) {
+        tracing::warn!(
+            task_id,
+            reason,
+            "{context} preparation timed out — back to needs_review without counting as failure"
+        );
+        return recorded(
+            store,
+            repo,
+            task_id,
+            reason,
+            "preparation_timeout",
+            true,
+            ReviewOutcome::Reset,
+        )
+        .await;
+    }
 
     // Parse errors are orch's fault, not review feedback. Re-route for retry
     // without counting toward the failure threshold, so parse errors don't

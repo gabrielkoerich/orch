@@ -56,6 +56,7 @@ use crate::sys::home;
 use crate::sys::tmux::TmuxManager;
 use anyhow::Context;
 use chrono::Utc;
+pub(crate) use prep::PREP_LIMIT;
 pub(crate) use prep::PreparationTimedOut;
 pub use response::WeightSignal;
 use serde_json::Value;

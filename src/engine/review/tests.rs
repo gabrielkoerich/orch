@@ -13,7 +13,9 @@ use crate::github::app;
 use crate::github::app::AppAuth;
 use crate::store::UpsertExternal;
 use std::env;
+use std::future;
 use std::process;
+use std::time::Instant;
 
 use super::*;
 use crate::backends::ExternalId;
@@ -2221,4 +2223,38 @@ async fn review_out_of_credits_cools_the_agent_with_the_credit_counter() {
         .await
         .unwrap();
     assert!(generic.is_none(), "failure_count set: {generic:?}");
+}
+
+// A review whose preparation hangs ends at the limit with a failure the subscriber resets without counting
+#[tokio::test]
+async fn a_review_whose_preparation_hangs_ends_at_the_limit() {
+    let dir = TempDir::new().unwrap();
+    let ctx = test_review_context("claude", "sonnet", dir.path());
+    let tmux = TmuxManager::isolated();
+    let started = Instant::now();
+    let err = limit_review_spawn(
+        &tmux,
+        &ctx.invocation,
+        Duration::from_millis(100),
+        future::pending::<anyhow::Result<String>>(),
+    )
+    .await
+    .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(err.to_string().starts_with(REVIEW_PREP_TIMEOUT), "{err}");
+}
+
+#[tokio::test]
+async fn a_review_preparation_inside_the_limit_returns_its_session() {
+    let dir = TempDir::new().unwrap();
+    let ctx = test_review_context("claude", "sonnet", dir.path());
+    let session = limit_review_spawn(
+        &TmuxManager::isolated(),
+        &ctx.invocation,
+        Duration::from_secs(5),
+        async { Ok("orch-repo-review-1".to_string()) },
+    )
+    .await
+    .unwrap();
+    assert_eq!(session, "orch-repo-review-1");
 }
