@@ -1,5 +1,6 @@
 //! Auto-unblock and recovery sweeps for blocked tasks
 
+use super::FailureCategory;
 use super::classify_failure_from_run;
 use crate::backends::ExternalId;
 use crate::backends::Status;
@@ -14,6 +15,7 @@ use crate::engine::router::Router;
 use crate::engine::tasks::TaskManager;
 use crate::github::http::GhHttp;
 use crate::store::Task;
+use crate::store::TaskRun;
 use crate::store::TaskStatus;
 use crate::store::TaskStore;
 use dashmap::{DashMap, DashSet};
@@ -22,6 +24,25 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 use tokio::time;
+
+/// What auto-unblock does with one blocked task whose last runs failed in a recoverable way
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct AutoUnblockPlan {
+    pub(super) failures: Vec<FailureCategory>,
+    pub(super) reason_key: &'static str,
+    pub(super) new_count: i32,
+    pub(super) review_failure: bool,
+}
+
+impl AutoUnblockPlan {
+    pub(super) fn status(&self) -> Status {
+        if self.review_failure {
+            Status::NeedsReview
+        } else {
+            Status::New
+        }
+    }
+}
 
 fn auto_unblock_cooldown_elapsed(count: i32, last_at: &str) -> bool {
     if count == 0 {
@@ -774,6 +795,68 @@ pub(crate) async fn auto_recover_rebroadcast_blocked_tasks_global(
     Ok(())
 }
 
+/// Decides if a blocked task with no block reason goes back to the queue.
+/// `runs` are the task's runs oldest first, as `get_runs_batch` returns them
+pub(super) fn plan_auto_unblock(task: &Task, runs: Vec<TaskRun>) -> Option<AutoUnblockPlan> {
+    let relevant_runs: Vec<_> = runs
+        .into_iter()
+        .filter(|r| r.run_type == "agent" || r.run_type == "review")
+        .collect();
+    let mut failures = Vec::new();
+    let mut review_failure = false;
+    for run in relevant_runs.iter().rev() {
+        if let Some(category) = classify_failure_from_run(run) {
+            if run.run_type == "review" {
+                review_failure = true;
+            }
+            failures.push(category);
+        }
+        if failures.len() >= 3 {
+            break;
+        }
+    }
+
+    if failures.is_empty() || !failures.iter().all(|f| f.is_recoverable()) {
+        return None;
+    }
+
+    // Determine the most recent failure category as the "reason key" for this unblock.
+    let reason_key = failures.first().map_or("", |f| f.as_str());
+
+    // Detect reason changes to reset exponential backoff.
+    // New reasons bypass old cooldown windows and start fresh attempt counters.
+    let reason_changed = reason_key != task.auto_unblock_last_reason;
+
+    // Compute effective counter: when the reason changes, start from 0;
+    // otherwise use the accumulated count for exponential backoff.
+    let cooldown_count = if reason_changed {
+        0
+    } else {
+        task.auto_unblock_count
+    };
+
+    // Gate on attempt count using the effective count — if the reason changed, the
+    // counter was reset above so cooldown_count is 0 and a new reason always gets a
+    // fresh attempt regardless of how many times the old reason fired.
+    if cooldown_count >= 3 {
+        return None;
+    }
+
+    if !auto_unblock_cooldown_elapsed(cooldown_count, &task.auto_unblock_last_at) {
+        return None;
+    }
+
+    // Compute the new counter value: when reason changed, cooldown_count is 0,
+    // so incrementing gives 1 (first attempt for the new reason). When the reason is the
+    // same, advance from current count for exponential backoff.
+    Some(AutoUnblockPlan {
+        failures,
+        reason_key,
+        new_count: cooldown_count + 1,
+        review_failure,
+    })
+}
+
 pub(super) async fn auto_unblock_blocked_tasks(
     repo: &str,
     task_manager: &Arc<TaskManager>,
@@ -840,84 +923,24 @@ pub(super) async fn auto_unblock_blocked_tasks(
             continue;
         }
 
-        let task_id_str = task.key();
-        let dispatch_key = format!("{repo}/{task_id_str}");
+        let task_key = task.key();
+        let dispatch_key = format!("{repo}/{task_key}");
         if dispatching.contains_key(&dispatch_key) {
             continue;
         }
 
         let runs = runs_by_task.remove(&task.id).unwrap_or_default();
-        let relevant_runs: Vec<_> = runs
-            .into_iter()
-            .filter(|r| r.run_type == "agent" || r.run_type == "review")
-            .collect();
-        let mut failures = Vec::new();
-        let mut has_review_failure = false;
-        for run in relevant_runs.iter().rev() {
-            if let Some(category) = classify_failure_from_run(run) {
-                if run.run_type == "review" {
-                    has_review_failure = true;
-                }
-                failures.push(category);
-            }
-            if failures.len() >= 3 {
-                break;
-            }
-        }
-
-        if failures.is_empty() || !failures.iter().all(|f| f.is_recoverable()) {
+        let Some(plan) = plan_auto_unblock(&task, runs) else {
             continue;
-        }
-
-        // Determine the most recent failure category as the "reason key" for this unblock.
-        let reason_key = failures.first().map_or("", |f| f.as_str());
-
-        // Detect reason changes to reset exponential backoff.
-        // New reasons bypass old cooldown windows and start fresh attempt counters.
-        let current_reason = task.auto_unblock_last_reason.clone();
-        let reason_changed = reason_key != current_reason;
-
-        // Compute effective counter: when the reason changes, start from 0;
-        // otherwise use the accumulated count for exponential backoff.
-        let cooldown_count = if reason_changed {
-            0
-        } else {
-            task.auto_unblock_count
         };
-
-        // Gate on attempt count using the effective count — if the reason changed, the
-        // counter was reset above so cooldown_count is 0 and a new reason always gets a
-        // fresh attempt regardless of how many times the old reason fired.
-        if cooldown_count >= 3 {
-            continue;
-        }
-
-        if !auto_unblock_cooldown_elapsed(cooldown_count, &task.auto_unblock_last_at) {
-            continue;
-        }
-
-        // Compute the new counter value: when reason changed, cooldown_count is 0,
-        // so incrementing gives 1 (first attempt for the new reason). When the reason is the
-        // same, advance from current count for exponential backoff.
-        let new_count = cooldown_count + 1;
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
-        let ext_id = task.key();
-        let new_status = if has_review_failure {
-            Status::NeedsReview
-        } else {
-            Status::New
-        };
-        let new_status_str = if has_review_failure {
-            "needs_review"
-        } else {
-            "new"
-        };
+        let new_status = plan.status();
 
         // First update the status; only increment the counter if this succeeds.
         // This prevents transient GitHub API errors from exhausting the retry quota.
         if let Err(e) = task_manager
-            .update_task_status(&ExternalId(ext_id), new_status)
+            .update_task_status(&ExternalId(task_key), new_status)
             .await
         {
             tracing::warn!(
@@ -930,15 +953,18 @@ pub(super) async fn auto_unblock_blocked_tasks(
 
         // Status update succeeded; now record the counter increment and clear related fields.
         let mut fields: Vec<(&str, serde_json::Value)> = vec![
-            ("auto_unblock_count", serde_json::json!(new_count)),
+            ("auto_unblock_count", serde_json::json!(plan.new_count)),
             ("auto_unblock_last_at", serde_json::json!(now)),
-            ("auto_unblock_last_reason", serde_json::json!(reason_key)),
+            (
+                "auto_unblock_last_reason",
+                serde_json::json!(plan.reason_key),
+            ),
             ("agent", serde_json::Value::Null),
             ("model", serde_json::Value::Null),
         ];
         fields.push(("no_code_reroutes", serde_json::json!(0)));
         fields.push(("no_code_last_agent", serde_json::json!("")));
-        if has_review_failure {
+        if plan.review_failure {
             fields.push(("review_agent_failures", serde_json::json!(0)));
             fields.push(("review_invocations", serde_json::json!(0)));
             fields.push(("review_resets", serde_json::json!(0)));
@@ -954,13 +980,13 @@ pub(super) async fn auto_unblock_blocked_tasks(
                 task.id,
                 "auto_unblock",
                 Some("blocked"),
-                Some(new_status_str),
+                Some(new_status.as_str()),
                 None,
                 None,
                 Some(&serde_json::json!({
-                    "reason": reason_key,
-                    "count": if reason_changed { 1 } else { task.auto_unblock_count + 1 },
-                    "failures": failures.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>(),
+                    "reason": plan.reason_key,
+                    "count": plan.new_count,
+                    "failures": plan.failures.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>(),
                 })),
             )
             .await
@@ -970,8 +996,8 @@ pub(super) async fn auto_unblock_blocked_tasks(
 
         tracing::info!(
             task_id = task.id,
-            failures = ?failures,
-            review_failure = has_review_failure,
+            failures = ?plan.failures,
+            review_failure = plan.review_failure,
             "auto-unblocked task with recoverable failures"
         );
     }
