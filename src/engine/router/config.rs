@@ -929,6 +929,7 @@ mod tests {
     use crate::cooldown;
     use crate::engine;
     use crate::engine::agents::registry;
+    use crate::engine::runner::fallback;
     use serial_test::serial;
     use std::collections::HashMap;
     use std::collections::HashSet;
@@ -1310,6 +1311,30 @@ mod tests {
             !RouterConfig::is_valid_model_identifier("github-copilot/"),
             "model ending with slash after prefix should be invalid"
         );
+    }
+
+    #[serial(cooldown_state)]
+    #[test]
+    fn model_failover_list_comes_from_the_config_tier() {
+        let _lock = cwd_mutex().lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(".orch.yml"),
+            "agents:\n  - olm\nmodel_map:\n  medium:\n    olm: [gemma4, qwen3.5]\n  complex:\n    olm: llama4\n",
+        )
+        .unwrap();
+        let _guard = CurrentDirGuard::set(dir.path());
+
+        assert_eq!(
+            fallback::config_failover_models("olm", None),
+            ["gemma4", "qwen3.5"]
+        );
+        assert_eq!(
+            fallback::config_failover_models("olm", Some("complex")),
+            ["llama4"]
+        );
+        assert!(fallback::config_failover_models("olm", Some("simple")).is_empty());
+        assert!(fallback::config_failover_models("unlisted-agent", None).is_empty());
     }
 
     #[serial(cooldown_state)]

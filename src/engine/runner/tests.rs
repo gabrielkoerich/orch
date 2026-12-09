@@ -1893,6 +1893,7 @@ async fn parse_session_output_opencode_econnrefused_retries_same_agent() {
         &err,
         "opencode",
         &*runner,
+        &[],
         None,
         Some("medium"),
         3,
