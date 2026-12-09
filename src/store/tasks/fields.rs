@@ -258,8 +258,8 @@ impl TaskStore {
 
     /// Reset transient failure/retry counters for multiple tasks in a single transaction.
     ///
-    /// Preserves `review_cycles`, `ci_merge_failures`, and
-    /// `merge_conflict_retries` (same semantics as
+    /// Preserves `review_cycles`, `ci_merge_failures`, `merge_conflict_retries`
+    /// and `ci_recovery_count` (same semantics as
     /// [`reset_failure_counters`]).
     /// Test-only helper for bulk counter resets used by tests.
     #[cfg(test)]
@@ -289,7 +289,6 @@ impl TaskStore {
             auto_unblock_count = 0,
             auto_unblock_last_at = '',
             auto_unblock_last_reason = '',
-            ci_recovery_count = 0,
             no_code_reroutes = 0,
             needs_review_refires = 0,
             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')

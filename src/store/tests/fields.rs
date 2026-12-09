@@ -1229,6 +1229,7 @@ async fn batch_reset_failure_counters_preserves_review_cycles_and_merge_conflict
         store.increment(id, "ci_merge_failures").await.unwrap();
         store.increment(id, "merge_conflict_retries").await.unwrap();
         store.increment(id, "needs_review_refires").await.unwrap();
+        store.increment(id, "ci_recovery_count").await.unwrap();
     }
 
     store
@@ -1252,7 +1253,25 @@ async fn batch_reset_failure_counters_preserves_review_cycles_and_merge_conflict
             t.ci_merge_failures, 1,
             "ci_merge_failures must be preserved"
         );
+        assert_eq!(
+            t.ci_recovery_count, 1,
+            "ci_recovery_count must be preserved"
+        );
     }
+}
+
+/// The CI auto-recovery quota lasts for the life of the task, only a full reset clears it (#4371)
+#[tokio::test]
+async fn ci_recovery_count_survives_failure_reset_and_clears_on_full_reset() {
+    let store = TaskStore::open_memory().await.unwrap();
+    let id = make_task(&store).await;
+    store.increment(id, "ci_recovery_count").await.unwrap();
+
+    store.reset_failure_counters(id).await.unwrap();
+    assert_eq!(store.get(id).await.unwrap().ci_recovery_count, 1);
+
+    store.reset_counters(id).await.unwrap();
+    assert_eq!(store.get(id).await.unwrap().ci_recovery_count, 0);
 }
 
 #[tokio::test]

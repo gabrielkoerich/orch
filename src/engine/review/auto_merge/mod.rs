@@ -1272,6 +1272,42 @@ pub(crate) async fn handle_review_changes(
     task: &ExternalTask,
     notes: &str,
     issues: &[ReviewIssue],
+    backend: &Arc<dyn ExternalBackend>,
+    repo: &str,
+    pr_number: u64,
+    review_agent: &str,
+    review_model: &str,
+    task_manager: &Arc<TaskManager>,
+    store: &Arc<TaskStore>,
+    router_config: &RouterConfig,
+) -> anyhow::Result<()> {
+    let gh = GhHttp::new()?;
+    handle_review_changes_with(
+        &gh,
+        task,
+        notes,
+        issues,
+        backend,
+        repo,
+        pr_number,
+        review_agent,
+        review_model,
+        task_manager,
+        store,
+        router_config,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments have no natural grouping"
+)]
+async fn handle_review_changes_with(
+    gh: &GhHttp,
+    task: &ExternalTask,
+    notes: &str,
+    issues: &[ReviewIssue],
     _backend: &Arc<dyn ExternalBackend>,
     repo: &str,
     pr_number: u64,
@@ -1292,7 +1328,6 @@ pub(crate) async fn handle_review_changes(
         .and_then(|v| v.parse().ok())
         .unwrap_or(2);
 
-    let gh = GhHttp::new()?;
     let pr_num_str = pr_number.to_string();
 
     if review_cycles >= max_cycles {
@@ -1301,7 +1336,7 @@ pub(crate) async fn handle_review_changes(
         // triggered this escalation ran against stale code — the agent already
         // pushed a fix.  In that case, trigger one fresh review instead of
         // blocking the PR with outdated feedback.
-        if branch_newer_than_last_review(&gh, repo, pr_number, &pr_num_str).await {
+        if branch_newer_than_last_review(gh, repo, pr_number, &pr_num_str).await {
             tracing::info!(
                 task_id = task.id.0,
                 review_cycles,
@@ -1344,7 +1379,7 @@ pub(crate) async fn handle_review_changes(
             .map_or(0, |t| t.ci_recovery_count);
 
         if ci_recovery_count < 1 {
-            match required_ci_checks_pass(&gh, repo, pr_number).await {
+            match required_ci_checks_pass(gh, repo, pr_number).await {
                 Some(true) => {
                     tracing::info!(
                         task_id = task.id.0,

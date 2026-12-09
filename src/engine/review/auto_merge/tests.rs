@@ -21,6 +21,7 @@ use crate::github::types::{GitHubReview, GitHubUser};
 use crate::store::NewTask;
 use crate::store::TaskStatus;
 use crate::store::TaskStore;
+use crate::store::store_reset_failure_counters;
 use std::env;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1605,4 +1606,129 @@ async fn apply_ci_failure_status_retries_the_same_head_after_a_failed_write() {
     let after_retry = store.get(store_id).await.unwrap();
     assert_eq!(after_retry.status, TaskStatus::Routed);
     assert_eq!(after_retry.ci_merge_failures, 1);
+}
+
+/// The CI auto-recovery runs once per task. The reset after a review that requests changes
+/// used to clear `ci_recovery_count`, so every third review reset `review_cycles` and the task
+/// never blocked (#4371)
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the env lock stays held across the awaits so tests do not race on GH_TOKEN"
+)]
+#[tokio::test]
+async fn ci_auto_recovery_runs_once_so_max_review_cycles_blocks() {
+    let _env_guard = token::ENV_LOCK.lock().unwrap();
+    // SAFETY: nextest runs each test in its own process, so no other test touches the environment
+    unsafe { env::set_var("GH_TOKEN", "test_token") };
+
+    let server = MockServer::start().await;
+    let repo = "owner/repo";
+    let pr_number = 303;
+    // No branch protection and no rulesets, so the required checks count as passing
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/pulls/303"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "number": pr_number,
+            "title": "task",
+            "body": null,
+            "state": "open",
+            "head": { "ref": "task-branch", "sha": SHA },
+            "base": { "ref": "main", "sha": "base" },
+            "mergeable": true,
+            "mergeable_state": "clean",
+            "merged": false,
+            "html_url": "https://github.com/owner/repo/pull/303"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/issues/303/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+    let gh = GhHttp::for_test(server.uri(), None);
+
+    let store = Arc::new(TaskStore::open_memory().await.unwrap());
+    let task_id_num = store
+        .create(&NewTask {
+            repo: repo.to_string(),
+            origin: "internal".to_string(),
+            title: "task".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let task_id = format!("internal:{task_id_num}");
+    let backend: Arc<dyn ExternalBackend> = Arc::new(NoopBackend);
+    let task_manager = Arc::new(TaskManager::with_store(
+        Arc::clone(&backend),
+        Arc::clone(&store),
+        repo.to_string(),
+    ));
+    let task = ExternalTask {
+        id: ExternalId(task_id.clone()),
+        title: "task".to_string(),
+        body: String::new(),
+        state: "open".to_string(),
+        labels: vec![],
+        author: String::new(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+        url: String::new(),
+    };
+    let opt_store = Some(Arc::clone(&store));
+    // Above any max_review_cycles, so each call takes the escalation path
+    let exhausted = serde_json::json!(100i64);
+
+    for round in 0..2 {
+        store
+            .set_fields(task_id_num, &[("review_cycles", exhausted.clone())])
+            .await
+            .unwrap();
+        store
+            .update_status(task_id_num, TaskStatus::InReview)
+            .await
+            .unwrap();
+        handle_review_changes_with(
+            &gh,
+            &task,
+            "fix it",
+            &[],
+            &backend,
+            repo,
+            pr_number,
+            "claude",
+            "sonnet",
+            &task_manager,
+            &store,
+            &router::RouterConfig::default(),
+        )
+        .await
+        .unwrap();
+        // The review subscriber's RequestChanges arm
+        store_reset_failure_counters(&opt_store, repo, &task_id).await;
+
+        let stored = store.get(task_id_num).await.unwrap();
+        if round == 1 {
+            break;
+        }
+        assert_eq!(
+            stored.status,
+            TaskStatus::NeedsReview,
+            "the first exhausted review must auto-recover"
+        );
+        assert_eq!(stored.review_cycles, 0);
+        assert_eq!(
+            stored.ci_recovery_count, 1,
+            "the failure reset must keep ci_recovery_count"
+        );
+    }
+
+    let stored = store.get(task_id_num).await.unwrap();
+    assert_eq!(
+        stored.status,
+        TaskStatus::Blocked,
+        "the second exhausted review must block the task"
+    );
+    assert_eq!(stored.ci_recovery_count, 1);
 }

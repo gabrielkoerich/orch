@@ -476,7 +476,7 @@ pub(crate) async fn increment(
 }
 
 /// `failure_only` keeps `attempts`, `review_invocations`, `review_cycles`,
-/// `ci_merge_failures` and `merge_conflict_retries`, see `reset_failure_counters`
+/// `ci_merge_failures`, `merge_conflict_retries` and `ci_recovery_count`, see `reset_failure_counters`
 pub(crate) async fn reset_counters(
     conn: &mut SqliteConnection,
     now: &str,
@@ -486,7 +486,7 @@ pub(crate) async fn reset_counters(
     let all = if failure_only {
         ""
     } else {
-        "attempts = 0, merge_conflict_retries = 0, ci_merge_failures = 0, review_cycles = 0, review_invocations = 0,"
+        "attempts = 0, merge_conflict_retries = 0, ci_merge_failures = 0, review_cycles = 0, review_invocations = 0, ci_recovery_count = 0,"
     };
     let sql = format!(
         "UPDATE tasks SET {all}
@@ -500,7 +500,6 @@ pub(crate) async fn reset_counters(
         auto_unblock_count = 0,
         auto_unblock_last_at = '',
         auto_unblock_last_reason = '',
-        ci_recovery_count = 0,
         no_code_reroutes = 0,
         no_code_last_agent = '',
         needs_review_refires = 0,

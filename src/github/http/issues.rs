@@ -531,7 +531,7 @@ impl GhHttp {
         repo: &str,
         number: &str,
     ) -> anyhow::Result<Vec<GitHubComment>> {
-        let url = format!("{GITHUB_API}/repos/{repo}/issues/{number}/comments");
+        let url = format!("{}/repos/{repo}/issues/{number}/comments", self.api_root());
         self.get_all_pages(&url, &[("per_page", "100")]).await
     }
 
