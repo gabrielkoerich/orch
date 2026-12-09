@@ -404,7 +404,7 @@ impl GhHttp {
     /// Returns an ISO-8601 string, e.g. `"2024-01-15T12:00:00Z"`.
     /// Used to determine whether the branch has been updated since a review was submitted.
     pub async fn get_commit_timestamp(&self, repo: &str, sha: &str) -> anyhow::Result<String> {
-        let url = format!("{GITHUB_API}/repos/{repo}/commits/{sha}");
+        let url = format!("{}/repos/{repo}/commits/{sha}", self.api_root());
         let value: serde_json::Value = self.get_json(&url).await?;
         value
             .pointer("/commit/committer/date")
@@ -452,7 +452,7 @@ impl GhHttp {
 
     /// Parents, author and committer of a commit
     pub async fn commit_meta(&self, repo: &str, sha: &str) -> anyhow::Result<CommitMeta> {
-        let url = format!("{GITHUB_API}/repos/{repo}/commits/{sha}");
+        let url = format!("{}/repos/{repo}/commits/{sha}", self.api_root());
         let value: serde_json::Value = self.get_json(&url).await?;
         Ok(parse_commit_meta(&value))
     }
