@@ -1,10 +1,10 @@
 //! Task field, counter and route writes
 
-#[cfg(test)]
-use super::{TASK_COLS, Task};
 use super::{
     INCREMENTABLE_FIELDS, StoreRoute, StoreRouteCmd, apply, is_local_column, owned_updates,
 };
+#[cfg(test)]
+use super::{TASK_COLS, Task};
 use crate::store::Command;
 use crate::store::TaskStore;
 use crate::store::now_stamp;
