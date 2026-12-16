@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 
 use super::TaskStore;
-#[cfg(test)]
-use chrono::Datelike;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -97,18 +95,6 @@ pub struct CostByGroup {
     pub output_tokens: i64,
     pub total_cost_usd: f64,
     pub task_count: i64,
-}
-
-/// Build the week-scoped KV key for the self-improvement counter.
-/// Test-only helper.
-#[cfg(test)]
-fn self_improvement_key() -> String {
-    let now = Utc::now();
-    format!(
-        "self_improvement_issues_{}_w{}",
-        now.iso_week().year(),
-        now.iso_week().week()
-    )
 }
 
 impl TaskStore {
@@ -562,33 +548,6 @@ impl TaskStore {
             .collect()
     }
 
-    /// Get slow tasks (top 10 longest running) from the last 7 days.
-    /// Test-only wrapper.
-    #[cfg(test)]
-    pub async fn get_slow_tasks_7d(&self) -> anyhow::Result<Vec<SlowTaskInfo>> {
-        let rows = sqlx::query(
-            "SELECT task_id, agent, complexity, duration_seconds
-         FROM task_metrics
-         WHERE datetime(completed_at) >= datetime('now', '-7 days') AND outcome = 'success'
-         ORDER BY duration_seconds DESC
-         LIMIT 10",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        rows.iter()
-            .map(|row| {
-                Ok(SlowTaskInfo {
-                    task_id: row.try_get("task_id")?,
-                    agent: row.try_get("agent")?,
-                    // complexity is a nullable column — NULL is a valid value
-                    complexity: row.try_get("complexity")?,
-                    duration_seconds: row.try_get("duration_seconds")?,
-                })
-            })
-            .collect()
-    }
-
     /// Get error type distribution for a configurable time window.
     pub async fn get_error_distribution(&self, hours: u32) -> anyhow::Result<Vec<ErrorStat>> {
         let interval = format!("-{hours} hours");
@@ -715,15 +674,6 @@ impl TaskStore {
         .flatten()
     }
 
-    /// Get count of self-improvement issues created this week.
-    /// Test-only helper that reads the KV counter.
-    #[cfg(test)]
-    pub async fn count_self_improvement_issues_7d(&self) -> anyhow::Result<i64> {
-        let key = self_improvement_key();
-        let count = self.kv_get(&key).await?;
-        Ok(count.and_then(|c| c.parse().ok()).unwrap_or(0))
-    }
-
     /// Get tasks with high review cycle counts (persistent review loops) for a configurable window.
     pub async fn get_high_review_cycle_tasks(
         &self,
@@ -753,49 +703,5 @@ impl TaskStore {
                 })
             })
             .collect()
-    }
-
-    /// Get tasks with high review cycle counts (persistent review loops) from the last 7 days.
-    /// Test-only wrapper.
-    #[cfg(test)]
-    pub async fn get_high_review_cycle_tasks_7d(&self) -> anyhow::Result<Vec<HighReviewCycleTask>> {
-        let rows = sqlx::query(
-            "SELECT external_id, agent, review_cycles, title
-         FROM tasks
-         WHERE review_cycles >= 2
-           AND datetime(updated_at) >= datetime('now', '-7 days')
-         ORDER BY review_cycles DESC
-         LIMIT 10",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        rows.iter()
-            .map(|row| {
-                Ok(HighReviewCycleTask {
-                    // external_id and agent are nullable columns — NULL is a valid value
-                    external_id: row.try_get("external_id")?,
-                    agent: row.try_get("agent")?,
-                    review_cycles: row.try_get("review_cycles")?,
-                    title: row.try_get("title")?,
-                })
-            })
-            .collect()
-    }
-
-    /// Increment the self-improvement issue counter for the current week.
-    /// Uses a single atomic SQL statement to avoid TOCTOU race conditions.
-    /// Test-only helper.
-    #[cfg(test)]
-    pub async fn increment_self_improvement_counter(&self) -> anyhow::Result<()> {
-        let key = self_improvement_key();
-        sqlx::query(
-        "INSERT INTO kv (key, value, updated_at) VALUES (?, '1', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
-         ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
-    )
-    .bind(&key)
-    .execute(&self.pool)
-    .await?;
-        Ok(())
     }
 }
