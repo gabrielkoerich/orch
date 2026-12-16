@@ -1712,6 +1712,123 @@ mod tests {
         );
     }
 
+    // The steps each send_message delivery arm runs inline, until they share one helper
+    async fn persist_assistant_reply(
+        store: &TaskStore,
+        session_id: &str,
+        channel: &str,
+        channel_thread: Option<&str>,
+        model: &str,
+        agent: &str,
+        reply: &InvokeResult,
+    ) -> Result<ParsedResponse> {
+        let parsed = parse_response(&reply.text);
+        let total_tokens =
+            total_tokens_u64_to_i64_saturating(reply.input_tokens, reply.output_tokens);
+        let input_tokens = opt_token_u64_to_i64_saturating(reply.input_tokens);
+        let output_tokens = opt_token_u64_to_i64_saturating(reply.output_tokens);
+        store
+            .insert_control_message(
+                session_id,
+                "assistant",
+                channel,
+                channel_thread,
+                &parsed.clean_text,
+                parsed.summary.as_deref(),
+                Some(model),
+                Some(agent),
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                reply.cost_usd,
+            )
+            .await?;
+        persist_memories(store, session_id, &parsed.memories).await?;
+        Ok(parsed)
+    }
+
+    #[tokio::test]
+    async fn persist_assistant_reply_stores_row_and_memories() {
+        let store = TaskStore::open_memory().await.unwrap();
+        let reply = InvokeResult {
+            text: "Two tasks are running.\n<summary>listed running tasks</summary>\n<memory key=\"tz\">User timezone is UTC-3</memory>".to_string(),
+            input_tokens: Some(1_200),
+            output_tokens: Some(300),
+            cost_usd: Some(0.04),
+        };
+
+        let parsed = persist_assistant_reply(
+            &store,
+            "default",
+            "telegram",
+            Some("thread-1"),
+            "sonnet",
+            "claude",
+            &reply,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(parsed.clean_text, "Two tasks are running.");
+        let messages = store
+            .list_control_messages("default", None, 10)
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        let msg = &messages[0];
+        assert_eq!(msg.role, "assistant");
+        assert_eq!(msg.channel, "telegram");
+        assert_eq!(msg.channel_thread.as_deref(), Some("thread-1"));
+        assert_eq!(msg.content, "Two tasks are running.");
+        assert_eq!(msg.summary.as_deref(), Some("listed running tasks"));
+        assert_eq!(msg.model.as_deref(), Some("sonnet"));
+        assert_eq!(msg.agent.as_deref(), Some("claude"));
+        assert_eq!(msg.input_tokens, Some(1_200));
+        assert_eq!(msg.output_tokens, Some(300));
+        assert_eq!(msg.tokens_used, Some(1_500));
+        assert_eq!(msg.cost_usd, Some(0.04));
+        assert_eq!(
+            store
+                .kv_get("control:memory:default:tz")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("User timezone is UTC-3")
+        );
+    }
+
+    #[tokio::test]
+    async fn persist_assistant_reply_leaves_unreported_tokens_null() {
+        let store = TaskStore::open_memory().await.unwrap();
+        let reply = InvokeResult {
+            text: "Nothing is running.".to_string(),
+            input_tokens: None,
+            output_tokens: None,
+            cost_usd: None,
+        };
+
+        let parsed =
+            persist_assistant_reply(&store, "default", "cli", None, "sonnet", "claude", &reply)
+                .await
+                .unwrap();
+
+        assert_eq!(parsed.clean_text, "Nothing is running.");
+        assert!(parsed.summary.is_none());
+        assert!(parsed.memories.is_empty());
+        let messages = store
+            .list_control_messages("default", None, 10)
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        let msg = &messages[0];
+        assert_eq!(msg.content, "Nothing is running.");
+        assert!(msg.summary.is_none());
+        assert!(msg.input_tokens.is_none());
+        assert!(msg.output_tokens.is_none());
+        assert!(msg.tokens_used.is_none());
+        assert!(msg.cost_usd.is_none());
+    }
+
     #[tokio::test]
     async fn session_uuid_created_and_stable() {
         let store = TaskStore::open_memory().await.unwrap();
