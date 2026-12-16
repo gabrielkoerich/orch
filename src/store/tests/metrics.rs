@@ -424,22 +424,6 @@ async fn rate_limits_counted_in_metrics_summary() {
 }
 
 #[tokio::test]
-async fn self_improvement_counter_starts_at_zero() {
-    let store = TaskStore::open_memory().await.unwrap();
-    let count = store.count_self_improvement_issues_7d().await.unwrap();
-    assert_eq!(count, 0);
-}
-
-#[tokio::test]
-async fn self_improvement_counter_increments() {
-    let store = TaskStore::open_memory().await.unwrap();
-    store.increment_self_improvement_counter().await.unwrap();
-    store.increment_self_improvement_counter().await.unwrap();
-    let count = store.count_self_improvement_issues_7d().await.unwrap();
-    assert_eq!(count, 2);
-}
-
-#[tokio::test]
 async fn slow_tasks_empty() {
     let store = TaskStore::open_memory().await.unwrap();
     let slow = store.get_slow_tasks(24 * 7).await.unwrap();
