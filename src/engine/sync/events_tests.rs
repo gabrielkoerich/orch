@@ -28,6 +28,8 @@ struct Issues {
     single_reads: AtomicUsize,
     list_reads: AtomicUsize,
     acks: AtomicUsize,
+    /// Issues GitHub answers 410 Gone for
+    gone: Mutex<Vec<String>>,
 }
 
 impl Issues {
@@ -66,6 +68,12 @@ impl TaskReader for Issues {
         id: &ExternalId,
     ) -> anyhow::Result<Option<(ExternalTask, Option<Status>)>> {
         self.single_reads.fetch_add(1, Ordering::SeqCst);
+        if self.gone.lock().unwrap().contains(&id.0) {
+            anyhow::bail!(
+                "GitHub API GET /repos/o/r/issues/{} failed (410 Gone): {{\"message\":\"This issue was deleted\"}}",
+                id.0
+            );
+        }
         Ok(self.single.lock().unwrap().get(&id.0).cloned())
     }
 }
@@ -419,6 +427,10 @@ fn events_name_their_items() {
     );
     assert_eq!(target(&issues_event("closed", 5)), Target::Repo);
     assert_eq!(
+        target(&issues_event("deleted", 5)),
+        Target::Issue("5".to_string())
+    );
+    assert_eq!(
         target(&event("issue_comment", "created", serde_json::json!({}))),
         Target::Comments
     );
@@ -551,4 +563,20 @@ async fn a_label_event_with_the_old_labels_does_not_undo_a_retry() {
         routable.iter().any(|t| t.id.0 == "12"),
         "the next tick routes the retried task"
     );
+}
+
+#[tokio::test]
+async fn an_event_for_a_deleted_issue_ends_its_task() {
+    let h = Harness::new().await;
+    h.issues.put(issue("12", "Add a flag", "body"));
+    h.deliver(&issues_event("opened", 12), &Prs::default())
+        .await;
+    h.issues.gone.lock().unwrap().push("12".to_string());
+
+    let followup = h
+        .deliver(&issues_event("labeled", 12), &Prs::default())
+        .await;
+
+    assert_eq!(followup, Followup::None);
+    assert_eq!(h.task("12").await.unwrap().status, TaskStatus::Done);
 }

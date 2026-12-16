@@ -11,7 +11,7 @@ use crate::channels::transport::Transport;
 use crate::engine;
 use crate::plan::{HUMAN_LABEL, NO_AGENT_LABEL};
 use crate::store::{
-    BlockerSnapshot, DepSource, NewDependency, ObservedPullRequest, TaskStore,
+    BlockerSnapshot, DepSource, NewDependency, ObservedPullRequest, TaskStatus, TaskStore,
     blocker_failure_kind, blocker_is_satisfied, dep_label,
 };
 use std::collections::hash_map::DefaultHasher;
@@ -253,6 +253,13 @@ pub async fn sync_issue_dependencies(
     let native = match fetch {
         BlockedByFetch::Native(list) => list,
         BlockedByFetch::Unavailable => Vec::new(),
+        BlockedByFetch::Missing(message) => {
+            end_task_for_deleted_issue(store, task_id, repo, issue_number, &message).await?;
+            return Ok(SyncOutcome {
+                cache: false,
+                unreachable: false,
+            });
+        }
         BlockedByFetch::Failed(message) => {
             tracing::warn!(
                 task_id,
@@ -261,6 +268,8 @@ pub async fn sync_issue_dependencies(
                 error = %message,
                 "dependency read failed, keeping stored rows"
             );
+            // A read that keeps failing is retried once per TTL, not on every tick
+            stamp_dep_sync(store, task_id, now_ts()).await;
             return Ok(SyncOutcome {
                 cache: false,
                 unreachable: false,
@@ -343,6 +352,69 @@ pub async fn sync_issue_dependencies(
         cache: true,
         unreachable: false,
     })
+}
+
+/**
+ * End a task whose GitHub issue was deleted. The issue is in neither the open nor the closed
+ * list, so no sync would ever touch the task again. A task with no branch and no PR has no work
+ * to lose and becomes `done`. One with a branch or PR is blocked, so a person decides what
+ * happens to that work. Tasks past `waiting` have a session or a review in flight and are left
+ **/
+pub async fn end_task_for_deleted_issue(
+    store: &TaskStore,
+    task_id: i64,
+    repo: &str,
+    issue_number: i64,
+    message: &str,
+) -> anyhow::Result<()> {
+    let task = store.get(task_id).await?;
+    let current = task.status;
+    if !matches!(
+        current,
+        TaskStatus::New | TaskStatus::Routed | TaskStatus::Waiting
+    ) {
+        tracing::debug!(
+            task_id,
+            repo,
+            issue_number,
+            status = current.as_str(),
+            "issue was deleted, leaving a task that is already running or ended"
+        );
+        return Ok(());
+    }
+    if task.branch.is_empty() && task.pr_number.is_none() {
+        if store
+            .update_status_if(task_id, TaskStatus::Done, current)
+            .await?
+        {
+            clear_blocker_read_cache(store, repo, &issue_number.to_string()).await;
+            tracing::info!(
+                task_id,
+                repo,
+                issue_number,
+                error = %message,
+                "issue was deleted on GitHub, task ended as done"
+            );
+        }
+        return Ok(());
+    }
+    if store
+        .update_status_if(task_id, TaskStatus::Blocked, current)
+        .await?
+    {
+        let reason = format!(
+            "GitHub issue #{issue_number} was deleted, the task keeps its branch and PR for review"
+        );
+        store.set_block_reason(task_id, Some(&reason)).await?;
+        tracing::info!(
+            task_id,
+            repo,
+            issue_number,
+            error = %message,
+            "issue was deleted on GitHub, task with work blocked"
+        );
+    }
+    Ok(())
 }
 
 /// Read live issue state for a body or CLI blocker the native list did not note
@@ -443,6 +515,10 @@ pub async fn reconcile_dependencies(
         else {
             continue;
         };
+        // Routing never picks up a held task, so only a waiting one needs its links
+        if task.status != "waiting" && skips_held_task(&task.labels) {
+            continue;
+        }
         if recently_synced(store, task.id, now).await {
             continue;
         }

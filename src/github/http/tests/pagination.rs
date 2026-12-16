@@ -644,3 +644,22 @@ async fn get_combined_status_counts_an_in_progress_run_on_a_later_page() {
     assert_eq!(failing, 0);
     assert_eq!(pending, 1);
 }
+
+#[tokio::test]
+async fn list_blocked_by_maps_a_deleted_issue_to_missing() {
+    let _reset = GlobalStateGuard;
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/issues/1/dependencies/blocked_by"))
+        .respond_with(
+            ResponseTemplate::new(410).set_body_string(r#"{"message":"This issue was deleted"}"#),
+        )
+        .mount(&server)
+        .await;
+
+    let (gh, _guard) = client_for(&server);
+    let result = gh.list_blocked_by("owner/repo", 1).await.unwrap();
+
+    assert!(matches!(result, BlockedByFetch::Missing(_)), "{result:?}");
+}

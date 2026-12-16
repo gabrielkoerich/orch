@@ -10,6 +10,8 @@ use crate::engine::router::RouterConfig;
 use crate::engine::service::relay::Event;
 use crate::engine::tasks;
 use crate::engine::tasks::TaskManager;
+use crate::engine::tasks::dependencies;
+use crate::github::http::has_status;
 use crate::store::{TaskStatus, TaskStore};
 use dashmap::{DashMap, DashSet};
 use serde_json::Value;
@@ -82,8 +84,11 @@ pub(crate) fn target(event: &Event) -> Target {
 
     match event.name.as_str() {
         "issues" => match event.action.as_str() {
-            // A close or removal also ends the task, which the sync of the repository owns
-            "closed" | "deleted" | "transferred" => Target::Repo,
+            // A close or transfer also ends the task, which the sync of the repository owns
+            "closed" | "transferred" => Target::Repo,
+            // No sync lists a deleted issue, so reading it is what ends its task
+            "deleted" => number_at(payload, "/issue/number")
+                .map_or(Target::Repo, |n| Target::Issue(n.to_string())),
             _ => number_at(payload, "/issue/number")
                 .map_or(Target::Issues, |n| Target::Issue(n.to_string())),
         },
@@ -142,7 +147,13 @@ fn number_at(payload: &Value, pointer: &str) -> Option<i64> {
 pub(crate) async fn apply(ctx: &ItemContext<'_>, target: Target) -> anyhow::Result<Followup> {
     match target {
         Target::Issue(number) => {
-            ingest_issue(ctx.backend, ctx.repo, ctx.store, &number).await?;
+            if let Err(err) = ingest_issue(ctx.backend, ctx.repo, ctx.store, &number).await {
+                // A replayed event for a deleted issue fails the same way on every retry
+                if !has_status(&err.to_string(), 410) {
+                    return Err(err);
+                }
+                end_deleted_issue(ctx, &number, &err.to_string()).await?;
+            }
         }
         Target::Issues => ingest_external_tasks(ctx.backend, ctx.repo, ctx.store).await?,
         Target::Comments => {
@@ -189,6 +200,25 @@ pub(crate) async fn apply(ctx: &ItemContext<'_>, target: Target) -> anyhow::Resu
     }
 
     Ok(Followup::None)
+}
+
+async fn end_deleted_issue(
+    ctx: &ItemContext<'_>,
+    number: &str,
+    message: &str,
+) -> anyhow::Result<()> {
+    let Ok(issue_number) = number.parse::<i64>() else {
+        return Ok(());
+    };
+    let Some(id) = ctx.store.resolve_id_by_external(ctx.repo, number).await? else {
+        tracing::debug!(
+            repo = ctx.repo,
+            number,
+            "event names a deleted issue no task owns"
+        );
+        return Ok(());
+    };
+    dependencies::end_task_for_deleted_issue(ctx.store, id, ctx.repo, issue_number, message).await
 }
 
 // The merge check and the review step of the sync, for these tasks only
