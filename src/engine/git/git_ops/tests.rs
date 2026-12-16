@@ -249,6 +249,94 @@ async fn push_keeps_the_branch_when_an_older_commit_holds_the_oversized_file() {
     assert_eq!(git_sha(&a, "HEAD"), head);
 }
 
+/// An origin whose pre-receive hook fails with `connection reset by peer`, every time when
+/// `always` is set, else only on the first push
+#[cfg(unix)]
+fn reset_connection(bare: &Path, always: bool) {
+    let hook = bare.join("hooks/pre-receive");
+    let script = if always {
+        "#!/bin/sh\necho 'fatal: read: connection reset by peer' >&2\nexit 1\n"
+    } else {
+        "#!/bin/sh\n\
+if [ ! -f reset-once ]; then\n\
+  touch reset-once\n\
+  echo 'fatal: read: connection reset by peer' >&2\n\
+  exit 1\n\
+fi\n"
+    };
+    fs::write(&hook, script).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn push_retries_once_after_a_transient_network_error() {
+    let root = tempfile::tempdir().unwrap();
+    let (bare, a) = publish_feature(root.path());
+    reset_connection(&bare, false);
+    write_commit(&a, "next.txt", "next", "next");
+
+    assert!(push_branch(&a, "feature", "main").await.unwrap());
+    assert!(bare.join("reset-once").exists());
+    assert_eq!(git_sha(&bare, "refs/heads/feature"), git_sha(&a, "HEAD"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn push_fails_when_the_network_retry_fails_too() {
+    let root = tempfile::tempdir().unwrap();
+    let (bare, a) = publish_feature(root.path());
+    reset_connection(&bare, true);
+    write_commit(&a, "next.txt", "next", "next");
+
+    let err = push_branch(&a, "feature", "main").await.unwrap_err();
+    assert!(err.to_string().starts_with("push failed:"), "{err}");
+}
+
+/// An origin whose pre-receive hook refuses workflow files the way GitHub refuses a token
+/// without the `workflow` scope
+#[cfg(unix)]
+fn refuse_workflows(bare: &Path) {
+    let hook = bare.join("hooks/pre-receive");
+    fs::write(
+        &hook,
+        r#"#!/bin/sh
+while read old new ref; do
+  if git rev-list --objects "$new" --not --branches | grep -q ' \.github/workflows/'; then
+    echo 'refusing to allow an OAuth App to create or update workflow `.github/workflows/ci.yml` without `workflow` scope' >&2
+    exit 1
+  fi
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn push_strips_workflow_files_when_the_token_lacks_workflow_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let (bare, a) = publish_default(root.path(), "main");
+    refuse_workflows(&bare);
+    git_ok(&a, &["checkout", "-b", "feature"]);
+    fs::create_dir_all(a.join(".github/workflows")).unwrap();
+    fs::write(a.join(".github/workflows/ci.yml"), "on: push\n").unwrap();
+    fs::write(a.join("other.txt"), "other").unwrap();
+    git_ok(&a, &["add", "-A"]);
+    git_ok(&a, &["commit", "-m", "add ci"]);
+
+    assert!(push_branch(&a, "feature", "main").await.unwrap());
+    let files = process::Command::new("git")
+        .args(["ls-tree", "-r", "--name-only", "refs/heads/feature"])
+        .current_dir(&bare)
+        .output()
+        .unwrap();
+    let files = String::from_utf8_lossy(&files.stdout);
+    assert!(files.contains("other.txt"), "{files}");
+    assert!(!files.contains(".github/workflows/ci.yml"), "{files}");
+}
+
 #[test]
 fn is_transient_network_error_detects_github_remote_failure() {
     assert!(is_transient_network_error(

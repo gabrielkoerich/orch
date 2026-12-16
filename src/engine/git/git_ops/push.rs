@@ -261,30 +261,8 @@ pub async fn push_branch(dir: &Path, branch: &str, default_branch: &str) -> anyh
 
     tracing::info!(branch = branch_to_push, "pushing branch");
 
-    // First attempt: normal push (no force).
-    // lfs.locksverify=false skips the auxiliary LFS locks/verify roundtrip in
-    // the pre-push hook; agents never hold LFS locks, and a transient timeout
-    // on that endpoint must not fail the whole push.
-    // A 2-minute timeout prevents an indefinitely-stalled push from blocking
-    // post-processing and triggering a stuck-task re-dispatch race.
-    let output = time::timeout(
-        Duration::from_secs(120),
-        git()
-            .await
-            .args([
-                "-c",
-                "lfs.locksverify=false",
-                "push",
-                "-u",
-                "origin",
-                branch_to_push,
-            ])
-            .kill_on_drop(true)
-            .current_dir(dir)
-            .output(),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("git push timed out after 120s"))??;
+    // First attempt: normal push (no force)
+    let output = push_upstream(dir, branch_to_push, "").await?;
 
     if output.status.success() {
         tracing::info!(branch = branch_to_push, "push succeeded");
@@ -306,24 +284,7 @@ pub async fn push_branch(dir: &Path, branch: &str, default_branch: &str) -> anyh
             stderr = %stderr,
             "push failed with transient network error — retrying once"
         );
-        let retry_output = time::timeout(
-            Duration::from_secs(120),
-            git()
-                .await
-                .args([
-                    "-c",
-                    "lfs.locksverify=false",
-                    "push",
-                    "-u",
-                    "origin",
-                    branch_to_push,
-                ])
-                .kill_on_drop(true)
-                .current_dir(dir)
-                .output(),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("git push (network retry) timed out after 120s"))??;
+        let retry_output = push_upstream(dir, branch_to_push, " (network retry)").await?;
 
         if retry_output.status.success() {
             tracing::info!(branch = branch_to_push, "push succeeded on network retry");
@@ -353,24 +314,7 @@ pub async fn push_branch(dir: &Path, branch: &str, default_branch: &str) -> anyh
         match strip_workflow_files(dir, default_branch).await {
             Ok(true) => {
                 // Workflow files stripped, retry push
-                let retry_output = time::timeout(
-                    Duration::from_secs(120),
-                    git()
-                        .await
-                        .args([
-                            "-c",
-                            "lfs.locksverify=false",
-                            "push",
-                            "-u",
-                            "origin",
-                            branch_to_push,
-                        ])
-                        .kill_on_drop(true)
-                        .current_dir(dir)
-                        .output(),
-                )
-                .await
-                .map_err(|_| anyhow::anyhow!("git push (retry) timed out after 120s"))??;
+                let retry_output = push_upstream(dir, branch_to_push, " (retry)").await?;
 
                 if retry_output.status.success() {
                     tracing::info!(
@@ -506,6 +450,35 @@ pub async fn push_branch(dir: &Path, branch: &str, default_branch: &str) -> anyh
     anyhow::bail!("push failed: {stderr}")
 }
 
+/// `git push -u origin <branch>` with LFS lock checks off and a 120 s limit. `attempt` names the
+/// try in the timeout error, as in `git push (retry) timed out after 120s`
+async fn push_upstream(dir: &Path, branch: &str, attempt: &str) -> anyhow::Result<Output> {
+    // lfs.locksverify=false skips the auxiliary LFS locks/verify roundtrip in
+    // the pre-push hook; agents never hold LFS locks, and a transient timeout
+    // on that endpoint must not fail the whole push.
+    // A 2-minute timeout prevents an indefinitely-stalled push from blocking
+    // post-processing and triggering a stuck-task re-dispatch race.
+    let output = time::timeout(
+        Duration::from_secs(120),
+        git()
+            .await
+            .args([
+                "-c",
+                "lfs.locksverify=false",
+                "push",
+                "-u",
+                "origin",
+                branch,
+            ])
+            .kill_on_drop(true)
+            .current_dir(dir)
+            .output(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("git push{attempt} timed out after 120s"))??;
+    Ok(output)
+}
+
 /// Drop the files GitHub refused for size from the tip commit and push again. Only a tip that is
 /// the one unpushed commit touching those files is rewritten, an older blob would still be sent
 async fn push_without_oversized_tip(
@@ -524,24 +497,7 @@ async fn push_without_oversized_tip(
     }
 
     tracing::warn!(branch, files = ?paths, "dropped files over GitHub's size limit from the tip commit, pushing again");
-    let output = time::timeout(
-        Duration::from_secs(120),
-        git()
-            .await
-            .args([
-                "-c",
-                "lfs.locksverify=false",
-                "push",
-                "-u",
-                "origin",
-                branch,
-            ])
-            .kill_on_drop(true)
-            .current_dir(dir)
-            .output(),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("git push timed out after 120s"))??;
+    let output = push_upstream(dir, branch, "").await?;
     if output.status.success() {
         note_pushed_head(dir, branch).await;
         return Ok(true);
