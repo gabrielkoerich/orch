@@ -1,6 +1,6 @@
 //! Status check, ruleset, check run and workflow calls
 
-use super::{GITHUB_API, GhHttp, has_status};
+use super::{GITHUB_API, GhHttp, has_status, names_rate_limit};
 use crate::github::app;
 use crate::github::types;
 use crate::github::types::is_own_check;
@@ -592,6 +592,10 @@ pub(crate) fn classify_ruleset_create_error(err: &str) -> RulesetCreateKind {
         || lower.contains("(504")
         || lower.contains("(429")
     {
+        return RulesetCreateKind::Retryable;
+    }
+    // GitHub answers a primary or secondary rate limit with 403 too, and it clears on its own
+    if lower.contains("(403") && names_rate_limit(&lower) {
         return RulesetCreateKind::Retryable;
     }
     // "(401" / "(403" is the status token, a 422 body can contain those digits

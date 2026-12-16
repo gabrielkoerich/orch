@@ -443,9 +443,11 @@ fn maybe_record_body_rate_limit(cell: &Mutex<RateLimit>, status: StatusCode, bod
 
 /// True for a 403 whose body names a primary or secondary rate limit
 fn is_forbidden_rate_limit(status: StatusCode, body: &str) -> bool {
-    if status != StatusCode::FORBIDDEN {
-        return false;
-    }
+    status == StatusCode::FORBIDDEN && names_rate_limit(body)
+}
+
+/// True when a 403 body names a primary or secondary rate limit or abuse detection
+fn names_rate_limit(body: &str) -> bool {
     let lower = body.to_lowercase();
     lower.contains("rate limit")
         || lower.contains("abuse detection")
