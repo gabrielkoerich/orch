@@ -1119,31 +1119,16 @@ pub async fn send_message(
                 };
 
                 // Persist this chunk's assistant response (even intermediate ones)
-                let parsed = parse_response(&chunk_result.text);
-                let total_tokens = total_tokens_u64_to_i64_saturating(
-                    chunk_result.input_tokens,
-                    chunk_result.output_tokens,
-                );
-                let input_tokens = opt_token_u64_to_i64_saturating(chunk_result.input_tokens);
-                let output_tokens = opt_token_u64_to_i64_saturating(chunk_result.output_tokens);
-                let cost_usd = chunk_result.cost_usd;
-                store
-                    .insert_control_message(
-                        session_id,
-                        "assistant",
-                        channel,
-                        channel_thread,
-                        &parsed.clean_text,
-                        parsed.summary.as_deref(),
-                        Some(&model),
-                        Some(&agent),
-                        input_tokens,
-                        output_tokens,
-                        total_tokens,
-                        cost_usd,
-                    )
-                    .await?;
-                persist_memories(store, session_id, &parsed.memories).await?;
+                persist_assistant_reply(
+                    store,
+                    session_id,
+                    channel,
+                    channel_thread,
+                    &model,
+                    &agent,
+                    &chunk_result,
+                )
+                .await?;
 
                 last_result = Some(chunk_result);
             }
@@ -1161,31 +1146,16 @@ pub async fn send_message(
                 let chunk_result = invoke_agent(&agent, &model, &ctx.system, chunk).await?;
 
                 // Persist this chunk's assistant response
-                let parsed = parse_response(&chunk_result.text);
-                let total_tokens = total_tokens_u64_to_i64_saturating(
-                    chunk_result.input_tokens,
-                    chunk_result.output_tokens,
-                );
-                let input_tokens = opt_token_u64_to_i64_saturating(chunk_result.input_tokens);
-                let output_tokens = opt_token_u64_to_i64_saturating(chunk_result.output_tokens);
-                let cost_usd = chunk_result.cost_usd;
-                store
-                    .insert_control_message(
-                        session_id,
-                        "assistant",
-                        channel,
-                        channel_thread,
-                        &parsed.clean_text,
-                        parsed.summary.as_deref(),
-                        Some(&model),
-                        Some(&agent),
-                        input_tokens,
-                        output_tokens,
-                        total_tokens,
-                        cost_usd,
-                    )
-                    .await?;
-                persist_memories(store, session_id, &parsed.memories).await?;
+                let parsed = persist_assistant_reply(
+                    store,
+                    session_id,
+                    channel,
+                    channel_thread,
+                    &model,
+                    &agent,
+                    &chunk_result,
+                )
+                .await?;
 
                 last_text = parsed.clean_text;
             }
