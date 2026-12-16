@@ -397,6 +397,25 @@ async fn list_blocked_by_does_not_cache_an_unparseable_body() {
 }
 
 #[tokio::test]
+async fn list_blocked_by_on_a_deleted_issue_is_gone() {
+    let _reset = GlobalStateGuard;
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/issues/1/dependencies/blocked_by"))
+        .respond_with(
+            ResponseTemplate::new(410).set_body_string(r#"{"message":"This issue was deleted"}"#),
+        )
+        .mount(&server)
+        .await;
+
+    let (gh, _guard) = client_for(&server);
+    let result = gh.list_blocked_by("owner/repo", 1).await.unwrap();
+
+    assert_eq!(result, BlockedByFetch::Gone);
+}
+
+#[tokio::test]
 async fn list_blocked_by_abuse_detection_403_fails() {
     let _reset = GlobalStateGuard;
     let server = MockServer::start().await;

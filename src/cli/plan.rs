@@ -260,6 +260,9 @@ async fn load_blocked_by(
             BlockedByFetch::Unavailable => {
                 anyhow::bail!("blocked-by API unavailable for #{number}");
             }
+            BlockedByFetch::Gone => {
+                anyhow::bail!("issue #{number} was deleted");
+            }
             BlockedByFetch::Failed(err) | BlockedByFetch::Unreachable(err) => {
                 anyhow::bail!("blocked-by API failed for #{number}: {err}");
             }

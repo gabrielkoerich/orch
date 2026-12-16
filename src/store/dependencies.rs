@@ -3,7 +3,7 @@
 //! A dependency is done when its blocker snapshot says the blocking pull request
 //! was merged into the default branch, or the issue has no pull request and was
 //! closed as completed. A local `done` row is not enough.
-//! `not_planned` and `duplicate` are not done. `new`, `routed`, `waiting`,
+//! `not_planned`, `duplicate` and `deleted` are not done. `new`, `routed`, `waiting`,
 //! `blocked`, and `needs_review` move to `waiting` while a dependency is open.
 //! `in_progress` and `in_review` stay where they are.
 //! A `blocked-external` note in the issue body is an unmet blocker until a later
@@ -180,7 +180,7 @@ impl BlockerSnapshot {
 
     pub fn is_satisfied(&self) -> bool {
         let reason = self.state_reason.as_deref().unwrap_or("");
-        if reason == "not_planned" || reason == "duplicate" {
+        if matches!(reason, "not_planned" | "duplicate" | "deleted") {
             return false;
         }
         if self.has_pr {
@@ -205,6 +205,9 @@ impl BlockerSnapshot {
         }
         if reason == "not_planned" || reason == "duplicate" {
             return Some(format!("closed as {reason}"));
+        }
+        if reason == "deleted" {
+            return Some("deleted".to_string());
         }
         if self.pr_closed {
             return Some("closed, PR closed unmerged".to_string());
@@ -235,6 +238,7 @@ pub(crate) fn normalize_close_reason(state: &str, state_reason: Option<&str>) ->
     {
         "not_planned" => "not_planned",
         "duplicate" => "duplicate",
+        "deleted" => "deleted",
         "reopened" => "open",
         _ => "completed",
     }
@@ -261,7 +265,7 @@ pub fn blocker_is_satisfied(snapshot: Option<&BlockerSnapshot>) -> bool {
     snapshot.is_some_and(BlockerSnapshot::is_satisfied)
 }
 
-/// `not_planned` and a still-open `blocked` task each get one notice.
+/// `not_planned`, `deleted` and a still-open `blocked` task each get one notice.
 ///
 /// `duplicate` does not. No snapshot means no notice
 pub fn blocker_failure_kind(
@@ -269,8 +273,10 @@ pub fn blocker_failure_kind(
     snapshot: Option<&BlockerSnapshot>,
 ) -> Option<&'static str> {
     let snap = snapshot?;
-    if snap.state_reason.as_deref() == Some("not_planned") {
-        return Some("not_planned");
+    match snap.state_reason.as_deref() {
+        Some("not_planned") => return Some("not_planned"),
+        Some("deleted") => return Some("deleted"),
+        _ => {}
     }
     if task_status == Some("blocked") && !snap.is_satisfied() {
         return Some("blocked");

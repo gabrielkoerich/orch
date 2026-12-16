@@ -62,6 +62,8 @@ struct ScriptedBackend {
     blocked: Mutex<HashMap<i64, BlockedByFetch>>,
     comments: Mutex<Vec<(String, String)>>,
     close_state: Mutex<HashMap<i64, (String, Option<String>)>>,
+    /// Issue close-state reads that fail with this error text.
+    close_errors: Mutex<HashMap<i64, String>>,
     pulls: Mutex<HashMap<i64, Option<PullRequestCompletion>>>,
     review_comments: Mutex<HashMap<i64, Vec<ScriptedReviewComment>>>,
     reviewer: Mutex<Option<String>>,
@@ -77,6 +79,7 @@ impl ScriptedBackend {
             blocked: Mutex::new(blocked),
             comments: Mutex::new(Vec::new()),
             close_state: Mutex::new(HashMap::new()),
+            close_errors: Mutex::new(HashMap::new()),
             pulls: Mutex::new(HashMap::new()),
             review_comments: Mutex::new(HashMap::new()),
             reads: AtomicUsize::new(0),
@@ -161,6 +164,9 @@ impl MergeState for ScriptedBackend {
         issue_number: i64,
     ) -> anyhow::Result<Option<(String, Option<String>)>> {
         self.reads.fetch_add(1, Ordering::Relaxed);
+        if let Some(err) = self.close_errors.lock().unwrap().get(&issue_number) {
+            anyhow::bail!("{err}");
+        }
         Ok(self.close_state.lock().unwrap().get(&issue_number).cloned())
     }
 
@@ -292,6 +298,58 @@ async fn ingest_then_reconcile_after_sync_interval_reads_each_issue_once() {
         .await
         .unwrap();
     assert_eq!(backend.blocked_reads.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn a_deleted_issue_ends_its_task_and_is_not_read_again() {
+    let store = TaskStore::open_memory().await.unwrap();
+    let gone = insert(&store, "owner/repo", "1", "A", "").await;
+    let mut blocked = HashMap::new();
+    blocked.insert(1, BlockedByFetch::Gone);
+    let backend = ScriptedBackend::new(blocked);
+    reconcile_dependencies(&backend, &store, None)
+        .await
+        .unwrap();
+    assert_eq!(store.get(gone).await.unwrap().status, TaskStatus::Done);
+    reconcile_dependencies(&backend, &store, None)
+        .await
+        .unwrap();
+    assert_eq!(backend.blocked_reads.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_deleted_blocker_keeps_waiting_and_notifies_once() {
+    let store = TaskStore::open_memory().await.unwrap();
+    let b = insert(&store, "owner/repo", "2", "B", "").await;
+    let backend = ScriptedBackend::new(HashMap::new());
+    backend.close_errors.lock().unwrap().insert(
+        1,
+        "GitHub API GET https://api.github.com/repos/owner/repo/issues/1 failed (410 Gone): This issue was deleted".to_string(),
+    );
+    sync_issue_dependencies(&backend, &store, b, "owner/repo", Some(2), "Depends on #1")
+        .await
+        .unwrap();
+    refresh_blocker_snapshots(&backend, &store).await.unwrap();
+    let snap = store
+        .blocker_snapshot("owner/repo", 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snap.issue_state, "closed");
+    assert_eq!(snap.state_reason.as_deref(), Some("deleted"));
+    assert!(!snap.is_satisfied());
+    apply_claim_gates(&store).await.unwrap();
+    assert_eq!(store.get(b).await.unwrap().status, TaskStatus::Waiting);
+    let notices = emit_dependency_notices(&backend, &store, None)
+        .await
+        .unwrap();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].summary.contains("was deleted"), "{notices:?}");
+    let again = emit_dependency_notices(&backend, &store, None)
+        .await
+        .unwrap();
+    assert!(again.is_empty(), "{again:?}");
+    assert_eq!(backend.comments.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

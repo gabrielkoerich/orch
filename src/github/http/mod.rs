@@ -1397,6 +1397,16 @@ pub fn has_status(text: &str, status: u16) -> bool {
     text.contains(&format!("failed ({status}")) || text.contains(&format!("HTTP {status}"))
 }
 
+/// True for 410 Gone, GitHub's answer for an issue that was deleted
+pub fn is_gone(text: &str) -> bool {
+    has_status(text, 410)
+}
+
+/// True for 404 and 410. Neither issue comes back, so a retry reads the same answer
+pub fn is_gone_or_missing(text: &str) -> bool {
+    has_status(text, 404) || is_gone(text)
+}
+
 fn repository_query(aliases: &str) -> String {
     format!(
         r"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {aliases} }} }}"
