@@ -50,7 +50,7 @@ const TASK_RUN_COLS: &str = "id, task_id, attempt, run_type, agent, model, comma
 const TASK_ACTIVITY_COLS: &str =
     "id, task_id, timestamp, event_type, from_status, to_status, agent, model, details";
 
-/// Allowlist of columns that can be updated via `set_fields` and `batch_set_fields`.
+/// Allowlist of columns that can be updated via `set_fields`.
 const ALLOWED_FIELDS: &[&str] = &[
     "agent",
     "model",
@@ -105,7 +105,7 @@ const ALLOWED_FIELDS: &[&str] = &[
     "no_code_last_agent",
 ];
 
-/// Allowlist of fields that can be incremented via `increment` and `batch_increment`.
+/// Allowlist of fields that can be incremented via `increment`.
 const INCREMENTABLE_FIELDS: &[&str] = &[
     "attempts",
     "route_attempts",
