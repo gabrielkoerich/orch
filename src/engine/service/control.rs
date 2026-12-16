@@ -1083,7 +1083,7 @@ pub async fn send_message(
             // Persist ALL intermediate responses so local DB matches provider transcript.
             let mut active_uuid = session_uuid.clone();
             let mut is_first_chunk = !is_new;
-            let mut last_result: Option<InvokeResult> = None;
+            let mut last_text = String::new();
 
             for chunk in &chunks {
                 let (fresh_result, retried) = invoke_with_session_retry(
@@ -1119,7 +1119,7 @@ pub async fn send_message(
                 };
 
                 // Persist this chunk's assistant response (even intermediate ones)
-                persist_assistant_reply(
+                let parsed = persist_assistant_reply(
                     store,
                     session_id,
                     channel,
@@ -1130,12 +1130,10 @@ pub async fn send_message(
                 )
                 .await?;
 
-                last_result = Some(chunk_result);
+                last_text = parsed.clean_text;
             }
 
-            // Return final clean_text directly — all chunks already persisted inline
-            let final_parsed = parse_response(&last_result.expect("at least one chunk").text);
-            final_parsed.clean_text
+            last_text
         }
         DeliveryMode::ChunkedNonSession => {
             // Non-session agents (codex, opencode) — each chunk is independent invocation
