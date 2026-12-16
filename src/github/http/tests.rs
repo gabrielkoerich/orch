@@ -148,6 +148,28 @@ fn classify_ruleset_create_error_splits_retry_from_refuse() {
 }
 
 #[test]
+fn classify_ruleset_create_error_retries_a_rate_limit_403() {
+    assert_eq!(
+        classify_ruleset_create_error(
+            "GitHub API POST https://api.github.com/repos/o/r/rulesets failed (403 Forbidden): {\"documentation_url\":\"https://docs.github.com/free-pro-team@latest/rest/using-the-rest-api/rate-limits-for-the-rest-api#about-secondary-rate-limits\",\"message\":\"You have exceeded a secondary rate limit. Please wait a few minutes before you try again. If you reach out to GitHub Support for help, please include the request ID ABCD:1234:5678:9ABC:DEF0.\"}"
+        ),
+        RulesetCreateKind::Retryable
+    );
+    assert_eq!(
+        classify_ruleset_create_error(
+            "GitHub API POST /rulesets failed (403 Forbidden): {\"message\":\"API rate limit exceeded for installation ID 1.\"}"
+        ),
+        RulesetCreateKind::Retryable
+    );
+    assert_eq!(
+        classify_ruleset_create_error(
+            "GitHub API POST /rulesets failed (403 Forbidden): {\"message\":\"You have triggered an abuse detection mechanism.\"}"
+        ),
+        RulesetCreateKind::Retryable
+    );
+}
+
+#[test]
 fn parse_classic_required_status_checks_reads_checks_app_id() {
     let value = serde_json::json!({
         "required_status_checks": {
