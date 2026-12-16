@@ -1260,6 +1260,30 @@ async fn batch_reset_failure_counters_preserves_review_cycles_and_merge_conflict
     }
 }
 
+#[tokio::test]
+async fn set_fields_rejects_disallowed_column() {
+    let store = TaskStore::open_memory().await.unwrap();
+    let id = make_task(&store).await;
+    let err = store
+        .set_fields(id, &[("status", serde_json::json!("done"))])
+        .await;
+    assert!(err.is_err());
+}
+
+#[tokio::test]
+async fn reset_failure_counters_resets_needs_review_refires_and_keeps_merge_counters() {
+    let store = TaskStore::open_memory().await.unwrap();
+    let id = make_task(&store).await;
+    store.increment(id, "needs_review_refires").await.unwrap();
+    store.increment(id, "merge_conflict_retries").await.unwrap();
+
+    store.reset_failure_counters(id).await.unwrap();
+
+    let t = store.get(id).await.unwrap();
+    assert_eq!(t.needs_review_refires, 0);
+    assert_eq!(t.merge_conflict_retries, 1);
+}
+
 /// The CI auto-recovery quota lasts for the life of the task, only a full reset clears it (#4371)
 #[tokio::test]
 async fn ci_recovery_count_survives_failure_reset_and_clears_on_full_reset() {
