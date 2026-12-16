@@ -945,6 +945,43 @@ where
     Ok((result, Some(reason)))
 }
 
+/// Store the assistant's reply, then its memories, and return the parsed reply
+///
+/// The insert runs before `persist_memories` so that a failed DB write does not leave
+/// memory keys in the KV store with no conversation history entry behind them (#2942)
+async fn persist_assistant_reply(
+    store: &TaskStore,
+    session_id: &str,
+    channel: &str,
+    channel_thread: Option<&str>,
+    model: &str,
+    agent: &str,
+    reply: &InvokeResult,
+) -> Result<ParsedResponse> {
+    let parsed = parse_response(&reply.text);
+    let total_tokens = total_tokens_u64_to_i64_saturating(reply.input_tokens, reply.output_tokens);
+    let input_tokens = opt_token_u64_to_i64_saturating(reply.input_tokens);
+    let output_tokens = opt_token_u64_to_i64_saturating(reply.output_tokens);
+    store
+        .insert_control_message(
+            session_id,
+            "assistant",
+            channel,
+            channel_thread,
+            &parsed.clean_text,
+            parsed.summary.as_deref(),
+            Some(model),
+            Some(agent),
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            reply.cost_usd,
+        )
+        .await?;
+    persist_memories(store, session_id, &parsed.memories).await?;
+    Ok(parsed)
+}
+
 /// High-level entry point: process a user message and return the assistant response.
 ///
 /// Handles `/model` and `/agent` commands, assembles context, invokes the agent,
@@ -1185,37 +1222,16 @@ pub async fn send_message(
             )
             .await?;
 
-            // Parse response for summary and memory tags
-            let parsed = parse_response(&chunk_result.text);
-
-            // Store assistant message with token usage.
-            // Must happen before persist_memories so that if the DB write fails the
-            // KV store is not left with orphaned memory keys that have no corresponding
-            // conversation history entry.
-            let total_tokens = total_tokens_u64_to_i64_saturating(
-                chunk_result.input_tokens,
-                chunk_result.output_tokens,
-            );
-            let input_tokens = opt_token_u64_to_i64_saturating(chunk_result.input_tokens);
-            let output_tokens = opt_token_u64_to_i64_saturating(chunk_result.output_tokens);
-            let cost_usd = chunk_result.cost_usd;
-            store
-                .insert_control_message(
-                    session_id,
-                    "assistant",
-                    channel,
-                    channel_thread,
-                    &parsed.clean_text,
-                    parsed.summary.as_deref(),
-                    Some(&model),
-                    Some(&agent),
-                    input_tokens,
-                    output_tokens,
-                    total_tokens,
-                    cost_usd,
-                )
-                .await?;
-            persist_memories(store, session_id, &parsed.memories).await?;
+            let parsed = persist_assistant_reply(
+                store,
+                session_id,
+                channel,
+                channel_thread,
+                &model,
+                &agent,
+                &chunk_result,
+            )
+            .await?;
 
             parsed.clean_text
         }
@@ -1710,41 +1726,6 @@ mod tests {
             Some(0.25),
             "the reported cost is stored as is"
         );
-    }
-
-    // The steps each send_message delivery arm runs inline, until they share one helper
-    async fn persist_assistant_reply(
-        store: &TaskStore,
-        session_id: &str,
-        channel: &str,
-        channel_thread: Option<&str>,
-        model: &str,
-        agent: &str,
-        reply: &InvokeResult,
-    ) -> Result<ParsedResponse> {
-        let parsed = parse_response(&reply.text);
-        let total_tokens =
-            total_tokens_u64_to_i64_saturating(reply.input_tokens, reply.output_tokens);
-        let input_tokens = opt_token_u64_to_i64_saturating(reply.input_tokens);
-        let output_tokens = opt_token_u64_to_i64_saturating(reply.output_tokens);
-        store
-            .insert_control_message(
-                session_id,
-                "assistant",
-                channel,
-                channel_thread,
-                &parsed.clean_text,
-                parsed.summary.as_deref(),
-                Some(model),
-                Some(agent),
-                input_tokens,
-                output_tokens,
-                total_tokens,
-                reply.cost_usd,
-            )
-            .await?;
-        persist_memories(store, session_id, &parsed.memories).await?;
-        Ok(parsed)
     }
 
     #[tokio::test]
