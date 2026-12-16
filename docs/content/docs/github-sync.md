@@ -192,7 +192,7 @@ Owner comments can also start with a slash command on the **first line** (case-i
 | `/reroute [agent]` | Re-route the task (optionally forcing a specific agent) |
 | `/unblock` | Same as `orch task unblock`: a `blocked` or `needs_review` task gets its counters reset and goes to `status:new`, or stays `waiting` on an open dependency. A task in any other status is left alone |
 | `/block [reason]` | Mark the task blocked with an optional reason |
-| `/close` | Mark `status:done` and close the issue |
+| `/close` | Close the issue, then mark `status:done`. A failed close leaves the status as it was |
 | `/review` | Trigger / re-trigger the review agent on the linked PR |
 
 `/retry`, `/reroute`, `/unblock`, `/block` and `/review` refuse a `done` task.

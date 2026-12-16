@@ -245,7 +245,7 @@ Both Telegram and Discord support the same command set. Commands sent in a proje
 | `/stream <task_id>` | Attach this topic/channel to a running task's live output stream |
 | `/retry` | Re-dispatch the thread's task. Refused for a done task |
 | `/reroute [agent]` | Route the thread's task again, to `agent` when given. Refused for a done task |
-| `/close` | Mark the thread's task as done |
+| `/close` | Mark the thread's task as done, and close its issue when it has one |
 | `/block [reason]` | Block the thread's task. Refused for a done task |
 | `/unblock` | Unblock the thread's task, same as `orch task unblock`. Only a `blocked` or `needs_review` task moves. Refused for a done task |
 | `/review` | Start a review cycle for the thread's task. Refused for a done task |

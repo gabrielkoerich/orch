@@ -318,11 +318,20 @@ pub async fn execute_command(
         }
 
         OwnerCommand::Close => {
+            // An internal task has no issue, and done is terminal, so the issue closes
+            // first: a failed close leaves the task as it was and `/close` can run again
+            let is_issue = task_id.0.parse::<u64>().is_ok();
+            if is_issue {
+                gh.close_issue(repo, &task_id.0).await?;
+            }
             task_manager
                 .update_task_status(task_id, Status::Done)
                 .await?;
-            gh.close_issue(repo, &task_id.0).await?;
-            Ok("`/close` — marked `status:done` and closed issue".to_string())
+            if is_issue {
+                Ok("`/close` — marked `status:done` and closed issue".to_string())
+            } else {
+                Ok("`/close` — marked `status:done`".to_string())
+            }
         }
 
         OwnerCommand::Block(reason) => {
@@ -1421,5 +1430,91 @@ mod tests {
         let task = store.get(store_id).await.unwrap();
         assert_eq!(task.status, TaskStatus::Blocked);
         assert!(task.block_reason.is_none());
+    }
+
+    /// Records `close_issue` calls and fails them when `fail_close` is set.
+    struct RecordingGh {
+        fail_close: bool,
+        closed: Mutex<Vec<String>>,
+    }
+
+    impl RecordingGh {
+        fn new(fail_close: bool) -> Self {
+            Self {
+                fail_close,
+                closed: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CommandGh for RecordingGh {
+        async fn get_issue(&self, _repo: &str, _number: &str) -> anyhow::Result<GitHubIssue> {
+            anyhow::bail!("get_issue is not used by execute_command")
+        }
+
+        async fn is_collaborator(&self, _repo: &str, _username: &str) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+
+        async fn close_issue(&self, _repo: &str, number: &str) -> anyhow::Result<()> {
+            if self.fail_close {
+                anyhow::bail!("simulated close_issue failure");
+            }
+            self.closed.lock().unwrap().push(number.to_string());
+            Ok(())
+        }
+    }
+
+    async fn run_close(
+        id: &str,
+        gh: &RecordingGh,
+    ) -> (anyhow::Result<String>, Arc<TaskStore>, i64) {
+        let (_mock, backend, store, store_id, task_manager, _gh, task_id) =
+            command_fixture(id, vec![]).await;
+        let result = execute_command(
+            &backend,
+            gh,
+            "owner/repo",
+            &task_id,
+            &OwnerCommand::Close,
+            &Some(Arc::clone(&store) as Arc<dyn CommandStoreOps>),
+            &task_manager,
+        )
+        .await;
+        (result, store, store_id)
+    }
+
+    #[tokio::test]
+    async fn close_on_internal_task_marks_done_without_closing_an_issue() {
+        let gh = RecordingGh::new(false);
+        let (result, store, store_id) = run_close("internal:1", &gh).await;
+
+        assert_eq!(result.unwrap(), "`/close` — marked `status:done`");
+        assert_eq!(store.get(store_id).await.unwrap().status, TaskStatus::Done);
+        assert!(gh.closed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn close_on_github_task_closes_the_issue_and_marks_done() {
+        let gh = RecordingGh::new(false);
+        let (result, store, store_id) = run_close("81", &gh).await;
+
+        assert_eq!(
+            result.unwrap(),
+            "`/close` — marked `status:done` and closed issue"
+        );
+        assert_eq!(store.get(store_id).await.unwrap().status, TaskStatus::Done);
+        assert_eq!(gh.closed.lock().unwrap().as_slice(), ["81"]);
+    }
+
+    #[tokio::test]
+    async fn failed_issue_close_leaves_the_task_status_unchanged() {
+        let gh = RecordingGh::new(true);
+        let (result, store, store_id) = run_close("82", &gh).await;
+
+        let err = result.expect_err("a failed close must fail the command");
+        assert!(err.to_string().contains("close_issue"), "got: {err}");
+        assert_eq!(store.get(store_id).await.unwrap().status, TaskStatus::New);
     }
 }
