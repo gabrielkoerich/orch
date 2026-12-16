@@ -562,33 +562,6 @@ impl TaskStore {
             .collect()
     }
 
-    /// Get slow tasks (top 10 longest running) from the last 7 days.
-    /// Test-only wrapper.
-    #[cfg(test)]
-    pub async fn get_slow_tasks_7d(&self) -> anyhow::Result<Vec<SlowTaskInfo>> {
-        let rows = sqlx::query(
-            "SELECT task_id, agent, complexity, duration_seconds
-         FROM task_metrics
-         WHERE datetime(completed_at) >= datetime('now', '-7 days') AND outcome = 'success'
-         ORDER BY duration_seconds DESC
-         LIMIT 10",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        rows.iter()
-            .map(|row| {
-                Ok(SlowTaskInfo {
-                    task_id: row.try_get("task_id")?,
-                    agent: row.try_get("agent")?,
-                    // complexity is a nullable column — NULL is a valid value
-                    complexity: row.try_get("complexity")?,
-                    duration_seconds: row.try_get("duration_seconds")?,
-                })
-            })
-            .collect()
-    }
-
     /// Get error type distribution for a configurable time window.
     pub async fn get_error_distribution(&self, hours: u32) -> anyhow::Result<Vec<ErrorStat>> {
         let interval = format!("-{hours} hours");
@@ -739,34 +712,6 @@ impl TaskStore {
          LIMIT 10",
         )
         .bind(&interval)
-        .fetch_all(&self.pool)
-        .await?;
-
-        rows.iter()
-            .map(|row| {
-                Ok(HighReviewCycleTask {
-                    // external_id and agent are nullable columns — NULL is a valid value
-                    external_id: row.try_get("external_id")?,
-                    agent: row.try_get("agent")?,
-                    review_cycles: row.try_get("review_cycles")?,
-                    title: row.try_get("title")?,
-                })
-            })
-            .collect()
-    }
-
-    /// Get tasks with high review cycle counts (persistent review loops) from the last 7 days.
-    /// Test-only wrapper.
-    #[cfg(test)]
-    pub async fn get_high_review_cycle_tasks_7d(&self) -> anyhow::Result<Vec<HighReviewCycleTask>> {
-        let rows = sqlx::query(
-            "SELECT external_id, agent, review_cycles, title
-         FROM tasks
-         WHERE review_cycles >= 2
-           AND datetime(updated_at) >= datetime('now', '-7 days')
-         ORDER BY review_cycles DESC
-         LIMIT 10",
-        )
         .fetch_all(&self.pool)
         .await?;
 
