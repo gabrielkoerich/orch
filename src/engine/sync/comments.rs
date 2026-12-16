@@ -15,6 +15,9 @@ use futures::future;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::LazyLock;
+use std::sync::Mutex as StdMutex;
+use std::sync::PoisonError;
 use tokio::sync::OnceCell;
 
 pub(super) async fn fetch_comments_since(
@@ -74,6 +77,87 @@ async fn resolve_mention_parent_id(
     } else {
         store.resolve_id_by_external(repo, issue_num).await
     }
+}
+
+/// The parent task of a slash command's target, read before the command runs.
+/// Whether the target is a PR is known only once the command validates it
+struct CommandParents {
+    by_issue: Option<i64>,
+    by_pr: Option<i64>,
+}
+
+impl CommandParents {
+    async fn resolve(store: &TaskStore, repo: &str, issue_num: &str) -> anyhow::Result<Self> {
+        Ok(Self {
+            by_issue: resolve_mention_parent_id(store, repo, issue_num, false).await?,
+            by_pr: resolve_mention_parent_id(store, repo, issue_num, true).await?,
+        })
+    }
+
+    fn get(&self, is_pr: bool) -> Option<i64> {
+        if is_pr { self.by_pr } else { self.by_issue }
+    }
+}
+
+/// A sentinel task for a command that already ran, kept until its write succeeds
+#[derive(Clone)]
+struct UnrecordedCommand {
+    title: String,
+    body: String,
+    parent_id: Option<i64>,
+}
+
+/**
+ * Commands that ran but whose sentinel task failed to write, keyed by repo and comment id.
+ * The dedup set reads sentinel tasks only, so without this a later pass runs the command again
+ **/
+static UNRECORDED_COMMANDS: LazyLock<StdMutex<HashMap<(String, String), UnrecordedCommand>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+fn remember_unrecorded_command(repo: &str, comment_id: &str, record: UnrecordedCommand) {
+    UNRECORDED_COMMANDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert((repo.to_string(), comment_id.to_string()), record);
+}
+
+/// Write the sentinel tasks of commands that ran earlier, and return every such comment id
+/// so the pass skips them whether or not the write worked this time
+async fn retry_unrecorded_commands(store: &TaskStore, repo: &str) -> Vec<String> {
+    let pending: Vec<(String, UnrecordedCommand)> = UNRECORDED_COMMANDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|((r, _), _)| r == repo)
+        .map(|((_, id), record)| (id.clone(), record.clone()))
+        .collect();
+    let mut ids = Vec::with_capacity(pending.len());
+    for (id, record) in pending {
+        match store
+            .create_internal(
+                repo,
+                &record.title,
+                &record.body,
+                "mention",
+                &id,
+                record.parent_id,
+            )
+            .await
+        {
+            Ok(task_id) => {
+                tracing::info!(task_id, mention_id = %id, "recorded mention task for an executed command");
+                UNRECORDED_COMMANDS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&(repo.to_string(), id.clone()));
+            }
+            Err(e) => {
+                tracing::warn!(mention_id = %id, err = %e, "mention task for an executed command still not written");
+            }
+        }
+        ids.push(id);
+    }
+    ids
 }
 
 /// Create a sentinel mention task in the store and advance the cursor.
@@ -196,10 +280,12 @@ pub(crate) fn classify_comment(
 ///
 /// Returns:
 /// - `Ok(true)` — command processed and cursor may continue advancing
-/// - `Ok(false)` — mention task insert failed, or validation hit a transient
-///   GitHub error; caller must stop cursor advancement so the next tick retries
-/// - `Err(_)` — DB lookup failed for parent_id; caller must NOT advance cursor
-///   so this mention is retried on the next sync
+/// - `Ok(false)` — validation hit a transient GitHub error, or the mention task
+///   insert failed for a command that did not run; caller must stop cursor
+///   advancement so the next tick retries. An executed command whose insert
+///   fails returns `Ok(true)`: later passes skip it and retry only the insert
+/// - `Err(_)` — DB lookup failed for parent_id before the command ran; caller
+///   must NOT advance cursor so this mention is retried on the next sync
 #[expect(
     clippy::too_many_arguments,
     reason = "the sync tick hands over its shared state piece by piece"
@@ -221,6 +307,22 @@ pub(super) async fn handle_slash_command(
     else {
         tracing::warn!(comment_id = %mention.id, "slash command without valid issue number");
         return Ok(true);
+    };
+
+    // Read the parent before the command runs, so a failed read defers with no side effect
+    let parents = match store {
+        Some(s) => match CommandParents::resolve(s, repo, &issue_num).await {
+            Ok(parents) => Some(parents),
+            Err(e) => {
+                tracing::warn!(
+                    comment_id = %mention.id,
+                    err = %e,
+                    "deferring slash command due to parent lookup failure"
+                );
+                return Err(e);
+            }
+        },
+        None => None,
     };
 
     let store_opt: Option<Arc<dyn CommandStoreOps>> =
@@ -254,20 +356,8 @@ pub(super) async fn handle_slash_command(
         }
     };
 
-    // Record a sentinel task for the mention (with correct parent_id).
-    // On DB lookup failure, defer so the mention can be retried on next sync.
-    if let Some(s) = store {
-        let parent_id = match resolve_mention_parent_id(s, repo, &issue_num, is_pr).await {
-            Ok(parent_id) => parent_id,
-            Err(e) => {
-                tracing::warn!(
-                    comment_id = %mention.id,
-                    err = %e,
-                    "deferring mention task due to parent lookup failure"
-                );
-                return Err(e);
-            }
-        };
+    if let (Some(s), Some(parents)) = (store, parents) {
+        let parent_id = parents.get(is_pr);
 
         let (title, body) = match &outcome {
             CommandOutcome::NotOpen { .. } => (
@@ -308,7 +398,26 @@ pub(super) async fn handle_slash_command(
 
         let created = record_mention_task(s, repo, mention, &title, &body, parent_id, cursor).await;
         if !created {
-            return Ok(false);
+            if !matches!(outcome, CommandOutcome::Executed { .. }) {
+                // Nothing ran, so the next pass can safely try the comment again
+                return Ok(false);
+            }
+            // The command ran and its comment is on GitHub, running it again repeats the effect
+            tracing::warn!(
+                comment_id = %mention.id,
+                command = %command,
+                "slash command ran but its mention task was not written, retrying the write on later passes"
+            );
+            remember_unrecorded_command(
+                repo,
+                &mention.id,
+                UnrecordedCommand {
+                    title,
+                    body,
+                    parent_id,
+                },
+            );
+            cursor.advance(&mention.created_at);
         }
     }
     Ok(true)
@@ -357,8 +466,9 @@ pub(super) async fn scan_comments(
 
     // Dedup set: mention tasks already created (by source_id).
     let existing_mentions: HashSet<String> = if let Some(s) = store {
+        let unrecorded = retry_unrecorded_commands(s, repo).await;
         match s.list_source_ids_by_source(repo, "mention", 30).await {
-            Ok(ids) => ids.into_iter().collect(),
+            Ok(ids) => ids.into_iter().chain(unrecorded).collect(),
             Err(e) => {
                 tracing::warn!(err = %e, "failed to load mention source IDs — skipping to prevent duplicates");
                 return Ok(());

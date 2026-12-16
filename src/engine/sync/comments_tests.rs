@@ -785,3 +785,115 @@ async fn two_repos_keep_independent_mention_cursors() {
         "the pre-split global key stays put"
     );
 }
+
+/// A command that ran must not run again when its mention task fails to write.
+/// Later passes skip the comment and retry only the write
+#[serial(cooldown_state)]
+#[tokio::test]
+async fn executed_command_does_not_run_again_when_its_mention_task_fails_to_write() {
+    cooldown::reset_global_state().await;
+    let backend: Arc<AckTrackingBackend> = AckTrackingBackend::new(false);
+    let store: Arc<TaskStore> = Arc::new(TaskStore::open_memory().await.unwrap());
+    let repo = "owner/unrecorded";
+    let initial_ts = "2026-01-01T00:00:00Z";
+    store
+        .kv_set(&mentions_cursor_key(repo), initial_ts)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_mention_insert BEFORE INSERT ON tasks WHEN NEW.source = 'mention' \
+         BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    let mention = Mention {
+        id: "mention-unrecorded".into(),
+        body: "@bot /unblock".into(),
+        author: "alice".into(),
+        created_at: "2026-01-02T00:00:00Z".into(),
+        issue_url: Some(format!("https://api.github.com/repos/{repo}/issues/42")),
+    };
+
+    let backend_trait: Arc<dyn ExternalBackend> = Arc::<AckTrackingBackend>::clone(&backend);
+    let task_manager = Arc::new(TaskManager::new(Arc::clone(&backend_trait)));
+    let gh = FlakyGh {
+        get_issue_calls: AtomicUsize::new(1),
+    };
+    let mut cursor = MentionCursor::default();
+
+    let advanced_safely = handle_slash_command(
+        &backend_trait,
+        Some(&store),
+        repo,
+        &task_manager,
+        &gh,
+        &mention,
+        &OwnerCommand::Unblock,
+        &mut cursor,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        advanced_safely,
+        "an executed command must not hold the cursor when its record fails"
+    );
+    assert_eq!(
+        cursor.into_last_safe_ts().as_deref(),
+        Some("2026-01-02T00:00:00Z")
+    );
+    assert_eq!(backend.posted.lock().await.len(), 1, "the command ran once");
+    assert!(store.list_all(repo).await.unwrap().is_empty());
+
+    // Second pass with the write still failing: the comment is skipped, not run again.
+    scan_comments(
+        &backend_trait,
+        Some(&store),
+        repo,
+        &task_manager,
+        Some(slice::from_ref(&mention)),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        backend.ack_calls.lock().await.is_empty(),
+        "the second pass must not handle the comment again"
+    );
+    assert_eq!(
+        backend.posted.lock().await.len(),
+        1,
+        "no second confirmation is posted"
+    );
+    assert_eq!(
+        store
+            .kv_get(&mentions_cursor_key(repo))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("2026-01-02T00:00:00Z"),
+        "the cursor moves past the executed command"
+    );
+
+    // Once the store accepts writes, a later pass records the sentinel without running the command.
+    sqlx::query("DROP TRIGGER fail_mention_insert")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    scan_comments(
+        &backend_trait,
+        Some(&store),
+        repo,
+        &task_manager,
+        Some(slice::from_ref(&mention)),
+    )
+    .await
+    .unwrap();
+
+    let tasks = store.list_all(repo).await.unwrap();
+    assert_eq!(tasks.len(), 1, "the sentinel is written on a later pass");
+    assert!(backend.ack_calls.lock().await.is_empty());
+    assert_eq!(backend.posted.lock().await.len(), 1);
+}
