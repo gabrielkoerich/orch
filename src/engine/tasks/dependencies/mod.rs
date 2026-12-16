@@ -9,9 +9,10 @@ use crate::backends::{BlockedByFetch, ExternalBackend, ExternalId, PullRequestCo
 use crate::channels::notification::TaskNotification;
 use crate::channels::transport::Transport;
 use crate::engine;
+use crate::github::http::is_gone;
 use crate::plan::{HUMAN_LABEL, NO_AGENT_LABEL};
 use crate::store::{
-    BlockerSnapshot, DepSource, NewDependency, ObservedPullRequest, TaskStore,
+    BlockerSnapshot, DepSource, NewDependency, ObservedPullRequest, TaskStatus, TaskStore,
     blocker_failure_kind, blocker_is_satisfied, dep_label,
 };
 use std::collections::hash_map::DefaultHasher;
@@ -253,6 +254,21 @@ pub async fn sync_issue_dependencies(
     let native = match fetch {
         BlockedByFetch::Native(list) => list,
         BlockedByFetch::Unavailable => Vec::new(),
+        BlockedByFetch::Gone => {
+            // A deleted issue is in neither the open nor the closed list, so nothing else ends it.
+            // Cleanup of done tasks keeps unmerged branches through `delete_branches`
+            tracing::info!(
+                task_id,
+                repo,
+                issue_number,
+                "issue was deleted, marking the task done"
+            );
+            store.update_status(task_id, TaskStatus::Done).await?;
+            return Ok(SyncOutcome {
+                cache: true,
+                unreachable: false,
+            });
+        }
         BlockedByFetch::Failed(message) => {
             tracing::warn!(
                 task_id,
@@ -519,10 +535,11 @@ async fn refresh_one_blocker(
     // answer that cannot change, and once the hourly quota dropped under the reserve the
     // throttle refused the issue ingest with it. A reopen still lands here through
     // `note_blocker_issue_state`, which `sync_issue_dependencies` calls with live state
+    // A deleted issue cannot come back either
     if store
         .blocker_snapshot(repo, number)
         .await?
-        .is_some_and(|snap| snap.is_satisfied())
+        .is_some_and(|snap| snap.is_satisfied() || snap.state_reason.as_deref() == Some("deleted"))
     {
         return Ok(());
     }
@@ -539,6 +556,9 @@ async fn refresh_one_blocker(
     store.kv_set(&key, &now.to_string()).await?;
     let close = match backend.issue_close_state(repo, number).await {
         Ok(state) => state,
+        Err(err) if is_gone(&err.to_string()) => {
+            Some(("closed".to_string(), Some("deleted".to_string())))
+        }
         Err(err) => {
             tracing::warn!(repo, number, err = %err, "issue close state read failed");
             None
@@ -806,6 +826,9 @@ async fn failure_notices(store: &TaskStore) -> anyhow::Result<Vec<DepNotice>> {
             let text = format!(
                 "Blocked by {label}, which was closed as not planned. This task stays waiting."
             );
+            (format!("{text}{}", engine::orch_footer()), text)
+        } else if kind == "deleted" {
+            let text = format!("Blocked by {label}, which was deleted. This task stays waiting.");
             (format!("{text}{}", engine::orch_footer()), text)
         } else {
             let text = format!(

@@ -14,7 +14,7 @@ use crate::backends::BlockedByFetch;
 use crate::backends::PullRequestCompletion;
 use crate::config;
 use crate::github::app;
-use crate::github::http::{GhHttp, has_status, status_label_color};
+use crate::github::http::{GhHttp, is_gone, is_gone_or_missing, status_label_color};
 use crate::github::projects::ProjectSync;
 use crate::github::projects::label_status::LabelSyncConfig;
 use crate::github::types::GitHubComment;
@@ -606,6 +606,9 @@ impl MergeState for GitHubBackend {
         }
         match self.gh.get_issue(repo, &issue_number.to_string()).await {
             Ok(issue) => Ok(Some((issue.state, issue.state_reason))),
+            Err(err) if is_gone(&err.to_string()) => {
+                Ok(Some(("closed".to_string(), Some("deleted".to_string()))))
+            }
             Err(err) if is_missing_issue(&err) => Ok(None),
             Err(err) => Err(err),
         }
@@ -801,7 +804,7 @@ impl Tracker for GitHubBackend {
 
 fn is_missing_issue(err: &anyhow::Error) -> bool {
     let text = err.to_string();
-    has_status(&text, 404) || text.contains("not found")
+    is_gone_or_missing(&text) || text.contains("not found")
 }
 
 /// Latest substantive review wins. Comments and dismissed reviews are ignored.

@@ -23,7 +23,7 @@ use crate::engine::chore;
 use crate::engine::tasks::jobs::cron as crate_cron;
 use crate::engine::tasks::unblock;
 use crate::engine::tasks::unblock::Unblocked;
-use crate::github::http::has_status;
+use crate::github::http::is_gone_or_missing;
 use crate::store::TaskStore;
 use crate::store::{JobState, TaskStatus};
 use crate::sys::cmd as cmd_mod;
@@ -459,14 +459,15 @@ fn rewrite_frontmatter_enabled(content: &str, value: &str) -> String {
     format!("---\n{new_fm}{after_close}")
 }
 
-/// Returns `true` if the error indicates a "not found" (404) response.
+/// Returns `true` if the error is a 404 or a 410 (deleted issue) response.
 ///
 /// Used to distinguish permanent task deletion from transient API errors.
-/// A 404 should clear `active_task_id`; other errors (rate limit, 5xx,
+/// Either should clear `active_task_id`; other errors (rate limit, 5xx,
 /// network timeout) should be retried next tick without losing the reference.
 fn is_not_found_error(e: &anyhow::Error) -> bool {
     // The status is matched apart from the URL, which holds the issue number
-    e.chain().any(|cause| has_status(&cause.to_string(), 404))
+    e.chain()
+        .any(|cause| is_gone_or_missing(&cause.to_string()))
 }
 
 /// Check all jobs and execute due ones.
@@ -2730,5 +2731,17 @@ jobs:
             "GitHub API GET https://api.github.com/repos/o/r/issues/1404 failed (404 Not Found): Not Found"
         );
         assert!(is_not_found_error(&missing));
+    }
+
+    #[test]
+    fn not_found_error_is_true_for_a_deleted_issue() {
+        let deleted = anyhow::anyhow!(
+            "GitHub API GET https://api.github.com/repos/o/r/issues/7 failed (410 Gone): This issue was deleted"
+        );
+        assert!(is_not_found_error(&deleted));
+        let in_number = anyhow::anyhow!(
+            "GitHub API GET https://api.github.com/repos/o/r/issues/1410 failed (502 Bad Gateway): boom"
+        );
+        assert!(!is_not_found_error(&in_number));
     }
 }

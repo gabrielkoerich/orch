@@ -138,6 +138,9 @@ impl GhHttp {
                     cached_etag = None;
                     continue;
                 }
+                if status == StatusCode::GONE {
+                    return Ok(BlockedByFetch::Gone);
+                }
                 if status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN {
                     let body = resp.text().await.unwrap_or_default();
                     if is_forbidden_rate_limit(status, &body) {

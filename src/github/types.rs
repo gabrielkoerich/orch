@@ -226,11 +226,13 @@ pub struct BlockedByIssue {
 /// `Native` is the GitHub blocked-by list, including when it is empty.
 /// `Unavailable` means the API is missing or forbidden, so the native list is empty.
 /// `Failed` means the read did not succeed, so stored rows stay as they are.
-/// `Unreachable` is a `Failed` caused by a transport error, so every other read in the pass would fail too
+/// `Unreachable` is a `Failed` caused by a transport error, so every other read in the pass would fail too.
+/// `Gone` means GitHub answered 410, so the issue was deleted
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockedByFetch {
     Native(Vec<BlockedByIssue>),
     Unavailable,
+    Gone,
     Failed(String),
     Unreachable(String),
 }
