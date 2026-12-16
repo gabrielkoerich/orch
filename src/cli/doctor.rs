@@ -182,6 +182,10 @@ async fn run_checks(
     let here = here.as_ref();
     let mut all_findings: Vec<Finding> = Vec::new();
 
+    // The worktrees dir holds every project's worktrees, so ownership is checked once against every task
+    let owners = store.list_all_global().await?;
+    let (mut done_worktrees, orphans) = check_orphaned_worktrees(&owners, repos).await;
+
     for repo in repos {
         let backend: Arc<dyn ExternalBackend> = Arc::new(GitHubBackend::new(repo.clone())?);
         let mut findings: Vec<Finding> = Vec::new();
@@ -283,9 +287,6 @@ async fn run_checks(
             for task in &in_progress_tasks {
                 check_stale_in_progress(task, repo, store, here, tmux, &mut findings).await;
             }
-
-            // 7. Orphaned worktrees (needs all tasks to match worktree paths to owners)
-            check_orphaned_worktrees(&all_tasks, &mut findings).await;
 
             // 9. Dead review sessions
             for task in &in_review_tasks {
@@ -420,11 +421,10 @@ async fn run_checks(
                     });
                 }
             }
-
-            // A done task still owns its worktree, so include every task here
-            let owners = store.list_all(repo).await?;
-            check_orphaned_worktrees(&owners, &mut findings).await;
         }
+
+        // 7. Done tasks whose worktree was never cleaned
+        findings.extend(done_worktrees.remove(repo).unwrap_or_default());
 
         if repos.len() > 1 && !findings.is_empty() {
             println!("\n=== {repo} ===");
@@ -451,6 +451,23 @@ async fn run_checks(
 
         all_findings.extend(findings);
     }
+
+    // 7. Orphaned worktrees, fixed after every repo is checked
+    if let Some(first) = repos.first()
+        && (fix || dry_run)
+        && !orphans.is_empty()
+    {
+        if repos.len() > 1 {
+            println!("\n=== orphaned worktrees ===");
+        }
+        for f in &orphans {
+            println!("[{}] #{}: {}", f.severity.symbol(), f.task_id, f.message);
+        }
+        println!("\nFound {} orphaned worktree(s)", orphans.len());
+        let backend: Arc<dyn ExternalBackend> = Arc::new(GitHubBackend::new(first.clone())?);
+        apply_fixes(&orphans, store, here, first, &backend, gh, dry_run).await?;
+    }
+    all_findings.extend(orphans);
 
     if all_findings.is_empty() {
         println!("No issues found. All task state is consistent.");
@@ -820,29 +837,40 @@ async fn check_stale_in_progress(
     }
 }
 
-/// Check 7: Orphaned worktrees.
-async fn check_orphaned_worktrees(all_tasks: &[Task], findings: &mut Vec<Finding>) {
+/// Findings of check 7: done worktrees by the repo that owns them, and orphaned worktrees
+type WorktreeFindings = (HashMap<String, Vec<Finding>>, Vec<Finding>);
+
+/// Check 7: orphaned worktrees and done tasks whose worktree was never cleaned.
+///
+/// `owners` must hold every task of every repo, done ones included: the worktrees dir is shared
+/// by all projects, and a worktree that a task of another repo owns is not an orphan (#4392).
+/// Done worktrees are reported only for `repos`
+async fn check_orphaned_worktrees(owners: &[Task], repos: &[String]) -> WorktreeFindings {
     let Ok(worktrees_dir) = home::worktrees_dir() else {
-        return;
+        return (HashMap::new(), Vec::new());
     };
-    check_orphaned_worktrees_in(&worktrees_dir, all_tasks, findings).await;
+    check_orphaned_worktrees_in(&worktrees_dir, owners, repos).await
 }
 
 async fn check_orphaned_worktrees_in(
     worktrees_dir: &Path,
     all_tasks: &[Task],
-    findings: &mut Vec<Finding>,
-) {
+    repos: &[String],
+) -> WorktreeFindings {
+    let mut done: HashMap<String, Vec<Finding>> = HashMap::new();
+    let mut orphans: Vec<Finding> = Vec::new();
     let Ok(project_dirs) = fs::read_dir(worktrees_dir) else {
-        return;
+        return (done, orphans);
     };
 
-    // Build a HashMap for O(1) worktree-path → task lookups instead of O(T) linear scan.
-    let task_by_worktree: HashMap<&str, &Task> = all_tasks
-        .iter()
-        .filter(|t| !t.worktree.is_empty())
-        .map(|t| (t.worktree.as_str(), t))
-        .collect();
+    // A path reused by a later task belongs to the task that is not done
+    let mut task_by_worktree: HashMap<&str, &Task> = HashMap::new();
+    for t in all_tasks.iter().filter(|t| !t.worktree.is_empty()) {
+        let slot = task_by_worktree.entry(t.worktree.as_str()).or_insert(t);
+        if slot.status == TaskStatus::Done && t.status != TaskStatus::Done {
+            *slot = t;
+        }
+    }
 
     for project_entry in project_dirs {
         let project_entry = match project_entry {
@@ -875,7 +903,11 @@ async fn check_orphaned_worktrees_in(
 
             match owning_task {
                 Some(task) => {
-                    if task.status == TaskStatus::Done && !task.worktree_cleaned {
+                    if task.status == TaskStatus::Done
+                        && !task.worktree_cleaned
+                        && repos.contains(&task.repo)
+                    {
+                        let findings = done.entry(task.repo.clone()).or_default();
                         // Check if worktree has uncommitted/unpushed work
                         let has_work = worktree_has_work(Path::new(&wt_path), &task.branch).await;
                         if has_work {
@@ -897,7 +929,7 @@ async fn check_orphaned_worktrees_in(
                     }
                 }
                 None => {
-                    findings.push(Finding {
+                    orphans.push(Finding {
                         severity: Severity::Warning,
                         task_id: "?".to_string(),
                         message: format!("orphaned worktree (no task owns it): {wt_path}"),
@@ -909,6 +941,7 @@ async fn check_orphaned_worktrees_in(
             }
         }
     }
+    (done, orphans)
 }
 
 /// Check 8: PR merged but task not done (uses pre-fetched pr_states cache).
@@ -1461,24 +1494,73 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let wt = base.path().join("proj").join("branch-1");
         fs::create_dir_all(&wt).unwrap();
+        let repos = vec!["owner/repo".to_string()];
 
         let mut done = task(1, Some("1"), "github");
         done.status = TaskStatus::Done;
         done.worktree = wt.to_string_lossy().to_string();
 
-        let mut findings = Vec::new();
-        super::check_orphaned_worktrees_in(base.path(), &[done], &mut findings).await;
+        let (done_findings, orphans) =
+            super::check_orphaned_worktrees_in(base.path(), &[done], &repos).await;
+        assert!(orphans.is_empty());
+        let findings = &done_findings["owner/repo"];
         assert_eq!(findings.len(), 1);
         assert!(
             findings[0]
                 .message
                 .contains("done but worktree not cleaned up")
         );
-        assert!(!findings[0].message.contains("orphaned"));
 
-        let mut findings = Vec::new();
-        super::check_orphaned_worktrees_in(base.path(), &[], &mut findings).await;
-        assert!(findings[0].message.contains("orphaned worktree"));
+        let (done_findings, orphans) =
+            super::check_orphaned_worktrees_in(base.path(), &[], &repos).await;
+        assert!(done_findings.is_empty());
+        assert!(orphans[0].message.contains("orphaned worktree"));
+    }
+
+    #[tokio::test]
+    async fn another_repos_worktree_is_not_reported_as_orphaned() {
+        let base = tempfile::tempdir().unwrap();
+        let wt_a = base.path().join("owner.a").join("branch-a");
+        let wt_b = base.path().join("owner.b").join("branch-b");
+        fs::create_dir_all(&wt_a).unwrap();
+        fs::create_dir_all(&wt_b).unwrap();
+
+        let mut a = task(1, Some("1"), "github");
+        a.repo = "owner/a".to_string();
+        a.status = TaskStatus::InProgress;
+        a.worktree = wt_a.to_string_lossy().to_string();
+        let mut b = task(2, Some("2"), "github");
+        b.repo = "owner/b".to_string();
+        b.status = TaskStatus::InProgress;
+        b.worktree = wt_b.to_string_lossy().to_string();
+
+        let repos = vec!["owner/a".to_string()];
+        let (done_findings, orphans) =
+            super::check_orphaned_worktrees_in(base.path(), &[a, b], &repos).await;
+        assert!(orphans.is_empty());
+        assert!(done_findings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reused_worktree_path_belongs_to_the_active_task() {
+        let base = tempfile::tempdir().unwrap();
+        let wt = base.path().join("proj").join("branch-1");
+        fs::create_dir_all(&wt).unwrap();
+        let repos = vec!["owner/repo".to_string()];
+
+        let mut done = task(1, Some("1"), "github");
+        done.status = TaskStatus::Done;
+        done.worktree = wt.to_string_lossy().to_string();
+        let mut active = task(2, Some("2"), "github");
+        active.status = TaskStatus::InProgress;
+        active.worktree = wt.to_string_lossy().to_string();
+
+        for tasks in [[done.clone(), active.clone()], [active, done]] {
+            let (done_findings, orphans) =
+                super::check_orphaned_worktrees_in(base.path(), &tasks, &repos).await;
+            assert!(orphans.is_empty());
+            assert!(done_findings.is_empty());
+        }
     }
 
     #[test]
