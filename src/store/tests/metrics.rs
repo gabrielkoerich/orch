@@ -442,7 +442,7 @@ async fn self_improvement_counter_increments() {
 #[tokio::test]
 async fn slow_tasks_empty() {
     let store = TaskStore::open_memory().await.unwrap();
-    let slow = store.get_slow_tasks_7d().await.unwrap();
+    let slow = store.get_slow_tasks(24 * 7).await.unwrap();
     assert!(slow.is_empty());
 }
 
@@ -456,7 +456,7 @@ async fn error_distribution_empty() {
 #[tokio::test]
 async fn high_review_cycle_tasks_empty() {
     let store = TaskStore::open_memory().await.unwrap();
-    let tasks = store.get_high_review_cycle_tasks_7d().await.unwrap();
+    let tasks = store.get_high_review_cycle_tasks(24 * 7).await.unwrap();
     assert!(tasks.is_empty());
 }
 
@@ -491,7 +491,7 @@ async fn high_review_cycle_tasks_filters_by_threshold() {
     store.increment(id_boundary, "review_cycles").await.unwrap();
     // id_boundary has review_cycles=2, should be included (>=2)
 
-    let tasks = store.get_high_review_cycle_tasks_7d().await.unwrap();
+    let tasks = store.get_high_review_cycle_tasks(24 * 7).await.unwrap();
     assert_eq!(tasks.len(), 2);
     // Should be sorted by review_cycles DESC
     assert_eq!(tasks[0].title, "High cycles");
@@ -525,7 +525,7 @@ async fn high_review_cycle_tasks_excludes_old_tasks() {
     store.increment(id_recent, "review_cycles").await.unwrap();
     store.increment(id_recent, "review_cycles").await.unwrap();
 
-    let tasks = store.get_high_review_cycle_tasks_7d().await.unwrap();
+    let tasks = store.get_high_review_cycle_tasks(24 * 7).await.unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].title, "Recent task");
 }
