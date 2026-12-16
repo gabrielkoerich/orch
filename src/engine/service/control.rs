@@ -889,6 +889,62 @@ pub async fn invoke_agent_with_session(
     })
 }
 
+/// Why a failed session call gets one more try on a fresh session
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionRetry {
+    Stale,
+    Timeout,
+}
+
+fn session_retry_reason(err: &anyhow::Error) -> Option<SessionRetry> {
+    let text = err.to_string();
+    if text.contains("stale session") {
+        Some(SessionRetry::Stale)
+    } else if text.contains("timeout after") || text.contains("timed out after") {
+        Some(SessionRetry::Timeout)
+    } else {
+        None
+    }
+}
+
+/// Call `invoke` with the session UUID and resume flag. On a stale session or a timeout, reset
+/// the UUID and call it once more with `resume = false`, returning that second result as it is
+async fn invoke_with_session_retry<F, Fut>(
+    store: &TaskStore,
+    session_id: &str,
+    session_uuid: &mut String,
+    resume: &mut bool,
+    mut invoke: F,
+) -> Result<(InvokeResult, Option<SessionRetry>)>
+where
+    F: FnMut(String, bool) -> Fut,
+    Fut: Future<Output = Result<InvokeResult>>,
+{
+    let err = match invoke(session_uuid.clone(), *resume).await {
+        Ok(result) => return Ok((result, None)),
+        Err(e) => e,
+    };
+    let Some(reason) = session_retry_reason(&err) else {
+        return Err(err);
+    };
+    match reason {
+        SessionRetry::Stale => tracing::info!(
+            session_id,
+            "chat session UUID expired; resetting and retrying with fresh session"
+        ),
+        SessionRetry::Timeout => tracing::info!(
+            session_id,
+            "chat session timed out; resetting and retrying with fresh session"
+        ),
+    }
+    reset_session_uuid(store, session_id).await?;
+    let (fresh_uuid, _) = get_or_create_session_uuid(store, session_id).await?;
+    *session_uuid = fresh_uuid;
+    *resume = false;
+    let result = invoke(session_uuid.clone(), false).await?;
+    Ok((result, Some(reason)))
+}
+
 /// High-level entry point: process a user message and return the assistant response.
 ///
 /// Handles `/model` and `/agent` commands, assembles context, invokes the agent,
@@ -993,64 +1049,36 @@ pub async fn send_message(
             let mut last_result: Option<InvokeResult> = None;
 
             for chunk in &chunks {
-                let r = invoke_agent_with_session(
-                    &agent,
-                    &model,
-                    &ctx.system,
-                    chunk,
-                    Some(&active_uuid),
-                    is_first_chunk,
-                )
-                .await;
-                let chunk_result = match r {
-                    Ok(result) => result,
-                    Err(e) => {
-                        let err_str = e.to_string();
-                        let is_stale = err_str.contains("stale session");
-                        let is_timeout = err_str.contains("timeout after")
-                            || err_str.contains("timed out after");
-                        if is_stale || is_timeout {
-                            if is_stale {
-                                tracing::info!(
-                                    session_id,
-                                    "chat session UUID expired; resetting and retrying with fresh session"
-                                );
-                            } else {
-                                tracing::info!(
-                                    session_id,
-                                    "chat session timed out; resetting and retrying with fresh session"
-                                );
-                            }
-                            reset_session_uuid(store, session_id).await?;
-                            let (fresh_uuid, _) =
-                                get_or_create_session_uuid(store, session_id).await?;
-                            active_uuid = fresh_uuid;
-                            is_first_chunk = false;
-                            let fresh_result = invoke_agent_with_session(
-                                &agent,
-                                &model,
-                                &ctx.system,
+                let (fresh_result, retried) = invoke_with_session_retry(
+                    store,
+                    session_id,
+                    &mut active_uuid,
+                    &mut is_first_chunk,
+                    |uuid, resume| {
+                        let agent = &agent;
+                        let model = &model;
+                        let system = &ctx.system;
+                        async move {
+                            invoke_agent_with_session(
+                                agent,
+                                model,
+                                system,
                                 chunk,
-                                Some(&active_uuid),
-                                false,
+                                Some(&uuid),
+                                resume,
                             )
-                            .await?;
-
-                            if is_timeout {
-                                InvokeResult {
-                                    text: format!(
-                                        "_(New session started.)_\n\n{}",
-                                        fresh_result.text
-                                    ),
-                                    ..fresh_result
-                                }
-                            } else {
-                                fresh_result
-                            }
-                        } else {
-                            return Err(e);
+                            .await
                         }
+                    },
+                )
+                .await?;
+                let chunk_result = if retried == Some(SessionRetry::Timeout) {
+                    InvokeResult {
+                        text: format!("_(New session started.)_\n\n{}", fresh_result.text),
+                        ..fresh_result
                     }
+                } else {
+                    fresh_result
                 };
 
                 // Persist this chunk's assistant response (even intermediate ones)
@@ -1132,46 +1160,30 @@ pub async fn send_message(
             // for conversation continuity with --session-id / --resume
             let mut active_uuid = session_uuid.clone();
             let mut is_first_chunk = !is_new;
-            let chunk_result = loop {
-                let r = invoke_agent_with_session(
-                    &agent,
-                    &model,
-                    &ctx.system,
-                    &chunks[0],
-                    Some(&active_uuid),
-                    is_first_chunk,
-                )
-                .await;
-                match r {
-                    Ok(result) => break result,
-                    Err(e) => {
-                        let err_str = e.to_string();
-                        let is_stale = err_str.contains("stale session");
-                        let is_timeout = err_str.contains("timeout after")
-                            || err_str.contains("timed out after");
-                        if is_stale || is_timeout {
-                            if is_stale {
-                                tracing::info!(
-                                    session_id,
-                                    "chat session UUID expired; resetting and retrying with fresh session"
-                                );
-                            } else {
-                                tracing::info!(
-                                    session_id,
-                                    "chat session timed out; resetting and retrying with fresh session"
-                                );
-                            }
-                            reset_session_uuid(store, session_id).await?;
-                            let (fresh_uuid, _) =
-                                get_or_create_session_uuid(store, session_id).await?;
-                            active_uuid = fresh_uuid;
-                            is_first_chunk = false;
-                            continue;
-                        }
-                        return Err(e);
+            let (chunk_result, _) = invoke_with_session_retry(
+                store,
+                session_id,
+                &mut active_uuid,
+                &mut is_first_chunk,
+                |uuid, resume| {
+                    let agent = &agent;
+                    let model = &model;
+                    let system = &ctx.system;
+                    let message = &chunks[0];
+                    async move {
+                        invoke_agent_with_session(
+                            agent,
+                            model,
+                            system,
+                            message,
+                            Some(&uuid),
+                            resume,
+                        )
+                        .await
                     }
-                }
-            };
+                },
+            )
+            .await?;
 
             // Parse response for summary and memory tags
             let parsed = parse_response(&chunk_result.text);
@@ -1729,30 +1741,114 @@ mod tests {
         assert!(is_new2, "after reset should be new");
     }
 
-    /// Verify that the timeout error patterns used in send_message recovery match
-    /// the actual error strings produced by the agent runner (AgentError::Timeout
-    /// formats as "timeout after Xs"; run_shell_command formats as "agent timed out
-    /// after Xs"). Both must trigger session reset rather than bubbling up as errors.
+    /// The runner formats a timeout as "timeout after Xs" and `run_shell_command` as "agent timed
+    /// out after Xs", both must start a fresh session
     #[test]
     fn timeout_error_patterns_match_runner_output() {
         let patterns = ["timeout after 1800s", "agent timed out after 120s"];
         for &msg in &patterns {
-            let is_timeout = msg.contains("timeout after") || msg.contains("timed out after");
-            assert!(is_timeout, "pattern should be detected as timeout: {msg:?}");
-        }
-        // Unrelated errors must not be misidentified as timeouts.
-        let non_timeout = [
-            "rate limit: 429",
-            "stale session (session expired): abc",
-            "auth error: invalid key",
-        ];
-        for &msg in &non_timeout {
-            let is_timeout = msg.contains("timeout after") || msg.contains("timed out after");
-            assert!(
-                !is_timeout,
-                "pattern must not be detected as timeout: {msg:?}"
+            assert_eq!(
+                session_retry_reason(&anyhow::anyhow!(msg)),
+                Some(SessionRetry::Timeout),
+                "pattern should be detected as timeout: {msg:?}"
             );
         }
+        assert_eq!(
+            session_retry_reason(&anyhow::anyhow!("stale session (session expired): abc")),
+            Some(SessionRetry::Stale)
+        );
+        for &msg in &["rate limit: 429", "auth error: invalid key"] {
+            assert_eq!(
+                session_retry_reason(&anyhow::anyhow!(msg)),
+                None,
+                "pattern must not be retried: {msg:?}"
+            );
+        }
+    }
+
+    fn ok_result() -> InvokeResult {
+        InvokeResult {
+            text: "ok".to_string(),
+            input_tokens: None,
+            output_tokens: None,
+            cost_usd: None,
+        }
+    }
+
+    async fn retry_with_failures(
+        failures: &[&str],
+    ) -> (
+        Result<(InvokeResult, Option<SessionRetry>)>,
+        Vec<(String, bool)>,
+        String,
+        String,
+    ) {
+        let store = TaskStore::open_memory().await.unwrap();
+        let (mut uuid, _) = get_or_create_session_uuid(&store, "default").await.unwrap();
+        let first_uuid = uuid.clone();
+        let mut resume = true;
+        let calls: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+        let failures: Vec<String> = failures.iter().map(ToString::to_string).collect();
+        let result =
+            invoke_with_session_retry(&store, "default", &mut uuid, &mut resume, |u, r| {
+                let mut calls = calls.lock().unwrap();
+                let index = calls.len();
+                calls.push((u, r));
+                let failure = failures.get(index).cloned();
+                async move {
+                    match failure {
+                        Some(msg) => Err(anyhow::anyhow!(msg)),
+                        None => Ok(ok_result()),
+                    }
+                }
+            })
+            .await;
+        let (stored, _) = get_or_create_session_uuid(&store, "default").await.unwrap();
+        (result, calls.into_inner().unwrap(), first_uuid, stored)
+    }
+
+    #[tokio::test]
+    async fn session_retry_stops_after_one_retry_on_repeated_timeout() {
+        let (result, calls, _, _) = retry_with_failures(&[
+            "timeout after 45s",
+            "timeout after 45s",
+            "timeout after 45s",
+        ])
+        .await;
+        assert_eq!(calls.len(), 2);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("timeout after 45s")
+        );
+    }
+
+    #[tokio::test]
+    async fn session_retry_stops_after_one_retry_on_repeated_stale_session() {
+        let stale = "stale session (session expired): x";
+        let (result, calls, _, _) = retry_with_failures(&[stale, stale, stale]).await;
+        assert_eq!(calls.len(), 2);
+        assert!(result.unwrap_err().to_string().contains("stale session"));
+    }
+
+    #[tokio::test]
+    async fn session_retry_succeeds_on_a_fresh_session_after_a_timeout() {
+        let (result, calls, first_uuid, stored) = retry_with_failures(&["timeout after 45s"]).await;
+        let (_, reason) = result.unwrap();
+        assert_eq!(reason, Some(SessionRetry::Timeout));
+        assert_ne!(first_uuid, stored, "the stored session UUID must change");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], (first_uuid, true));
+        assert_eq!(calls[1], (stored, false));
+    }
+
+    #[tokio::test]
+    async fn session_retry_returns_other_errors_unchanged() {
+        let (result, calls, first_uuid, stored) = retry_with_failures(&["rate limit: 429"]).await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(result.unwrap_err().to_string(), "rate limit: 429");
+        assert_eq!(first_uuid, stored);
     }
 
     // ── chunk_text ──────────────────────────────────────────────────────────────
