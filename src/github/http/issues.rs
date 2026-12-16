@@ -96,6 +96,7 @@ impl GhHttp {
     /// `X-GitHub-Api-Version: 2026-03-10` and `Accept: application/vnd.github+json`.
     /// Each page is sent with `If-None-Match` when a prior ETag is known, and a 304
     /// replays the stored body. 404 and 403 (except rate limit) are `Unavailable`.
+    /// 410 is `Missing`, GitHub's answer for a deleted issue.
     /// Transport errors and 5xx are `Failed`, so the caller does not drop stored links
     pub async fn list_blocked_by(
         &self,
@@ -145,6 +146,11 @@ impl GhHttp {
                         return Ok(BlockedByFetch::Failed(body));
                     }
                     return Ok(BlockedByFetch::Unavailable);
+                }
+                // A 404 also means the dependencies API is missing, only a 410 says the issue is gone
+                if status == StatusCode::GONE {
+                    let body = resp.text().await.unwrap_or_default();
+                    return Ok(BlockedByFetch::Missing(format!("{status}: {body}")));
                 }
                 if !status.is_success() {
                     let body = resp.text().await.unwrap_or_default();

@@ -147,9 +147,10 @@ An event is a hint. orch never uses the payload as data: it reads the item the e
 
 | Event | orch |
 |---|---|
-| `issues` opened, edited, reopened, labeled, unlabeled and other actions | Reads that issue alone and upserts it through ingest |
+| `issues` opened, edited, reopened, labeled, unlabeled and other actions | Reads that issue alone and upserts it through ingest. When GitHub answers 410 Gone, the issue was deleted and its task ends the way the dependency pass ends it (see [Tasks](../tasks/#dependencies)) |
 | `issues` closed | Releases tasks waiting on that issue, since a merged orch PR closes its issue, then syncs that one repository |
-| `issues` deleted, transferred | Syncs that one repository |
+| `issues` deleted | Reads that issue, which answers 410 Gone and ends its task as above |
+| `issues` transferred | Syncs that one repository |
 | `issue_comment` | Runs the mention and slash-command scan of that repository, from its mention cursor |
 | `pull_request`, `pull_request_review`, `pull_request_review_comment`, `pull_request_review_thread` | Reads that PR and runs the merge check and the review step for the task that owns it |
 | `check_run`, `check_suite`, `workflow_run` (`completed`) | The same for each PR the check lists. A check with no PR only wakes the tick. Other actions are ignored |

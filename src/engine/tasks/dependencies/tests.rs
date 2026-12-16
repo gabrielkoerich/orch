@@ -1506,3 +1506,101 @@ async fn dep_synced_at_is_written_at_most_every_few_minutes() {
         )
     );
 }
+
+#[tokio::test]
+async fn a_deleted_issue_ends_its_task_and_is_not_read_again() {
+    let _now = TestNowGuard::set(1_000_000);
+    let store = TaskStore::open_memory().await.unwrap();
+    let id = insert(&store, "owner/repo", "54", "T", "").await;
+    let mut blocked = HashMap::new();
+    blocked.insert(54, BlockedByFetch::Missing("410 Gone".into()));
+    let backend = ScriptedBackend::new(blocked);
+
+    reconcile_dependencies(&backend, &store, None)
+        .await
+        .unwrap();
+    assert_eq!(store.get(id).await.unwrap().status, TaskStatus::Done);
+    assert!(store.list_schedulable().await.unwrap().is_empty());
+
+    TEST_NOW_TS.store(1_000_000 + DEP_SYNC_TTL_SECS * 10, Ordering::Relaxed);
+    reconcile_dependencies(&backend, &store, None)
+        .await
+        .unwrap();
+    assert_eq!(backend.blocked_reads.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_deleted_issue_blocks_a_task_that_has_a_branch() {
+    let store = TaskStore::open_memory().await.unwrap();
+    let id = insert(&store, "owner/repo", "54", "T", "").await;
+    store
+        .set_fields(id, &[("branch", serde_json::json!("gh-issue-54"))])
+        .await
+        .unwrap();
+    let mut blocked = HashMap::new();
+    blocked.insert(54, BlockedByFetch::Missing("410 Gone".into()));
+    let backend = ScriptedBackend::new(blocked);
+
+    sync_issue_dependencies(&backend, &store, id, "owner/repo", Some(54), "")
+        .await
+        .unwrap();
+    let task = store.get(id).await.unwrap();
+    assert_eq!(task.status, TaskStatus::Blocked);
+    assert!(
+        task.block_reason
+            .unwrap_or_default()
+            .contains("#54 was deleted")
+    );
+}
+
+#[tokio::test]
+async fn a_failed_read_is_retried_once_per_ttl() {
+    let t0 = 2_000_000;
+    let _now = TestNowGuard::set(t0);
+    let store = TaskStore::open_memory().await.unwrap();
+    insert(&store, "owner/repo", "7", "T", "").await;
+    let mut blocked = HashMap::new();
+    blocked.insert(7, BlockedByFetch::Failed("502".into()));
+    let backend = ScriptedBackend::new(blocked);
+
+    reconcile_dependencies(&backend, &store, None)
+        .await
+        .unwrap();
+    TEST_NOW_TS.store(t0 + 10, Ordering::Relaxed);
+    reconcile_dependencies(&backend, &store, None)
+        .await
+        .unwrap();
+    assert_eq!(backend.blocked_reads.load(Ordering::Relaxed), 1);
+
+    TEST_NOW_TS.store(t0 + DEP_SYNC_TTL_SECS, Ordering::Relaxed);
+    reconcile_dependencies(&backend, &store, None)
+        .await
+        .unwrap();
+    assert_eq!(backend.blocked_reads.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn a_held_task_that_is_not_waiting_is_not_read() {
+    let store = TaskStore::open_memory().await.unwrap();
+    store
+        .create(&NewTask {
+            external_id: Some("9".to_string()),
+            repo: "owner/repo".to_string(),
+            origin: "github".to_string(),
+            title: "T".to_string(),
+            body: String::new(),
+            source: "manual".to_string(),
+            source_id: String::new(),
+            author: String::new(),
+            url: String::new(),
+            labels: vec!["no-agent".into()],
+            parent_id: None,
+        })
+        .await
+        .unwrap();
+    let backend = ScriptedBackend::new(HashMap::new());
+    reconcile_dependencies(&backend, &store, None)
+        .await
+        .unwrap();
+    assert_eq!(backend.blocked_reads.load(Ordering::Relaxed), 0);
+}
